@@ -15,6 +15,7 @@ from nemo.cards import (
   _usage_text,
   _collapsible_thinking,
   LARK_CARD_BYTE_LIMIT, TIMELINE_CHAR_BUDGET, MAX_CHARTS_PER_CARD,
+  MAX_CARD_ELEMENTS,
   card_content_bytes, is_card_oversized, timeline_overflows,
   render_timeline_markdown, rich_elements,
 )
@@ -1742,3 +1743,86 @@ def test_control_unknown_fence_language_is_never_a_container():
   els = rich_elements("```js\nconsole.log(1)\n```")
   assert len(els) == 1 and els[0]["tag"] == "markdown"
   assert "console.log" in els[0]["content"]
+
+
+def _table(n):
+  return (
+    f"| h{n} | v{n} |\n"
+    "| --- | --- |\n"
+    "| a | 1 |\n"
+  )
+
+
+def _count_tables(md):
+  return sum(
+    1 for line in md.split("\n")
+    if line.lstrip().startswith("| h")
+  )
+
+
+def test_more_than_four_tables_split_into_components():
+  """Lark renders at most 4 tables per markdown component and is silent
+  about the 5th, so rich_elements splits the block instead."""
+  md = "\n".join(_table(i) for i in range(5))
+  els = rich_elements(md)
+  assert [el["tag"] for el in els] == ["markdown", "markdown"]
+  assert [_count_tables(el["content"]) for el in els] == [4, 1]
+
+
+def test_four_tables_stay_one_component():
+  md = "\n".join(_table(i) for i in range(4))
+  els = rich_elements(md)
+  assert len(els) == 1
+  assert _count_tables(els[0]["content"]) == 4
+
+
+def test_pipe_lines_inside_a_code_fence_are_not_tables():
+  md = "\n".join([
+    "```",
+    *[f"| h{i} | v{i} |" for i in range(6)],
+    "```",
+  ])
+  els = rich_elements(md)
+  assert len(els) == 1
+
+
+def test_text_between_tables_stays_with_the_previous_component():
+  """The split happens AT the overflow table, so prose before it keeps its
+  own block instead of being dragged into the new one."""
+  md = (
+    "intro\n" + "\n".join(_table(i) for i in range(4))
+    + "\nbetween\n" + _table(9)
+  )
+  els = rich_elements(md)
+  assert len(els) == 2
+  assert "between" in els[0]["content"]
+  assert els[1]["content"].startswith("| h9")
+
+
+def test_control_without_the_splitter_five_tables_share_one_component(
+    monkeypatch,
+):
+  """Permanent control: the split (not some other path) is what keeps each
+  component at four tables."""
+  monkeypatch.setattr(
+    "nemo.cards._split_overflow_tables", lambda content: [content])
+  els = rich_elements("\n".join(_table(i) for i in range(5)))
+  assert len(els) == 1
+  assert _count_tables(els[0]["content"]) == 5
+
+
+def test_is_card_oversized_counts_nested_elements():
+  """A card with >200 components renders empty, so the done-card fallback
+  must trigger on element count too — including nested ones."""
+  many = [{"tag": "markdown", "content": "x"} for _ in range(MAX_CARD_ELEMENTS)]
+  card = {
+    "schema": "2.0",
+    "body": {"elements": [{
+      "tag": "collapsible_panel",
+      "header": {"title": {"tag": "plain_text", "content": "t"}},
+      "elements": many,
+    }]},
+  }
+  assert is_card_oversized(card) is True
+  card["body"]["elements"][0]["elements"] = many[:-1]
+  assert is_card_oversized(card) is False

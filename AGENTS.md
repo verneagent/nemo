@@ -69,6 +69,14 @@ Lark-connected coding agent daemon. Repo focus:
   adapters), so the two cannot drift apart. Inline `<font color=…>` is
   balanced at paragraph breaks; a tag spanning a blank line leaks a bare
   `</font>`.
+- **Lark's silent limits are enforced by the renderer, not just the prompt.**
+  A card that breaks one of them is accepted with `code=0` and renders
+  empty/wrong, so `cards.py` guards each at build time: >4 tables in one
+  markdown chunk splits into another `markdown` element
+  (`_split_overflow_tables`); >200 components (`is_card_oversized`,
+  `card_exceeds_rollover`) trips the .md-file fallback / card rollover;
+  >28 KB is already handled the same way. A model cannot "forget" these —
+  the prompt only explains the syntax, the builders enforce the caps.
 
 - Lark 长连接 is single-consumer per app. Prefer the relay server for real usage.
 - Card V2 constraints matter here:

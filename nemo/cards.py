@@ -21,7 +21,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from .types import JsonObject
+from .types import JsonObject, JsonValue
 
 
 # The inline thinking timeline is trimmed (oldest entries dropped first) to
@@ -38,6 +38,10 @@ TIMELINE_CHAR_BUDGET = 18000
 # detect oversize proactively rather than rely on update_card to fail. Leave
 # margin under the documented 30 KB ceiling.
 LARK_CARD_BYTE_LIMIT = 28000
+# A card also renders at most 200 components; past that Lark renders nothing
+# and reports success, so is_card_oversized() checks this too.
+MAX_CARD_ELEMENTS = 200
+_TEXT_TAGS = frozenset({"plain_text", "lark_md"})
 
 # Card V2's native `chart` component renders a VChart spec. A reply can put
 # one in a ```chart fenced block; rich_elements() turns it into the real
@@ -49,6 +53,11 @@ CHART_TYPES = frozenset({
 })
 MAX_CHARTS_PER_CARD = 5        # Lark's documented recommendation
 MAX_CHART_SPEC_BYTES = 8000    # leaves room under LARK_CARD_BYTE_LIMIT
+# Lark renders at most four tables in ONE markdown component; what happens
+# to a fifth is unspecified (the docs only say "at most four"). rich_elements
+# splits a chunk into several markdown components instead, so the tables
+# render natively rather than being silently dropped.
+MAX_TABLES_PER_MARKDOWN = 4
 
 # Containers a reply can author directly. ```chart is a native chart;
 # ```panel <colour> is an interactive_container (a tinted block of text);
@@ -91,8 +100,9 @@ CARD_RENDERING_HINT = (
   "Inline color works in markdown: <font color='red'>…</font> — never let a "
   "font tag span a blank line. <text_tag color='blue'>label</text_tag> "
   "renders a short status chip. Markdown tables need the | --- | separator "
-  "row after the header or they show as literal text; Lark renders at most "
-  "4 tables (5 data rows each) per card."
+  "row after the header or they show as literal text; one markdown block "
+  "renders at most 4 tables (a 5th would be silently dropped, so we split "
+  "the block automatically) and a table longer than 5 data rows paginates."
 )
 
 if TYPE_CHECKING:
@@ -445,6 +455,39 @@ def _balance_font_tags(text: str) -> str:
   return "\n".join(out)
 
 
+def _is_table_line(line: str) -> bool:
+  return line.lstrip().startswith("|")
+
+
+def _split_overflow_tables(content: str) -> list[str]:
+  """Split markdown so no single component holds more than four tables.
+
+  Lark renders at most 4 tables per markdown component and does not say what
+  happens to a fifth, so the fifth starts a new component instead of being
+  risked. Text stays with the table it followed; fenced code is never split.
+  """
+  chunks: list[str] = []
+  cur: list[str] = []
+  tables = 0
+  in_table = False
+  in_code = False
+
+  for line in content.split("\n"):
+    if line.strip().startswith("```"):
+      in_code = not in_code
+    table = not in_code and _is_table_line(line)
+    if table and not in_table:
+      if tables >= MAX_TABLES_PER_MARKDOWN:
+        chunks.append("\n".join(cur).strip("\n"))
+        cur = []
+        tables = 0
+      tables += 1
+    in_table = table
+    cur.append(line)
+  chunks.append("\n".join(cur).strip("\n"))
+  return [chunk for chunk in chunks if chunk.strip()]
+
+
 def _container_children(payload: str, depth: int) -> list[JsonObject]:
   """Render a container's body; nested containers stop at the depth cap."""
   if depth >= _MAX_RICH_DEPTH:
@@ -508,7 +551,8 @@ def rich_elements(text: str, *, depth: int = 0) -> list[JsonObject]:
     if kind == "markdown":
       content = _balance_font_tags(payload).strip("\n")
       if content.strip():
-        elements.append({"tag": "markdown", "content": content})
+        for piece in _split_overflow_tables(content):
+          elements.append({"tag": "markdown", "content": piece})
       continue
     if kind == "panel":
       elements.append(_panel_element(info, payload, depth))
@@ -764,6 +808,8 @@ def card_exceeds_rollover(card: JsonObject, limit: int) -> bool:
   Shared by the Working card and a live Monitor's card so both roll at the
   same size: freeze the current card, continue on a new one.
   """
+  if _count_elements(card.get("body", {})) > MAX_CARD_ELEMENTS:
+    return True
   return card_content_bytes(card) > limit
 
 
@@ -773,12 +819,30 @@ def card_content_bytes(card: JsonObject) -> int:
 
 
 def is_card_oversized(card: JsonObject) -> bool:
-  """True if the card exceeds Lark's content size limit.
+  """True if the card exceeds a Lark render limit.
 
   Lark accepts an oversized card with code=0 but renders an empty body, so
   callers must check this before PATCHing instead of relying on an exception.
+  Two limits apply: the content byte cap and the 200-element cap.
   """
-  return card_content_bytes(card) > LARK_CARD_BYTE_LIMIT
+  if card_content_bytes(card) > LARK_CARD_BYTE_LIMIT:
+    return True
+  return _count_elements(card.get("body", {})) > MAX_CARD_ELEMENTS
+
+
+def _count_elements(node: JsonValue) -> int:
+  """Count every component, including those nested in containers/columns.
+
+  Text primitives (``plain_text`` / ``lark_md``) are content, not components,
+  so they are not counted — a title alone must not tip a card over the cap.
+  """
+  if isinstance(node, list):
+    return sum(_count_elements(item) for item in node)
+  if not isinstance(node, dict):
+    return 0
+  tag = node.get("tag")
+  total = 1 if isinstance(tag, str) and tag not in _TEXT_TAGS else 0
+  return total + sum(_count_elements(value) for value in node.values())
 
 
 def render_timeline_markdown(steps: list[ThinkingStep]) -> str:
