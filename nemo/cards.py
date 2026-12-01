@@ -90,7 +90,9 @@ CARD_RENDERING_HINT = (
   "```\n"
   "Inline color works in markdown: <font color='red'>…</font> — never let a "
   "font tag span a blank line. <text_tag color='blue'>label</text_tag> "
-  "renders a short status chip."
+  "renders a short status chip. Markdown tables need the | --- | separator "
+  "row after the header or they show as literal text; Lark renders at most "
+  "4 tables (5 data rows each) per card."
 )
 
 if TYPE_CHECKING:
