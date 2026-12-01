@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Awaitable, Callable, cast
 
 from .channel import Channel
+from .cards import CARD_RENDERING_HINT
 from .coding_agent import CodingAgent, EndpointConfig
 from .db import Database
 from .permissions import build_ask_user_question_handler, build_permission_handler
@@ -1513,6 +1514,7 @@ class ClaudeCodingAgent(CodingAgent):
       "Process one message at a time. Return your response as text, "
       "the agent process sends it to Lark for you.\n\n"
       "Keep responses concise (mobile reading). Use 2-space indentation in code blocks.\n\n"
+      f"{CARD_RENDERING_HINT}\n\n"
       "The Nemo host process handles these slash commands (not you):\n"
       "- /guest add <name> [coowner] — add a group member as guest or coowner\n"
       "- /guest remove <name> — remove a guest\n"

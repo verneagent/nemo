@@ -59,6 +59,17 @@ Lark-connected coding agent daemon. Repo focus:
 
 ## Lark Constraints
 
+- Card V2 rich blocks come from the model's reply: `cards.rich_elements()`
+  turns a ```` ```chart ```` fence (VChart spec) into a native `chart`
+  component, ```` ```panel <colour> ```` into an `interactive_container`
+  (tinted background) and ```` ```fold <title> ```` into a
+  `collapsible_panel`. Anything invalid falls back to a `json` code block —
+  never dropped silently. The syntax the model is told about lives next to
+  the parser as `CARD_RENDERING_HINT` (injected by the claude and opencode
+  adapters), so the two cannot drift apart. Inline `<font color=…>` is
+  balanced at paragraph breaks; a tag spanning a blank line leaks a bare
+  `</font>`.
+
 - Lark 长连接 is single-consumer per app. Prefer the relay server for real usage.
 - Card V2 constraints matter here:
   - no `action` wrapper

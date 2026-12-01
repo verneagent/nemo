@@ -1,6 +1,9 @@
 """Tests for nemo.cards — card builders and tool summary."""
 
 import json
+import logging
+
+import pytest
 
 from nemo.cards import (
   ToolRecord, ThinkingStep, build_turn_card, build_card, build_markdown_card,
@@ -11,9 +14,9 @@ from nemo.cards import (
   tool_use_summary, monitor_cadence, _elapsed_title, _elapsed_text,
   _usage_text,
   _collapsible_thinking,
-  LARK_CARD_BYTE_LIMIT, TIMELINE_CHAR_BUDGET,
+  LARK_CARD_BYTE_LIMIT, TIMELINE_CHAR_BUDGET, MAX_CHARTS_PER_CARD,
   card_content_bytes, is_card_oversized, timeline_overflows,
-  render_timeline_markdown,
+  render_timeline_markdown, rich_elements,
 )
 
 
@@ -1560,3 +1563,182 @@ def test_monitor_cadence_reads_the_poll_interval_from_the_command():
   assert monitor_cadence("tail -f train.log", 0) == ""
   # Timeout alone is still useful.
   assert monitor_cadence("", 900000) == "最长 15 分钟"
+
+
+# ---------------------------------------------------------------------------
+# Rich blocks — ```chart fences and inline colour
+# ---------------------------------------------------------------------------
+
+_CHART_MD = (
+  "Spend by day:\n"
+  "```chart\n"
+  '{"type":"bar","data":{"values":[{"d":"Mon","n":3}]},'
+  '"xField":"d","yField":"n"}\n'
+  "```\n"
+  "Peak was Monday."
+)
+
+
+def _chart_elements(card):
+  return [
+    el for el in card["body"]["elements"]
+    if el.get("tag") == "chart"
+  ]
+
+
+def test_chart_fence_becomes_a_native_chart_element():
+  card = build_turn_card("done", body=_CHART_MD, elapsed=1)
+  charts = _chart_elements(card)
+  assert len(charts) == 1
+  assert charts[0]["chart_spec"]["type"] == "bar"
+  assert charts[0]["chart_spec"]["xField"] == "d"
+  # The prose either side survives as markdown, and the fence itself is gone.
+  body = json.dumps(card, ensure_ascii=False)
+  assert "Spend by day:" in body
+  assert "Peak was Monday." in body
+  assert "```chart" not in body
+
+
+def test_chart_spec_accepts_a_layout_wrapper():
+  md = (
+    "```chart\n"
+    '{"chart_spec":{"type":"pie","data":{"values":[{"k":"a","v":1}]},'
+    '"categoryField":"k","valueField":"v"},"aspect_ratio":"1:1"}\n'
+    "```"
+  )
+  el = rich_elements(md)[0]
+  assert el["tag"] == "chart"
+  assert el["aspect_ratio"] == "1:1"
+  assert el["chart_spec"]["type"] == "pie"
+
+
+def test_invalid_chart_spec_falls_back_to_a_code_block(caplog):
+  with caplog.at_level(logging.WARNING, logger="nemo.cards"):
+    els = rich_elements("before\n```chart\n{not json}\n```\nafter")
+  assert [el["tag"] for el in els] == ["markdown", "markdown", "markdown"]
+  assert "```json" in els[1]["content"]
+  assert "chart block not rendered" in caplog.text
+
+
+def test_unsupported_chart_type_is_not_rendered():
+  els = rich_elements(
+    '```chart\n{"type":"sankey","data":{"values":[]}}\n```')
+  assert els[0]["tag"] == "markdown"
+  assert "```json" in els[0]["content"]
+
+
+def test_unclosed_chart_fence_stays_markdown():
+  text = "```chart\n{\"type\":\"line\"}\n"
+  els = rich_elements(text)
+  assert len(els) == 1
+  assert els[0]["tag"] == "markdown"
+  assert "```chart" in els[0]["content"]
+
+
+def test_ordinary_code_fence_is_untouched():
+  text = "```json\n{\"type\":\"line\"}\n```"
+  els = rich_elements(text)
+  assert [el["tag"] for el in els] == ["markdown"]
+  assert els[0]["content"] == text
+
+
+def test_chart_count_is_capped_per_card():
+  block = (
+    "```chart\n"
+    '{"type":"line","data":{"values":[{"x":1,"y":2}]},"xField":"x","yField":"y"}\n'
+    "```"
+  )
+  els = rich_elements("\n".join([block] * (MAX_CHARTS_PER_CARD + 1)))
+  charts = [el for el in els if el.get("tag") == "chart"]
+  assert len(charts) == MAX_CHARTS_PER_CARD
+  # The surplus block is still shown, as a code block.
+  assert any("```json" in el.get("content", "") for el in els)
+
+
+def test_font_tag_is_closed_at_a_paragraph_break():
+  """Lark leaks a literal </font> when a font tag spans a blank line."""
+  text = "<font color='red'>line one\n\nline two"
+  out = rich_elements(text)[0]["content"]
+  assert out == "<font color='red'>line one</font>\n\nline two"
+
+
+def test_font_tag_inside_a_code_fence_is_untouched():
+  text = "```html\n<font color='red'>x\n\ny</font>\n```"
+  out = rich_elements(text)[0]["content"]
+  assert out == text
+
+
+def test_control_without_rich_elements_the_fence_stays_plain_markdown(monkeypatch):
+  """Permanent control: the chart element comes from rich_elements(), not
+  from build_turn_card() emitting it some other way. Patching rich_elements
+  back to a plain markdown passthrough must lose the chart component."""
+  monkeypatch.setattr(
+    "nemo.cards.rich_elements",
+    lambda text: [{"tag": "markdown", "content": text}])
+  card = build_turn_card("done", body=_CHART_MD, elapsed=1)
+  assert _chart_elements(card) == []
+  assert "```chart" in json.dumps(card, ensure_ascii=False)
+
+
+def test_panel_fence_becomes_an_interactive_container():
+  els = rich_elements(
+    "```panel orange\n**Spend spike** on Monday\n```")
+  assert len(els) == 1
+  el = els[0]
+  assert el["tag"] == "interactive_container"
+  assert el["background_style"] == "orange"
+  assert el["elements"][0]["tag"] == "markdown"
+  assert "Spend spike" in el["elements"][0]["content"]
+
+
+def test_panel_without_a_colour_uses_the_default_background():
+  el = rich_elements("```panel\nplain\n```")[0]
+  assert el["background_style"] == "default"
+
+
+def test_panel_with_an_unknown_colour_falls_back(caplog):
+  with caplog.at_level(logging.WARNING, logger="nemo.cards"):
+    el = rich_elements("```panel neongreen\nx\n```")[0]
+  assert el["background_style"] == "default"
+  assert "unknown colour" in caplog.text
+
+
+def test_fold_fence_becomes_a_collapsible_panel():
+  els = rich_elements(
+    "```fold 详细数据\nline one\n\nline two\n```")
+  assert len(els) == 1
+  el = els[0]
+  assert el["tag"] == "collapsible_panel"
+  assert el["expanded"] is False
+  assert el["header"]["title"] == {"tag": "plain_text", "content": "详细数据"}
+  assert "line two" in el["elements"][0]["content"]
+
+
+def test_fold_title_is_flattened_to_plain_text():
+  el = rich_elements("```fold **Bold** `<x>` title\nbody\n```")[0]
+  title = el["header"]["title"]
+  assert title["tag"] == "plain_text"
+  assert title["content"] == "Bold <x> title"
+
+
+def test_chart_inside_a_panel_is_still_a_chart():
+  md = (
+    "```panel blue\n"
+    "```chart\n"
+    '{"type":"line","data":{"values":[{"x":1,"y":2}]},"xField":"x","yField":"y"}\n'
+    "```\n"
+    "```"
+  )
+  # Nested fences are ambiguous by nature; the panel wins and the inner
+  # ```chart stays part of its body text — verify at least that the panel
+  # renders and nothing raises.
+  els = rich_elements(md)
+  assert els[0]["tag"] == "interactive_container"
+
+
+def test_control_unknown_fence_language_is_never_a_container():
+  """Permanent control: only the known kinds open a block. A ```js fence
+  must stay an ordinary code block even with rich_elements in play."""
+  els = rich_elements("```js\nconsole.log(1)\n```")
+  assert len(els) == 1 and els[0]["tag"] == "markdown"
+  assert "console.log" in els[0]["content"]

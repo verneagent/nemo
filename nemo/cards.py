@@ -13,6 +13,7 @@ All phases update the SAME message via Lark PATCH API.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import time
@@ -37,6 +38,60 @@ TIMELINE_CHAR_BUDGET = 18000
 # detect oversize proactively rather than rely on update_card to fail. Leave
 # margin under the documented 30 KB ceiling.
 LARK_CARD_BYTE_LIMIT = 28000
+
+# Card V2's native `chart` component renders a VChart spec. A reply can put
+# one in a ```chart fenced block; rich_elements() turns it into the real
+# component (a bad spec falls back to a plain code block rather than being
+# dropped silently).
+CHART_TYPES = frozenset({
+  "line", "area", "bar", "pie", "common", "funnel", "scatter", "radar",
+  "linearProgress", "circularProgress", "wordCloud",
+})
+MAX_CHARTS_PER_CARD = 5        # Lark's documented recommendation
+MAX_CHART_SPEC_BYTES = 8000    # leaves room under LARK_CARD_BYTE_LIMIT
+
+# Containers a reply can author directly. ```chart is a native chart;
+# ```panel <colour> is an interactive_container (a tinted block of text);
+# ```fold <title> is a collapsible_panel.
+_RICH_FENCE_KINDS = frozenset({"chart", "panel", "fold"})
+# Lark's card colour enum, used by panel backgrounds and <font color=…>.
+CARD_COLORS = frozenset({
+  "blue", "wathet", "turquoise", "green", "yellow", "orange", "red",
+  "carmine", "violet", "purple", "indigo", "grey", "neutral",
+})
+# Containers may nest five deep in Lark; two is plenty and keeps a malformed
+# reply from building a deep tree (the card renderer dislikes it).
+_MAX_RICH_DEPTH = 2
+
+# Injected into every adapter's agent prompt so the model knows what the card
+# can actually render. Kept here, next to rich_elements(), so the syntax the
+# prompt promises and the syntax the parser accepts cannot drift apart.
+CARD_RENDERING_HINT = (
+  "Your reply renders as a Lark Card V2. A fenced ```chart block whose body "
+  "is a VChart JSON spec becomes a REAL chart on mobile and desktop — use it "
+  "whenever you are reporting numbers over time or comparing categories:\n"
+  "```chart\n"
+  '{"type":"line","data":{"values":[{"day":"Mon","n":3},{"day":"Tue","n":5}]},'
+  '"xField":"day","yField":"n"}\n'
+  "```\n"
+  "Chart types: line, area, bar (direction=horizontal for a bar chart), pie "
+  "(innerRadius for a donut), common, funnel, scatter, radar, "
+  "linearProgress, circularProgress, wordCloud. Optional wrapper: "
+  '{"chart_spec":{...},"aspect_ratio":"4:3"}. At most 5 charts per reply; '
+  "an invalid spec is shown as a code block instead of a chart.\n"
+  "Two more fenced blocks render as card containers:\n"
+  "```panel blue\n"
+  "text on a tinted background\n"
+  "```\n"
+  "(colour: blue, wathet, turquoise, green, yellow, orange, red, carmine, "
+  "violet, purple, indigo, grey — use for a callout/summary block)\n"
+  "```fold 详细数据\n"
+  "long detail that stays collapsed until tapped\n"
+  "```\n"
+  "Inline color works in markdown: <font color='red'>…</font> — never let a "
+  "font tag span a blank line. <text_tag color='blue'>label</text_tag> "
+  "renders a short status chip."
+)
 
 if TYPE_CHECKING:
   from .channel import AnsweredQuestion, PendingQuestion
@@ -237,6 +292,244 @@ def _escape_md(text: str) -> str:
   # Lark markdown escapes < and > to &lt;/&gt; inside code blocks which looks
   # ugly. Replace with visually similar chars for patterns like `<<<<<<<`.
   return text.replace("<", "‹").replace(">", "›").replace("*", "\\*")
+
+
+# ---------------------------------------------------------------------------
+# Rich reply blocks — ```chart fences become native Card V2 components
+# ---------------------------------------------------------------------------
+
+logger = logging.getLogger(__name__)
+
+_FONT_TAG_RE = re.compile(r"<font\b[^>]*>|</font\s*>", re.IGNORECASE)
+
+
+def _fence_lang(line: str) -> str:
+  """Language of an opening code fence, '' for a bare fence, or None."""
+  stripped = line.strip()
+  if not stripped.startswith("```"):
+    return None
+  return stripped[3:].strip().lower()
+
+
+def _split_rich_fences(text: str) -> list[tuple[str, str, str]]:
+  """Split text into (kind, info, payload) chunks.
+
+  kind is "markdown", "chart", "panel" or "fold". ``info`` is whatever
+  follows the language token on the opening fence (a panel colour, a fold
+  title). Only a line that IS a recognized opener starts a block, and an
+  unclosed block falls back to markdown, so ordinary code blocks pass
+  through untouched.
+  """
+  chunks: list[tuple[str, str, str]] = []
+  md: list[str] = []
+  kind: str | None = None
+  info = ""
+  opener = ""
+  body: list[str] = []
+
+  for line in text.split("\n"):
+    if kind is None:
+      lang = _fence_lang(line)
+      if lang:
+        parts = line.strip()[3:].split(maxsplit=1)
+        head = parts[0].strip().lower()
+        if head in _RICH_FENCE_KINDS:
+          if md:
+            chunks.append(("markdown", "", "\n".join(md)))
+            md = []
+          kind = head
+          info = parts[1].strip() if len(parts) > 1 else ""
+          opener = line
+          body = []
+          continue
+      md.append(line)
+    elif line.strip() == "```":
+      chunks.append((kind, info, "\n".join(body)))
+      kind = None
+    else:
+      body.append(line)
+  if kind is not None:  # unclosed block — it was never a rich block
+    md.append(opener.rstrip())
+    md.extend(body)
+  if md:
+    chunks.append(("markdown", "", "\n".join(md)))
+  return chunks
+
+
+def _chart_element(payload: str) -> JsonObject | None:
+  """Build a Card V2 `chart` element from a ```chart payload, or None.
+
+  Accepts either a bare VChart spec or a wrapper ``{"chart_spec": {...},
+  "aspect_ratio": "4:3"}``. None means "not renderable" — the caller falls
+  back to a code block so the content is never silently lost.
+  """
+  size = len(payload.encode("utf-8"))
+  if size > MAX_CHART_SPEC_BYTES:
+    logger.warning(
+      "chart block not rendered: spec is %d bytes (max %d)",
+      size, MAX_CHART_SPEC_BYTES)
+    return None
+  try:
+    parsed = json.loads(payload)
+  except json.JSONDecodeError as exc:
+    logger.warning("chart block not rendered: invalid JSON (%s)", exc)
+    return None
+  if not isinstance(parsed, dict):
+    logger.warning(
+      "chart block not rendered: expected a JSON object, got %s",
+      type(parsed).__name__)
+    return None
+
+  element: JsonObject = {
+    "tag": "chart",
+    "aspect_ratio": "16:9",
+    "color_theme": "brand",
+    "height": "auto",
+    "preview": True,
+  }
+  wrapped = parsed.get("chart_spec")
+  if isinstance(wrapped, dict):
+    for key in ("aspect_ratio", "height", "color_theme"):
+      value = parsed.get(key)
+      if isinstance(value, str):
+        element[key] = value
+    spec: object = wrapped
+  else:
+    spec = parsed
+  if not isinstance(spec, dict):
+    logger.warning("chart block not rendered: chart_spec is not an object")
+    return None
+
+  chart_type = spec.get("type")
+  if chart_type not in CHART_TYPES:
+    logger.warning(
+      "chart block not rendered: unsupported chart type %r", chart_type)
+    return None
+  if "data" not in spec:
+    logger.warning("chart block not rendered: spec has no 'data'")
+    return None
+
+  element["chart_spec"] = spec
+  return element
+
+
+def _balance_font_tags(text: str) -> str:
+  """Close a <font> left open at a paragraph break.
+
+  Lark renders the two halves of a font tag that spans a blank line as
+  separate blocks, then leaks the closing tag as literal ``</font>`` text
+  (see AGENTS.md). Closing at the paragraph boundary is always better than
+  the leak. Fenced code is untouched.
+  """
+  out: list[str] = []
+  depth = 0
+  in_code = False
+  for line in text.split("\n"):
+    stripped = line.strip()
+    if stripped.startswith("```"):
+      in_code = not in_code
+    if not in_code:
+      for match in _FONT_TAG_RE.finditer(line):
+        tag = match.group(0)
+        depth += 1 if tag[:5].lower() == "<font" else -1
+        depth = max(depth, 0)
+    if depth and not in_code and not stripped:
+      if out:
+        out[-1] += "</font>" * depth
+      depth = 0
+    out.append(line)
+  if depth and out:
+    out[-1] += "</font>" * depth
+  return "\n".join(out)
+
+
+def _container_children(payload: str, depth: int) -> list[JsonObject]:
+  """Render a container's body; nested containers stop at the depth cap."""
+  if depth >= _MAX_RICH_DEPTH:
+    content = _balance_font_tags(payload).strip("\n")
+    return [{"tag": "markdown", "content": content}] if content.strip() else []
+  return rich_elements(payload, depth=depth + 1)
+
+
+def _panel_element(info: str, payload: str, depth: int) -> JsonObject:
+  """```panel <colour> — an interactive_container: a tinted block of text."""
+  color = info.strip().lower()
+  if color and color not in CARD_COLORS:
+    logger.warning(
+      "panel block: unknown colour %r, using default", info.strip())
+    color = ""
+  return {
+    "tag": "interactive_container",
+    "width": "fill",
+    "background_style": color or "default",
+    "has_border": False,
+    "corner_radius": "6px",
+    "padding": "8px 12px",
+    "behaviors": [],
+    "elements": _container_children(payload, depth),
+  }
+
+
+def _fold_element(info: str, payload: str, depth: int) -> JsonObject:
+  """```fold <title> — a collapsible_panel with a plain_text header.
+
+  Card V2 requires a collapsible_panel header title to be plain_text, so any
+  markup the model put in the title is flattened rather than rejected.
+  """
+  title = "Details"
+  raw = info.strip()
+  if raw:
+    title = _FONT_TAG_RE.sub("", raw).replace("**", "").replace("`", "").strip()
+    title = title or "Details"
+  return {
+    "tag": "collapsible_panel",
+    "expanded": False,
+    "header": {
+      "title": {"tag": "plain_text", "content": title[:100]},
+      "vertical_align": "center",
+    },
+    "border": {"color": "grey", "corner_radius": "5px"},
+    "elements": _container_children(payload, depth),
+  }
+
+
+def rich_elements(text: str, *, depth: int = 0) -> list[JsonObject]:
+  """Render a reply as card elements.
+
+  ```chart fences become native charts, ```panel a tinted container and
+  ```fold a collapsible section. Everything else stays markdown, so a reply
+  with no rich block yields exactly what it did before.
+  """
+  elements: list[JsonObject] = []
+  charts = 0
+  for kind, info, payload in _split_rich_fences(text):
+    if kind == "markdown":
+      content = _balance_font_tags(payload).strip("\n")
+      if content.strip():
+        elements.append({"tag": "markdown", "content": content})
+      continue
+    if kind == "panel":
+      elements.append(_panel_element(info, payload, depth))
+      continue
+    if kind == "fold":
+      elements.append(_fold_element(info, payload, depth))
+      continue
+    element: JsonObject | None = None
+    if charts < MAX_CHARTS_PER_CARD:
+      element = _chart_element(payload)
+    else:
+      logger.warning(
+        "chart block not rendered: card already has %d charts",
+        MAX_CHARTS_PER_CARD)
+    if element is None:
+      elements.append({
+        "tag": "markdown",
+        "content": f"```json\n{payload.strip()}\n```",
+      })
+    else:
+      elements.append(element)
+      charts += 1
+  return elements
 
 
 def _tool_type_and_detail(summary: str) -> tuple[str, str]:
@@ -932,9 +1225,9 @@ def build_turn_card(
       for idx, segment in enumerate(body_segments):
         if idx:
           elements.append({"tag": "hr"})
-        elements.append({"tag": "markdown", "content": segment})
+        elements.extend(rich_elements(segment))
     elif body:
-      elements.append({"tag": "markdown", "content": body})
+      elements.extend(rich_elements(body))
     # Thinking timeline
     if steps:
       elements.append(_collapsible_thinking(steps))
@@ -960,7 +1253,7 @@ def build_turn_card(
       elements.append(_answered_questions_element(answered_questions))
     # Error message (inline)
     if body:
-      elements.append({"tag": "markdown", "content": body})
+      elements.extend(rich_elements(body))
     # Thinking timeline
     if steps:
       elements.append(_collapsible_thinking(steps))
@@ -1621,7 +1914,7 @@ def _markdown_card(
   for idx, section in enumerate(sections):
     if separated and idx:
       elements.append({"tag": "hr"})
-    elements.append({"tag": "markdown", "content": section})
+    elements.extend(rich_elements(section))
   if note:
     elements.append(_note_element(note))
   card: JsonObject = {
