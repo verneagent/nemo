@@ -263,15 +263,31 @@ def test_codex_prepare_prompt_injects_system_prompt_on_first_turn():
   out = agent._prepare_prompt("hello")
   assert "<system_instructions>" in out
   assert "Be extra polite." in out
+  # The card hint rides along even when a user prompt file is configured.
+  assert "```chart" in out
   assert out.endswith("hello")
   # After a session is established, subsequent turns do NOT re-inject.
   agent._session_id = "sess-1"
   assert agent._prepare_prompt("next") == "next"
 
 
-def test_codex_prepare_prompt_noop_without_system_prompt():
+def test_codex_prepare_prompt_always_injects_the_card_hint():
+  """Codex has no Nemo system prompt, so the card-rendering hint is the ONLY
+  way the model learns that ```chart / ```panel / ```fold render."""
   agent = CodexCodingAgent({}, "oc_1", _DummyDB(), _DummyChannel())
-  assert agent._prepare_prompt("hello") == "hello"
+  out = agent._prepare_prompt("hello")
+  assert "<system_instructions>" in out
+  assert "```chart" in out and "```fold" in out
+  assert out.endswith("hello")
+
+
+def test_control_without_the_hint_constant_codex_promises_no_chart(monkeypatch):
+  """Permanent control: the chart syntax the model is told about comes from
+  CARD_RENDERING_HINT, not from anything else in the prompt."""
+  monkeypatch.setattr("nemo.codex_agent.CARD_RENDERING_HINT", "")
+  agent = CodexCodingAgent({}, "oc_1", _DummyDB(), _DummyChannel())
+  out = agent._prepare_prompt("hello")
+  assert "```chart" not in out
 
 
 def test_claude_system_prompt_appended_to_agent_prompt():
@@ -443,7 +459,10 @@ def test_codex_run_turn_maps_events():
     assert isinstance(events[2], AnswerEvent)
     assert events[2].text == "Done"
     assert isinstance(events[3], DoneEvent)
-    assert proc.stdin.writes == [b"fix it"]
+    # First turn of a thread: the card hint is prepended, so the write ENDS
+    # with the user's prompt rather than being it.
+    assert len(proc.stdin.writes) == 1
+    assert proc.stdin.writes[0].endswith(b"fix it")
     assert proc.stdin.closed is True
 
   asyncio.run(_run())
@@ -661,8 +680,10 @@ def test_codex_backend_failure_retries_before_progress():
       _, usage = await agent.run_turn("continue", events.append)
 
     assert exec_mock.call_count == 2
-    assert fail.stdin.writes == [b"continue"]
-    assert ok.stdin.writes == [b"continue"]
+    # The first attempt never established a thread, so BOTH attempts carry
+    # the first-turn instruction prefix and end with the user's prompt.
+    assert fail.stdin.writes[0].endswith(b"continue")
+    assert ok.stdin.writes[0].endswith(b"continue")
     assert any(
       isinstance(e, ProgressEvent) and "retrying (2/3)" in e.summary
       for e in events

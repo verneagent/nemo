@@ -16,6 +16,7 @@ from asyncio.subprocess import Process
 from typing import Callable
 
 from .channel import Channel
+from .cards import CARD_RENDERING_HINT
 from .coding_agent import CodingAgent, EndpointConfig
 from .db import Database
 from .turn import (
@@ -539,13 +540,17 @@ class CodexCodingAgent(CodingAgent):
     if self._read_only and self._fork_note_pending:
       self._fork_note_pending = False
       return f"{_CODEX_FORK_DIRECTIVE.format(project=self._project_dir)}\n\n{prompt}"
-    # Codex SDK has no system-prompt field, so inject custom instructions
-    # by prepending to the first turn of a thread. Subsequent turns inherit
-    # them via the persisted thread context.
-    if self._system_prompt and not self._session_id:
+    # Codex SDK has no system-prompt field, so inject instructions by
+    # prepending to the first turn of a thread. Subsequent turns inherit them
+    # via the persisted thread context. The card hint always goes in: without
+    # it the model has no idea a ```chart / ```panel / ```fold block renders.
+    if not self._session_id:
+      instructions = CARD_RENDERING_HINT
+      if self._system_prompt:
+        instructions = f"{self._system_prompt}\n\n{instructions}"
       return (
         "<system_instructions>\n"
-        f"{self._system_prompt}\n"
+        f"{instructions}\n"
         "</system_instructions>\n\n"
         f"{prompt}"
       )

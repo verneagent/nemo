@@ -73,6 +73,7 @@ from typing import Callable
 import pyte
 
 from .channel import Channel
+from .cards import CARD_RENDERING_HINT
 from .coding_agent import CodingAgent, EndpointConfig
 from .db import Database
 from .sessions import claude_project_slug
@@ -866,6 +867,14 @@ class ClaudeCliCodingAgent(CodingAgent):
       # The interactive CLI takes a session-wide --effort flag (low/medium/
       # high/max), so we set it at spawn; /effort changes flow through reset().
       argv += ["--effort", self._effort]
+    # The pty adapter has no SDK options object, so the Nemo instructions ride
+    # the CLI's own append flag. Without this the model never learns that
+    # ```chart / ```panel / ```fold blocks render (and never sees a user
+    # --system-prompt file either).
+    instructions = CARD_RENDERING_HINT
+    if self._system_prompt:
+      instructions = f"{self._system_prompt}\n\n{instructions}"
+    argv += ["--append-system-prompt", instructions]
     if self._settings_path:
       # Trusted hook injection (Phase 2). Project .claude/settings.json hooks are
       # trust-gated and won't fire, but --settings is an explicit trusted source.

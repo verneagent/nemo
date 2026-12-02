@@ -551,3 +551,29 @@ def test_reset_clear_creates_fresh_session() -> None:
   asyncio.run(agent.reset(agent._project_dir, agent._model, resume=""))
   assert agent._session_id == ""
   assert spawned_with == [""], f"expected fresh session, got spawn({spawned_with})"
+
+
+def test_build_argv_appends_the_card_rendering_hint() -> None:
+  """The pty adapter has no SDK options object — the card hint must ride the
+  CLI's --append-system-prompt or the model never learns the rich blocks."""
+  a = _agent()
+  argv = a._build_argv()
+  assert "--append-system-prompt" in argv
+  hint = argv[argv.index("--append-system-prompt") + 1]
+  assert "```chart" in hint and "```panel" in hint
+
+
+def test_build_argv_keeps_the_user_system_prompt_with_the_hint() -> None:
+  a = _agent(system_prompt="Be terse.")
+  hint = a._build_argv()[a._build_argv().index("--append-system-prompt") + 1]
+  assert hint.startswith("Be terse.")
+  assert "```chart" in hint
+
+
+def test_control_without_the_hint_constant_cli_promises_no_chart(
+    monkeypatch,
+) -> None:
+  """Permanent control: the chart syntax comes from CARD_RENDERING_HINT."""
+  monkeypatch.setattr("nemo.claude_cli_agent.CARD_RENDERING_HINT", "")
+  hint = _agent()._build_argv()
+  assert "```chart" not in " ".join(hint)

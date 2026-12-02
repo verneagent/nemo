@@ -65,9 +65,11 @@ Lark-connected coding agent daemon. Repo focus:
   (tinted background) and ```` ```fold <title> ```` into a
   `collapsible_panel`. Anything invalid falls back to a `json` code block —
   never dropped silently. The syntax the model is told about lives next to
-  the parser as `CARD_RENDERING_HINT` (injected by the claude and opencode
-  adapters), so the two cannot drift apart. Inline `<font color=…>` is
-  balanced at paragraph breaks; a tag spanning a blank line leaks a bare
+  the parser as `CARD_RENDERING_HINT`, so the two cannot drift apart. Every
+  adapter injects it: claude/opencode build it into their agent prompt,
+  codex prepends it as `<system_instructions>` on a thread's first turn,
+  claude-cli passes it via `--append-system-prompt`. Inline `<font color=…>`
+  is balanced at paragraph breaks; a tag spanning a blank line leaks a bare
   `</font>`.
 - **Lark's silent limits are enforced by the renderer, not just the prompt.**
   A card that breaks one of them is accepted with `code=0` and renders
