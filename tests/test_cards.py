@@ -1687,7 +1687,7 @@ def test_panel_fence_becomes_an_interactive_container():
   assert len(els) == 1
   el = els[0]
   assert el["tag"] == "interactive_container"
-  assert el["background_style"] == "orange"
+  assert el["background_style"] == "nemo_bg_orange"
   assert el["elements"][0]["tag"] == "markdown"
   assert "Spend spike" in el["elements"][0]["content"]
 
@@ -1702,6 +1702,74 @@ def test_panel_with_an_unknown_colour_falls_back(caplog):
     el = rich_elements("```panel neongreen\nx\n```")[0]
   assert el["background_style"] == "default"
   assert "unknown colour" in caplog.text
+
+
+# --- panel tint contrast: light in light mode, dark in dark mode -----------
+
+def _rgba_luminance(value: str) -> float:
+  """Rough relative luminance of an rgba() string (0 = black, 1 = white)."""
+  import re
+  m = re.fullmatch(r"rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*[\d.]+)?\)", value)
+  assert m, f"not an rgba colour: {value}"
+  r, g, b = (int(m.group(i)) / 255 for i in (1, 2, 3))
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def test_every_panel_tint_is_light_in_light_mode_and_dark_in_dark_mode():
+  """Black body text needs a LIGHT background in light mode and white body
+  text needs a DARK one in dark mode. Lark's built-in enum colours are
+  saturated (the pure green made black text unreadable — 2026-12-06), so
+  every tint we emit must be theme-aware and sit at the right end."""
+  from nemo.cards import PANEL_TINTS
+  for name, (light, dark) in PANEL_TINTS.items():
+    assert _rgba_luminance(light) >= 0.85, f"{name} light tint too dark"
+    assert _rgba_luminance(dark) <= 0.20, f"{name} dark tint too light"
+
+
+def test_a_card_declares_the_panel_tints_it_uses():
+  card = build_turn_card("done", body="```panel green\nok\n```", elapsed=1)
+  assert card["config"]["update_multi"] is True
+  colors = card["config"]["style"]["color"]
+  assert set(colors) == {"nemo_bg_green"}
+  assert _rgba_luminance(colors["nemo_bg_green"]["light_mode"]) >= 0.85
+  assert _rgba_luminance(colors["nemo_bg_green"]["dark_mode"]) <= 0.20
+
+
+def test_a_card_without_panels_declares_no_custom_colors():
+  card = build_turn_card("done", body="plain text", elapsed=1)
+  assert "style" not in card["config"]
+  assert card["config"] == {"update_multi": True}
+
+
+def test_every_panel_tint_a_card_references_is_declared_in_its_config():
+  """A background_style token that is not declared renders with NO tint
+  (silently), so the config and the elements must agree."""
+  body = "```panel violet\na\n```\n\n```panel blue\nb\n```"
+  card = build_turn_card("done", body=body, elapsed=1)
+  referenced = {
+    el["background_style"] for el in card["body"]["elements"]
+    if el.get("tag") == "interactive_container"}
+  assert referenced == {"nemo_bg_violet", "nemo_bg_blue"}
+  assert referenced <= set(card["config"]["style"]["color"])
+
+
+def test_sections_card_also_declares_its_panel_tints():
+  card = build_markdown_card("```panel red\nalert\n```", title="Alerts")
+  assert "nemo_bg_red" in card["config"]["style"]["color"]
+
+
+def test_control_a_fixed_config_loses_the_panel_tints(monkeypatch):
+  """Permanent control: reverting _card_config to the old fixed config
+  leaves the panel referencing an undeclared tint — it would render with no
+  background at all (and dark mode text would be unreadable)."""
+  monkeypatch.setattr(
+    "nemo.cards._card_config", lambda elements: {"update_multi": True})
+  card = build_turn_card("done", body="```panel green\nok\n```", elapsed=1)
+  assert "style" not in card["config"]
+  panel = next(el for el in card["body"]["elements"]
+               if el.get("tag") == "interactive_container")
+  assert panel["background_style"] == "nemo_bg_green"
+
 
 
 def test_fold_fence_becomes_a_collapsible_panel():
@@ -1730,11 +1798,9 @@ def test_chart_inside_a_panel_is_still_a_chart():
     "```\n"
     "```"
   )
-  # Nested fences are ambiguous by nature; the panel wins and the inner
-  # ```chart stays part of its body text — verify at least that the panel
-  # renders and nothing raises.
   els = rich_elements(md)
   assert els[0]["tag"] == "interactive_container"
+  assert els[0]["elements"][0]["tag"] == "chart"
 
 
 def test_control_unknown_fence_language_is_never_a_container():
@@ -1826,3 +1892,43 @@ def test_is_card_oversized_counts_nested_elements():
   assert is_card_oversized(card) is True
   card["body"]["elements"][0]["elements"] = many[:-1]
   assert is_card_oversized(card) is False
+
+
+def test_nested_code_fence_does_not_close_the_container():
+  """A ```python block inside a fold must not end the fold at its own
+  closing fence (the first live demo lost the rest of the fold to this)."""
+  md = (
+    "```fold 代码\n"
+    "```python\n"
+    "print(1)\n"
+    "```\n"
+    "fenced done\n"
+    "```"
+  )
+  els = rich_elements(md)
+  assert len(els) == 1
+  assert els[0]["tag"] == "collapsible_panel"
+  body = els[0]["elements"][0]["content"]
+  assert "print(1)" in body
+  assert "fenced done" in body
+
+
+def test_nested_chart_fence_inside_a_panel_renders_the_chart():
+  md = (
+    "```panel blue\n"
+    "```chart\n"
+    '{"type":"line","data":{"values":[{"x":1,"y":2}]},"xField":"x","yField":"y"}\n'
+    "```\n"
+    "```"
+  )
+  els = rich_elements(md)
+  assert len(els) == 1
+  assert els[0]["tag"] == "interactive_container"
+  assert els[0]["elements"][0]["tag"] == "chart"
+
+
+def test_container_ends_at_the_first_bare_fence_when_nothing_was_opened():
+  """No nested opener → the bare fence is the container's own close."""
+  els = rich_elements("```fold T\nbody\n```\nafter")
+  assert [el["tag"] for el in els] == ["collapsible_panel", "markdown"]
+  assert "after" in els[1]["content"]

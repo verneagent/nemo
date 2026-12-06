@@ -71,6 +71,17 @@ Lark-connected coding agent daemon. Repo focus:
   claude-cli passes it via `--append-system-prompt`. Inline `<font color=…>`
   is balanced at paragraph breaks; a tag spanning a blank line leaks a bare
   `</font>`.
+- **Panel tints are theme-aware custom colours, never Lark's enum colours.**
+  Lark's `background_style` enum values are saturated (a `green` panel put
+  black body text on a mid-tone green, unreadable — 2026-12-06). `cards.py`
+  therefore emits `background_style: "nemo_bg_<name>"` and declares that
+  token in `config.style.color` as a `light_mode` / `dark_mode` RGBA pair —
+  a light tint in light mode (black text) and a dark one in dark mode (white
+  text). `_card_config(elements)` walks the built elements and declares
+  exactly the tints the card uses; both card builders that can contain rich
+  blocks (`build_turn_card`, `_markdown_card`) must pass `_card_config(elements)`
+  rather than a fixed config, or the token renders with no background at all.
+  `PANEL_TINTS` is the single source of truth for the values.
 - **Lark's silent limits are enforced by the renderer, not just the prompt.**
   A card that breaks one of them is accepted with `code=0` and renders
   empty/wrong, so `cards.py` guards each at build time: >4 tables in one

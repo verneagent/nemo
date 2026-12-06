@@ -68,6 +68,27 @@ CARD_COLORS = frozenset({
   "blue", "wathet", "turquoise", "green", "yellow", "orange", "red",
   "carmine", "violet", "purple", "indigo", "grey", "neutral",
 })
+# Panel backgrounds are OUR tints rather than the enum values: the saturated
+# enums (green/red/blue…) render as solid fills that the default dark text
+# disappears into (2026-12-06, first live demo — "纯绿色" + black text).
+# Each tint is declared for BOTH themes via config.style.color, so the panel
+# stays a light wash in light mode and a dark wash in dark mode.
+PANEL_TINTS: dict[str, tuple[str, str]] = {
+  "blue": ("rgba(232,241,254,1)", "rgba(26,38,58,1)"),
+  "wathet": ("rgba(232,246,254,1)", "rgba(22,40,52,1)"),
+  "turquoise": ("rgba(228,247,246,1)", "rgba(18,44,44,1)"),
+  "green": ("rgba(232,246,232,1)", "rgba(24,42,28,1)"),
+  "yellow": ("rgba(255,249,224,1)", "rgba(48,42,18,1)"),
+  "orange": ("rgba(255,240,228,1)", "rgba(52,34,20,1)"),
+  "red": ("rgba(254,233,233,1)", "rgba(54,24,24,1)"),
+  "carmine": ("rgba(254,232,240,1)", "rgba(54,20,34,1)"),
+  "violet": ("rgba(244,234,254,1)", "rgba(38,26,54,1)"),
+  "purple": ("rgba(240,234,254,1)", "rgba(34,26,54,1)"),
+  "indigo": ("rgba(234,238,254,1)", "rgba(26,30,58,1)"),
+  "grey": ("rgba(245,246,247,1)", "rgba(38,39,41,1)"),
+  "neutral": ("rgba(245,246,247,1)", "rgba(38,39,41,1)"),
+}
+_PANEL_STYLE_NAMES = frozenset(f"nemo_bg_{name}" for name in PANEL_TINTS)
 # Containers may nest five deep in Lark; two is plenty and keeps a malformed
 # reply from building a deep tree (the card renderer dislikes it).
 _MAX_RICH_DEPTH = 2
@@ -93,7 +114,9 @@ CARD_RENDERING_HINT = (
   "text on a tinted background\n"
   "```\n"
   "(colour: blue, wathet, turquoise, green, yellow, orange, red, carmine, "
-  "violet, purple, indigo, grey — use for a callout/summary block)\n"
+  "violet, purple, indigo, grey — use for a callout/summary block; the tint "
+  "is light in light mode and dark in dark mode, so plain body text stays "
+  "readable in both themes)\n"
   "```fold 详细数据\n"
   "long detail that stays collapsed until tapped\n"
   "```\n"
@@ -330,7 +353,9 @@ def _split_rich_fences(text: str) -> list[tuple[str, str, str]]:
   follows the language token on the opening fence (a panel colour, a fold
   title). Only a line that IS a recognized opener starts a block, and an
   unclosed block falls back to markdown, so ordinary code blocks pass
-  through untouched.
+  through untouched. A language-tagged fence INSIDE a container (a
+  ```python block in a fold) is tracked so its closing fence does not end
+  the container early.
   """
   chunks: list[tuple[str, str, str]] = []
   md: list[str] = []
@@ -338,6 +363,7 @@ def _split_rich_fences(text: str) -> list[tuple[str, str, str]]:
   info = ""
   opener = ""
   body: list[str] = []
+  inner = 0
 
   for line in text.split("\n"):
     if kind is None:
@@ -353,13 +379,25 @@ def _split_rich_fences(text: str) -> list[tuple[str, str, str]]:
           info = parts[1].strip() if len(parts) > 1 else ""
           opener = line
           body = []
+          inner = 0
           continue
       md.append(line)
-    elif line.strip() == "```":
-      chunks.append((kind, info, "\n".join(body)))
-      kind = None
     else:
-      body.append(line)
+      stripped = line.strip()
+      if not stripped.startswith("```"):
+        body.append(line)
+      elif stripped == "```":
+        if inner:
+          # A ```python (etc.) fence opened inside the container; this bare
+          # fence closes THAT block, not the container.
+          inner -= 1
+          body.append(line)
+        else:
+          chunks.append((kind, info, "\n".join(body)))
+          kind = None
+      else:
+        inner += 1
+        body.append(line)
   if kind is not None:  # unclosed block — it was never a rich block
     md.append(opener.rstrip())
     md.extend(body)
@@ -499,20 +537,60 @@ def _container_children(payload: str, depth: int) -> list[JsonObject]:
 def _panel_element(info: str, payload: str, depth: int) -> JsonObject:
   """```panel <colour> — an interactive_container: a tinted block of text."""
   color = info.strip().lower()
-  if color and color not in CARD_COLORS:
+  if color and color not in PANEL_TINTS:
     logger.warning(
       "panel block: unknown colour %r, using default", info.strip())
     color = ""
   return {
     "tag": "interactive_container",
     "width": "fill",
-    "background_style": color or "default",
+    "background_style": f"nemo_bg_{color}" if color else "default",
     "has_border": False,
     "corner_radius": "6px",
     "padding": "8px 12px",
     "behaviors": [],
     "elements": _container_children(payload, depth),
   }
+
+
+def _used_panel_tints(node: JsonValue) -> list[str]:
+  """The panel tints a card actually references, in first-seen order."""
+  found: list[str] = []
+
+  def walk(item: JsonValue) -> None:
+    if isinstance(item, list):
+      for child in item:
+        walk(child)
+      return
+    if not isinstance(item, dict):
+      return
+    background = item.get("background_style")
+    if (isinstance(background, str) and background in _PANEL_STYLE_NAMES
+        and background not in found):
+      found.append(background)
+    for value in item.values():
+      walk(value)
+
+  walk(node)
+  return found
+
+
+def _card_config(elements: list[JsonObject]) -> JsonObject:
+  """Card config, declaring only the panel tints this card uses.
+
+  ``config.style.color`` is the documented way to define a colour usable by
+  components; declaring the tints here (light + dark) is what keeps the
+  panel readable in both themes.
+  """
+  config: JsonObject = {"update_multi": True}
+  used = _used_panel_tints(elements)
+  if used:
+    colors: JsonObject = {}
+    for name in used:
+      light, dark = PANEL_TINTS[name[len("nemo_bg_"):]]
+      colors[name] = {"light_mode": light, "dark_mode": dark}
+    config["style"] = {"color": colors}
+  return config
 
 
 def _fold_element(info: str, payload: str, depth: int) -> JsonObject:
@@ -1337,7 +1415,7 @@ def build_turn_card(
 
   card: JsonObject = {
     "schema": "2.0",
-    "config": {"update_multi": True},
+    "config": _card_config(elements),
     "body": {"direction": "vertical", "elements": elements},
   }
   if header:
@@ -1985,7 +2063,7 @@ def _markdown_card(
     elements.append(_note_element(note))
   card: JsonObject = {
     "schema": "2.0",
-    "config": {"update_multi": True},
+    "config": _card_config(elements),
     "body": {"direction": "vertical", "elements": elements},
   }
   if title:
