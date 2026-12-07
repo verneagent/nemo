@@ -355,7 +355,7 @@ def _parse_vision(
 
 
 _KNOWN_AGENT_KINDS: frozenset[str] = frozenset(
-  ("claude", "codex", "opencode", "claude-cli"))
+  ("claude", "codex", "opencode", "claude-cli", "antigravity"))
 
 
 def _parse_agents(raw: object, default: tuple[str, ...]) -> tuple[str, ...]:

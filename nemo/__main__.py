@@ -79,6 +79,23 @@ def _ensure_opencode_cli() -> None:
   sys.exit(1)
 
 
+def _ensure_antigravity_cli() -> None:
+  """Ensure the Antigravity CLI (``agy``) is available.
+
+  Resolution lives in the adapter because the daemon's PATH does not always
+  include ``~/.local/bin`` where the installer puts ``agy``."""
+  from .antigravity_agent import _resolve_agy_path
+  path = _resolve_agy_path()
+  if path:
+    return
+  print(
+    "Error: Antigravity CLI (agy) not found. Install it, ensure it is on "
+    "PATH, or set NEMO_AGY_PATH.",
+    file=sys.stderr,
+  )
+  sys.exit(1)
+
+
 def _ensure_agent_runtime(agent: str) -> None:
   if agent == "claude":
     _ensure_claude_sdk()
@@ -91,6 +108,9 @@ def _ensure_agent_runtime(agent: str) -> None:
     return
   if agent == "opencode":
     _ensure_opencode_cli()
+    return
+  if agent == "antigravity":
+    _ensure_antigravity_cli()
     return
   print(f"Error: unsupported agent '{agent}'", file=sys.stderr)
   sys.exit(1)
@@ -369,7 +389,8 @@ def main():
   parser.add_argument("--chat-name", default="", help="Find chat by name substring")
   parser.add_argument("--project-dir", default=".", help="Project directory (default: cwd)")
   parser.add_argument("--agent", default="claude",
-                      choices=["claude", "codex", "opencode", "claude-cli"],
+                      choices=["claude", "codex", "opencode", "claude-cli",
+                               "antigravity"],
                       help="Coding agent runtime (default: claude)")
   parser.add_argument("--model", default="", help="Model to use (agent default if omitted)")
   parser.add_argument("--effort", default="", choices=["", "low", "medium", "high", "max"],

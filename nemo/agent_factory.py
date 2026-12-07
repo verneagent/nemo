@@ -15,6 +15,7 @@ import subprocess
 from dataclasses import dataclass, field
 from typing import Literal, get_args
 
+from .antigravity_agent import AntigravityCodingAgent
 from .channel import Channel
 from .claude_agent import ClaudeCodingAgent
 from .claude_cli_agent import ClaudeCliCodingAgent
@@ -23,7 +24,8 @@ from .codex_agent import CodexCodingAgent
 from .db import Database
 from .opencode_agent import OpenCodeCodingAgent
 
-type AgentKind = Literal["claude", "codex", "opencode", "claude-cli"]
+type AgentKind = Literal[
+  "claude", "codex", "opencode", "claude-cli", "antigravity"]
 
 AGENT_KINDS: frozenset[str] = frozenset(get_args(AgentKind.__value__))
 
@@ -54,6 +56,9 @@ _DEFAULT_MODEL_BY_AGENT: dict[AgentKind, str] = {
   "codex": "gpt-5.5",
   # OpenCode resolves the configured default model on its side.
   "opencode": "default",
+  # Antigravity also resolves its default on the CLI side; `agy models`
+  # lists the live set for the signed-in account.
+  "antigravity": "default",
 }
 
 @dataclass(frozen=True)
@@ -109,6 +114,14 @@ _CATALOG_BY_AGENT: dict[AgentKind, ModelCatalog] = {
       "Dynamic models come from the local OpenCode config. Use full "
       "`provider/model` names from `opencode models`, or `default` to keep "
       "OpenCode's configured default."
+    ),
+  ),
+  # The live list comes from `agy models` (requires a signed-in CLI);
+  # `default` keeps whatever the CLI would pick on its own.
+  "antigravity": ModelCatalog(
+    note=(
+      "Dynamic models come from `agy models` for the CLI's signed-in "
+      "account. Use a model id shown there, or `default`."
     ),
   ),
 }
@@ -195,6 +208,13 @@ def model_catalog_for_agent(
     presets = _preset_names_for_agent(agent)
     visible = tuple(dict.fromkeys((*models, *presets)))
     return ModelCatalog(visible=visible, note=note)
+  if agent == "antigravity":
+    from .antigravity_agent import query_model_catalog_data
+    models, note = query_model_catalog_data()
+    presets = _preset_names_for_agent(agent)
+    # `default` first: it is always valid and means "let agy decide".
+    visible = tuple(dict.fromkeys(("default", *models, *presets)))
+    return ModelCatalog(visible=visible, note=note)
   if agent == "codex":
     base = query_codex_model_catalog()
     presets = _preset_names_for_agent(agent)
@@ -249,6 +269,16 @@ def is_model_compatible(
     # live catalog isn't always reachable (pytest, fresh installs).
     # Accept any ``provider/model`` slug as a compatibility fallback.
     return "/" in candidate
+  if agent == "antigravity":
+    if candidate in ("", "default"):
+      return bool(candidate)
+    catalog = model_catalog_for_agent(agent, project_dir)
+    if candidate in catalog.all_names():
+      return True
+    # `agy models` needs a signed-in CLI. When the live list is
+    # unavailable we cannot disprove a slug, so accept it and let the
+    # CLI validate server-side instead of blocking every model.
+    return not _catalog_is_authoritative(agent, project_dir)
   return candidate in model_catalog_for_agent(
     agent,
     project_dir,
@@ -271,6 +301,10 @@ def _catalog_is_authoritative(agent: AgentKind, project_dir: str = "") -> bool:
   if agent == "opencode":
     from .opencode_agent import query_opencode_model_catalog_data
     models, _ = query_opencode_model_catalog_data(project_dir)
+    return bool(models)
+  if agent == "antigravity":
+    from .antigravity_agent import query_model_catalog_data
+    models, _ = query_model_catalog_data()
     return bool(models)
   return False
 
@@ -372,6 +406,13 @@ def build_coding_agent(
     )
   if agent == "opencode":
     return OpenCodeCodingAgent(
+      credentials, chat_id, db, channel,
+      permission_mode=permission_mode,
+      system_prompt=system_prompt,
+      endpoint=endpoint,
+    )
+  if agent == "antigravity":
+    return AntigravityCodingAgent(
       credentials, chat_id, db, channel,
       permission_mode=permission_mode,
       system_prompt=system_prompt,

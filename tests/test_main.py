@@ -215,6 +215,34 @@ def test_opencode_agent_uses_agent_default_model(tmp_path):
             assert frame.f_locals["agent"] == "opencode"
 
 
+def test_antigravity_agent_uses_agent_default_model(tmp_path):
+  project = str(tmp_path)
+  captured = {}
+
+  def _capture_asyncio_run(coro):
+    captured["frame"] = coro.cr_frame
+    coro.close()
+    return 0
+
+  with mock.patch("sys.argv", ["nemo", "--chat-id", "oc_1",
+                                "--project-dir", project,
+                                "--agent", "antigravity"]):
+    with mock.patch("nemo.__main__._ensure_agent_runtime"):
+      with mock.patch("nemo.config.load_credentials",
+                      return_value={"app_id": "a", "app_secret": "s", "email": ""}):
+        with mock.patch("nemo.preflight.run_preflight", return_value=[]):
+          with mock.patch("nemo.__main__.asyncio") as mock_asyncio:
+            mock_asyncio.run.side_effect = _capture_asyncio_run
+            result = main()
+            assert result == 0
+            frame = captured["frame"]
+            assert frame is not None
+            # `default` is always compatible, so resolve_boot_model must not
+            # reach for `agy models` (which needs a signed-in CLI).
+            assert frame.f_locals["model"] == "default"
+            assert frame.f_locals["agent"] == "antigravity"
+
+
 def test_init_exception_logged_and_returns_1(tmp_path, caplog):
   """Regression: an uncaught exception during early init (e.g. get_token
   raising on a network glitch) must reach the per-PID log file via the

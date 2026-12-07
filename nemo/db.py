@@ -85,6 +85,9 @@ _AGENT_SESSION_COLUMNS: dict[str, str] = {
   # entry, set/get_sdk_session_id silently no-op for claude-cli (default
   # endpoint), so a daemon restart could never resume the conversation.
   "claude-cli": "claude_cli_session_id",
+  # Antigravity resumes by `--conversation <id>`; the id lives here so a
+  # daemon restart continues the same conversation.
+  "antigravity": "antigravity_session_id",
 }
 
 
@@ -236,7 +239,8 @@ class Database:
   ) -> str:
     """Look up the resume id for ``agent`` on ``chat_id``.
 
-    Each agent kind (claude / codex / opencode) keeps its own slot so
+    Each agent kind (claude / codex / opencode / claude-cli / antigravity)
+    keeps its own slot so
     switching agents on a chat doesn't try to feed a Claude UUID into
     Codex (or vice versa). Within one agent, ``endpoint_key`` further
     isolates sessions by upstream endpoint — switching e.g. from real
