@@ -2181,6 +2181,91 @@ def test_main_loop_threads_agent_through_db_calls(tmp_path):
   assert ("oc_test", "codex-thread-xyz", "codex", "") in recorded_set, recorded_set
 
 
+_PRE_CLEAR_SESSION = "0cacc878-12e4-4c46-bdfe-0d5c76f97fd4"
+
+
+class _ClearTrackingDB(_FakeDB):
+  """DB double that models the persisted resume slot as live state."""
+
+  def __init__(self, _project_dir):
+    super().__init__(_project_dir)
+    self.stored = _PRE_CLEAR_SESSION
+    self.writes: list[str] = []
+
+  def get_chat_owner(self, _chat_id):
+    return "old_session"
+
+  def get_sdk_session_id(self, _chat_id, _agent, _endpoint_key=""):
+    return self.stored
+
+  def set_sdk_session_id(self, _chat_id, sdk_session_id, _agent,
+                         _endpoint_key=""):
+    self.stored = sdk_session_id
+    self.writes.append(sdk_session_id)
+
+
+def _run_clear_then_exit(tmp_path, db) -> None:
+  """Drive main_loop through `/clear` and then `/exit`."""
+  from nemo.channel import IncomingMessage
+
+  queued = _QueuedChannel("oc_test", [
+    IncomingMessage(
+      event_type="im.message.receive_v1",
+      chat_id="oc_test", sender_id="ou_user",
+      message_id="om_clear", msg_type="text",
+      text="/clear", create_time="1",
+    ),
+    IncomingMessage(
+      event_type="im.message.receive_v1",
+      chat_id="oc_test", sender_id="ou_user",
+      message_id="om_exit", msg_type="text",
+      text="/exit", create_time="2",
+    ),
+  ])
+
+  with mock.patch("nemo.agent.load_credentials", return_value={
+    "app_id": "app_id", "app_secret": "app_secret", "email": "u@e.com",
+  }), \
+       mock.patch("nemo.agent.Database", return_value=db), \
+       mock.patch("nemo.agent.LarkChannel", return_value=queued), \
+       mock.patch("nemo.agent.build_coding_agent", return_value=_FakeAgent()), \
+       mock.patch("nemo.group_config.load_config", return_value={}), \
+       mock.patch("nemo.config.load_relay_config", return_value=("", "")), \
+       mock.patch("signal.signal"):
+    rc = asyncio.run(main_loop("oc_test", str(tmp_path), "claude-opus-4-6"))
+  assert rc == 0
+
+
+def test_clear_persists_an_empty_resume_id_immediately(tmp_path):
+  """`/clear` must drop the PERSISTED resume id, not just the live client.
+
+  The id is otherwise rewritten only when a turn completes, so a `/restart`
+  (or crash) between the clear and the next turn made the next daemon
+  resume the cleared session and append the new conversation to the old
+  transcript (2026-12-07, oc_623b670a…: /clear at 13:35:15, /restart at
+  13:35:19, and the reimbursement work landed in the pre-clear session,
+  whose recall preview still showed the session's unrelated first prompt).
+  """
+  db = _ClearTrackingDB(str(tmp_path))
+  _run_clear_then_exit(tmp_path, db)
+  assert db.stored == "", db.writes
+  assert db.writes == [""], db.writes
+
+
+def test_control_clear_without_immediate_persistence_keeps_the_old_resume_id(
+  tmp_path,
+):
+  """Control: with the write-through patched out, the DB keeps the pre-clear
+  id — exactly the state the next daemon start resumes. This pins that the
+  test above is the persistence, not some other incidental write."""
+  db = _ClearTrackingDB(str(tmp_path))
+  with mock.patch.object(
+    nemo.agent, "_persist_cleared_session", lambda *a, **k: None,
+  ):
+    _run_clear_then_exit(tmp_path, db)
+  assert db.stored == _PRE_CLEAR_SESSION
+
+
 def test_compact_failure_preserves_codex_resume_slot(tmp_path):
   """Compaction failure should not silently discard memory. The daemon reports
   the failure and keeps the active Codex thread as the next resume target.

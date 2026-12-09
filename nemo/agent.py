@@ -2289,6 +2289,25 @@ async def _interrupt_and_drain(
     return "forced"
 
 
+def _persist_cleared_session(
+  db: Database, chat_id: str, agent: str, endpoint_key: str,
+) -> None:
+  """Write a ``/clear`` through to the DB immediately.
+
+  The resume id is normally persisted only when a turn completes
+  (``DoneEvent.session_id``). ``/clear`` replaces the client but leaves the
+  old id in the DB until then, so anything that restarts the daemon in
+  between (``/restart``, a crash, the supervisor) resumes the very session
+  the user just cleared and appends the new conversation to its transcript
+  (2026-12-07, group oc_623b670a…: ``/clear`` and ``/restart`` four seconds
+  apart put the reimbursement work into the pre-clear session, so recalling
+  it showed the session's *first* prompt — an unrelated Google-account
+  question — instead of the reimbursement topic). Clearing the stored id
+  here makes "cleared" durable the moment the command is accepted.
+  """
+  db.set_sdk_session_id(chat_id, "", agent, endpoint_key)
+
+
 async def main_loop(
   chat_id: str,
   project_dir: str,
@@ -3011,9 +3030,14 @@ async def main_loop(
       if handled:
         if response == "__clear__":
           # Snapshot the active session id BEFORE clearing so /undo-clear
-          # can restore it. The DB still has the old id at this point —
-          # it gets overwritten on the next turn's first event.
+          # can restore it, then drop BOTH copies: the in-memory one (so a
+          # /model or /effort right after /clear doesn't resume the cleared
+          # transcript) and the persisted one (so a /restart before the next
+          # turn doesn't either). The resume id is otherwise only rewritten
+          # when a turn completes — see _persist_cleared_session.
           _prev_sdk_session_id = _sdk_session_id
+          _sdk_session_id = ""
+          _persist_cleared_session(db, chat_id, agent, _endpoint_key)
           t = datetime.datetime.now().strftime("%H:%M")
           card = cards.build_card("🔄 Session Cleared",
                                   body=f"Context reset at {t}.", color="orange")
