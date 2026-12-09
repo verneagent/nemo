@@ -395,8 +395,15 @@ def _foreign_html_tags(text: str) -> list[str]:
 # case, but it cannot match nested tags (the outer close would end the inner
 # block) and a DOTALL body can swallow an arbitrarily large region, so this
 # is a small line-stack instead — same reason the fence splitter is one.
+# The closing ``>`` is optional: a model that generalises to the tag form
+# drops it now and then (2026-12-10, oc_623b670a…: ``<fold 完整模型清单``
+# with no ``>`` leaked the block onto the card as bare text, and the log
+# carried only the orphan ``</fold>``). A close tag of the same kind is
+# what confirms the intent; an unclosed frame still comes back as the
+# author's literal text, so the tolerance costs nothing when no close
+# ever arrives.
 _OPEN_CONTAINER_TAG_RE = re.compile(
-  r"^[ \t]*<(panel|fold)(?:[ \t]+([^<>]*))?[ \t]*>[ \t]*$", re.IGNORECASE)
+  r"^[ \t]*<(panel|fold)(?:[ \t]+([^<>]*))?[ \t]*>?[ \t]*$", re.IGNORECASE)
 _CLOSE_CONTAINER_TAG_RE = re.compile(
   r"^[ \t]*</(panel|fold)[ \t]*>[ \t]*$", re.IGNORECASE)
 # The one-line form: <panel green>all clear</panel>

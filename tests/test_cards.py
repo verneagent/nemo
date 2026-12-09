@@ -1986,6 +1986,47 @@ def test_an_unclosed_tag_block_logs_once_not_once_per_line(caplog):
   assert caplog.text.count("container tag left as literal text") == 1
 
 
+def test_a_fold_opener_missing_its_closing_bracket_still_renders():
+  """2026-12-10 (oc_623b670a…): the model wrote the tag form but dropped
+  the ``>`` on the opener — ``<fold 完整模型清单`` — so the block leaked
+  onto the card as bare text and the log carried only the orphan
+  ``</fold>``. A tag line missing just its ``>`` is still a tag attempt:
+  a close of the same kind is what confirms the intent."""
+  els = rich_elements(
+    '<fold 完整模型清单（你问的“还有哪些模型”）\n'
+    '- 千问：auto、qwen4-max\n'
+    '</fold>')
+  assert [el["tag"] for el in els] == ["collapsible_panel"]
+  assert els[0]["header"]["title"]["content"].startswith("完整模型清单")
+
+
+def test_control_a_strict_opener_lets_the_bare_fold_leak(monkeypatch, caplog):
+  """Permanent control: with the pre-fix strict opener regex (closing
+  ``>`` required) the same message renders as literal markdown — the bug
+  reported on 2026-12-10. This is what proves the regression test above
+  passes because of the lenient opener, not for some other reason."""
+  import re
+  monkeypatch.setattr(
+    "nemo.cards._OPEN_CONTAINER_TAG_RE",
+    re.compile(r"^[ \t]*<(panel|fold)(?:[ \t]+([^<>]*))?[ \t]*>[ \t]*$",
+               re.IGNORECASE))
+  with caplog.at_level(logging.WARNING, logger="nemo.cards"):
+    els = rich_elements('<fold 完整模型清单\n- 千问：auto\n</fold>')
+  assert [el["tag"] for el in els] == ["markdown"]
+  assert "<fold 完整模型清单" in els[0]["content"]
+  assert "container tag left as literal text" in caplog.text
+
+
+def test_a_bracketless_opener_with_no_close_stays_literal(caplog):
+  """Tolerance must not invent containers: ``<fold 标题`` with no ``>``
+  AND no close tag is still the author's literal text, logged once."""
+  with caplog.at_level(logging.WARNING, logger="nemo.cards"):
+    els = rich_elements("<fold 标题\nbody")
+  assert [el["tag"] for el in els] == ["markdown"]
+  assert "<fold 标题" in els[0]["content"]
+  assert caplog.text.count("container tag left as literal text") == 1
+
+
 # --- foreign HTML detection (log only, never rewrite) ----------------------
 #
 # Lark renders a fixed set of inline tags; anything else shows verbatim.
