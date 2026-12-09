@@ -123,6 +123,9 @@ CARD_RENDERING_HINT = (
   "```fold 详细数据\n"
   "long detail that stays collapsed until tapped\n"
   "```\n"
+  "Block containers are FENCES ONLY: the tag form <panel blue>…</panel> / "
+  "<fold title>…</fold> is not block syntax — if you write tags the callout "
+  "may arrive as literal text. Only <font> and <text_tag> are inline HTML. "
   "Inline color works in markdown: <font color='red'>…</font> — never let a "
   "font tag span a blank line. <text_tag color='blue'>label</text_tag> "
   "renders a short status chip. Markdown tables need the | --- | separator "
@@ -340,6 +343,27 @@ logger = logging.getLogger(__name__)
 
 _FONT_TAG_RE = re.compile(r"<font\b[^>]*>|</font\s*>", re.IGNORECASE)
 
+# The canonical block syntax is a fence, but the prompt also teaches INLINE
+# HTML (<font color=…>, <text_tag>), and a model that has just written those
+# naturally generalises to a tag-formed block:
+#
+#   <panel blue>
+#   text
+#   </panel>
+#
+# which has no meaning to Lark and shipped as literal text (2026-12-09,
+# oc_9d7ad8e2…: a 132.45 mm callout the user expected in a Panel). Accept the
+# tag form as a compatibility alias rather than relying on the model to
+# remember which of the two syntaxes is "real".
+_HTML_CONTAINER_RE = re.compile(
+  r"^[ \t]*<(panel|fold)(?:[ \t]+([^<>\n]*))?>[ \t]*\r?\n"
+  r"(.*?)\r?\n[ \t]*</\1[ \t]*>[ \t]*$",
+  re.IGNORECASE | re.MULTILINE | re.DOTALL)
+# The one-line form: <panel green>all clear</panel>
+_HTML_CONTAINER_INLINE_RE = re.compile(
+  r"^[ \t]*<(panel|fold)(?:[ \t]+([^<>\n]*))?>([^<>\n]*)</\1[ \t]*>[ \t]*$",
+  re.IGNORECASE | re.MULTILINE)
+
 
 def _fence_lang(line: str) -> str:
   """Language of an opening code fence, '' for a bare fence, or None."""
@@ -407,6 +431,63 @@ def _split_rich_fences(text: str) -> list[tuple[str, str, str]]:
   if md:
     chunks.append(("markdown", "", "\n".join(md)))
   return chunks
+
+
+def _outside_fences(text: str) -> list[tuple[bool, str]]:
+  """Split text into (inside_a_code_fence, chunk) runs, in order.
+
+  Joining the chunks back with "\\n" reproduces ``text`` exactly, so a
+  rewrite applied to the ``False`` runs cannot disturb code blocks.
+  """
+  segments: list[tuple[bool, list[str]]] = []
+  fence = False
+  for line in text.split("\n"):
+    if line.strip().startswith("```"):
+      if fence:
+        segments[-1][1].append(line)
+        fence = False
+      else:
+        segments.append((True, [line]))
+        fence = True
+      continue
+    if not segments or segments[-1][0] != fence:
+      segments.append((fence, []))
+    segments[-1][1].append(line)
+  return [(kind, "\n".join(lines)) for kind, lines in segments]
+
+
+def _panel_colour_from_tag(info: str) -> str:
+  """The tint named anywhere in a tag's attributes, '' if none.
+
+  A model that writes a tag also tends to reach for attributes
+  (``<panel type="blue">``); the word is what carries the intent.
+  """
+  for word in re.findall(r"[a-z]+", info.lower()):
+    if word in PANEL_TINTS:
+      return word
+  return ""
+
+
+def _to_rich_fence(match: re.Match[str]) -> str:
+  kind = match.group(1).lower()
+  info = (match.group(2) or "").strip()
+  body = (match.group(3) or "").strip("\n")
+  if kind == "panel":
+    info = _panel_colour_from_tag(info)
+  opener = f"```{kind}" + (f" {info}" if info else "")
+  return f"{opener}\n{body}\n```"
+
+
+def _normalize_html_containers(text: str) -> str:
+  """Rewrite <panel>/<fold> tag blocks as the fenced form they stand for."""
+  parts: list[str] = []
+  for inside, chunk in _outside_fences(text):
+    if inside:
+      parts.append(chunk)
+      continue
+    chunk = _HTML_CONTAINER_RE.sub(_to_rich_fence, chunk)
+    parts.append(_HTML_CONTAINER_INLINE_RE.sub(_to_rich_fence, chunk))
+  return "\n".join(parts)
 
 
 def _field_is_numeric(values: list[JsonValue], field: str) -> bool | None:
@@ -688,7 +769,8 @@ def rich_elements(text: str, *, depth: int = 0) -> list[JsonObject]:
   """
   elements: list[JsonObject] = []
   charts = 0
-  for kind, info, payload in _split_rich_fences(text):
+  for kind, info, payload in _split_rich_fences(
+      _normalize_html_containers(text)):
     if kind == "markdown":
       content = _balance_font_tags(payload).strip("\n")
       if content.strip():

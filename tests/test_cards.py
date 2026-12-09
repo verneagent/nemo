@@ -1769,6 +1769,77 @@ def test_panel_without_a_colour_uses_the_default_background():
   assert el["background_style"] == "default"
 
 
+# --- tag-formed containers are accepted as fences --------------------------
+#
+# The prompt teaches the fence, but it also teaches INLINE HTML (<font>,
+# <text_tag>), so a model routinely generalises to <panel blue>…</panel>.
+# That arrived as literal text (2026-12-09, oc_9d7ad8e2…), so the parser
+# rewrites the tag form instead of trusting the model to pick the right one.
+
+def test_html_panel_tags_become_an_interactive_container():
+  els = rich_elements(
+    "模型的横截面是超椭圆。\n\n"
+    "<panel blue>\n模型对角线（过中心、沿 45° 方向的最长弦）＝ 132.45 mm\n"
+    "</panel>\n\n对比时注意区分两个“对角线”。")
+  panels = [el for el in els if el["tag"] == "interactive_container"]
+  assert len(panels) == 1
+  assert panels[0]["background_style"] == "nemo_bg_blue"
+  content = panels[0]["elements"][0]["content"]
+  assert "132.45 mm" in content
+  # The surrounding prose is still markdown, in order.
+  assert els[0]["tag"] == "markdown"
+  assert "超椭圆" in els[0]["content"]
+  assert els[-1]["tag"] == "markdown"
+
+
+def test_html_fold_tags_become_a_collapsible_panel():
+  el = rich_elements(
+    "<fold 详细数据>\nline one\n\nline two\n</fold>")[0]
+  assert el["tag"] == "collapsible_panel"
+  assert el["header"]["title"] == {"tag": "plain_text", "content": "详细数据"}
+  assert "line two" in el["elements"][0]["content"]
+
+
+def test_html_panel_tag_with_attributes_picks_the_colour():
+  """<panel type="green"> names its tint in an attribute; the word carries
+  the intent even though it is not the bare colour token."""
+  el = rich_elements('<panel type="green">\nok\n</panel>')[0]
+  assert el["background_style"] == "nemo_bg_green"
+
+
+def test_html_container_on_one_line_is_accepted():
+  el = rich_elements("<panel green>all clear</panel>")[0]
+  assert el["tag"] == "interactive_container"
+  assert el["background_style"] == "nemo_bg_green"
+  assert "all clear" in el["elements"][0]["content"]
+
+
+def test_html_tags_inside_a_code_fence_are_left_alone():
+  """The author is showing the tag syntax, not writing a container."""
+  els = rich_elements("```html\n<panel blue>\nx\n</panel>\n```")
+  assert len(els) == 1
+  assert els[0]["tag"] == "markdown"
+  assert "<panel blue>" in els[0]["content"]
+
+
+def test_an_unclosed_html_panel_stays_markdown():
+  els = rich_elements("<panel blue>\nno closing tag")
+  assert [el["tag"] for el in els] == ["markdown"]
+
+
+def test_control_without_tag_normalisation_the_panel_stays_literal(monkeypatch):
+  """Permanent control: the tag form renders as a Panel only because
+  _normalize_html_containers rewrites it. Without that step the user sees
+  the tags as text — the exact bug reported on 2026-12-09."""
+  monkeypatch.setattr(
+    "nemo.cards._normalize_html_containers", lambda text: text)
+  els = rich_elements("<panel blue>\ncallout\n</panel>")
+  assert [el["tag"] for el in els] == ["markdown"]
+  assert "<panel blue>" in els[0]["content"]
+
+
+
+
 def test_panel_with_an_unknown_colour_falls_back(caplog):
   with caplog.at_level(logging.WARNING, logger="nemo.cards"):
     el = rich_elements("```panel neongreen\nx\n```")[0]
