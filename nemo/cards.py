@@ -363,6 +363,9 @@ _HTML_CONTAINER_RE = re.compile(
 _HTML_CONTAINER_INLINE_RE = re.compile(
   r"^[ \t]*<(panel|fold)(?:[ \t]+([^<>\n]*))?>([^<>\n]*)</\1[ \t]*>[ \t]*$",
   re.IGNORECASE | re.MULTILINE)
+# A container tag that survived normalisation is a malformed/unclosed block;
+# naming it in the log is what makes that visible instead of silent.
+_SURVIVING_CONTAINER_TAG_RE = re.compile(r"</?(?:panel|fold)\b", re.IGNORECASE)
 
 
 def _fence_lang(line: str) -> str:
@@ -479,14 +482,28 @@ def _to_rich_fence(match: re.Match[str]) -> str:
 
 
 def _normalize_html_containers(text: str) -> str:
-  """Rewrite <panel>/<fold> tag blocks as the fenced form they stand for."""
+  """Rewrite <panel>/<fold> tag blocks as the fenced form they stand for.
+
+  Whatever still looks like a container tag afterwards (unclosed, or a close
+  tag with no opener) is logged: the previous failure mode was that a model's
+  wrong syntax became plain text with NO trace anywhere, so nobody could tell
+  a rendering bug from prose. A code fence is exempt — there the author is
+  showing the syntax on purpose.
+  """
   parts: list[str] = []
   for inside, chunk in _outside_fences(text):
     if inside:
       parts.append(chunk)
       continue
     chunk = _HTML_CONTAINER_RE.sub(_to_rich_fence, chunk)
-    parts.append(_HTML_CONTAINER_INLINE_RE.sub(_to_rich_fence, chunk))
+    chunk = _HTML_CONTAINER_INLINE_RE.sub(_to_rich_fence, chunk)
+    for line in chunk.split("\n"):
+      stripped = line.strip()
+      if _SURVIVING_CONTAINER_TAG_RE.match(stripped):
+        logger.warning(
+          "container tag left as literal text (unclosed or malformed): %r",
+          stripped[:80])
+    parts.append(chunk)
   return "\n".join(parts)
 
 

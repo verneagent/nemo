@@ -1838,6 +1838,42 @@ def test_control_without_tag_normalisation_the_panel_stays_literal(monkeypatch):
   assert "<panel blue>" in els[0]["content"]
 
 
+def test_every_block_syntax_the_prompt_teaches_actually_parses():
+  """CARD_RENDERING_HINT is the only syntax the model is told about, so
+  every fenced example in it must produce the rich element it promises.
+  This is the guard that stops prompt and parser drifting apart again —
+  the 2026-12-09 bug was a model writing a form the parser did not know,
+  while nothing in CI compared the two. Teaching a fourth block kind
+  without teaching the parser fails here, because every opener in the
+  hint must be a real fence kind and must render."""
+  import re
+  from nemo.cards import CARD_RENDERING_HINT, _RICH_FENCE_KINDS
+  openers = re.findall(r"^```(\w+)", CARD_RENDERING_HINT, re.MULTILINE)
+  assert openers == ["chart", "panel", "fold"]
+  assert set(openers) <= _RICH_FENCE_KINDS
+  els = rich_elements(CARD_RENDERING_HINT)
+  rich = [el["tag"] for el in els if el["tag"] != "markdown"]
+  assert len(rich) == len(openers), (
+    "a block syntax taught in CARD_RENDERING_HINT did not render")
+  assert rich == ["chart", "interactive_container", "collapsible_panel"]
+
+
+def test_a_malformed_container_tag_is_logged_not_silently_dropped(caplog):
+  """A tag that cannot be normalised (unclosed) must leave a trace: before
+  this, wrong model syntax degraded to plain text with no log line at all."""
+  with caplog.at_level(logging.WARNING, logger="nemo.cards"):
+    rich_elements("<panel blue>\nno closing tag")
+  assert "container tag left as literal text" in caplog.text
+  assert "<panel blue>" in caplog.text
+
+
+def test_a_container_tag_inside_a_code_fence_is_not_logged(caplog):
+  """Documenting the syntax is not a malformed block."""
+  with caplog.at_level(logging.WARNING, logger="nemo.cards"):
+    rich_elements("```html\n<panel blue>\nx\n</panel>\n```")
+  assert "container tag left as literal text" not in caplog.text
+
+
 
 
 def test_panel_with_an_unknown_colour_falls_back(caplog):

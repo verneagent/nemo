@@ -88,6 +88,17 @@ Lark-connected coding agent daemon. Repo focus:
   as `<system_instructions>` on the first turn. Inline `<font color=…>`
   is balanced at paragraph breaks; a tag spanning a blank line leaks a bare
   `</font>`.
+- **The prompt and the parser must not drift.** `CARD_RENDERING_HINT` teaches
+  fenced `chart` / `panel` / `fold` blocks AND inline HTML (`<font>`,
+  `<text_tag>`), so a model naturally generalises to a tag-formed block —
+  `<panel blue>…</panel>` — which the parser did not know and shipped as
+  literal text (2026-12-09, oc_9d7ad8e2…: a 132.45 mm callout the user
+  expected in a Panel). `_normalize_html_containers` now accepts the tag form
+  (multi-line, one-line, attribute forms) outside code fences, the prompt says
+  the fence is canonical, and `test_every_block_syntax_the_prompt_teaches_actually_parses`
+  fails CI if the hint promises a block kind the parser cannot render. A tag
+  that still survives normalisation logs a warning — the original bug left no
+  trace anywhere, so nothing could tell a renderer gap from prose.
 - **A bar chart's fields depend on its direction, and the wrong order
   renders axes with no bars.** VChart/Lark: a vertical bar takes
   `xField`=category and `yField`=value; `direction: "horizontal"` transposes
