@@ -1740,6 +1740,15 @@ def test_prompt_teaches_the_pie_field_pair():
   assert "valueField" in CARD_RENDERING_HINT
 
 
+def test_prompt_explains_pie_inner_radius():
+  """innerRadius is a 0-1 fraction of the radius, and omitting it gives a
+  solid pie. A model that guesses a pixel or percentage value, or that adds
+  a hole unconditionally, ships a wide ring the user reads as a broken pie."""
+  from nemo.cards import CARD_RENDERING_HINT
+  assert "0-1 fraction" in CARD_RENDERING_HINT
+  assert "SOLID pie" in CARD_RENDERING_HINT
+
+
 def test_wrapped_chart_spec_honours_aspect_ratio():
   md = (
     "```chart\n"
