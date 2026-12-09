@@ -343,6 +343,38 @@ logger = logging.getLogger(__name__)
 
 _FONT_TAG_RE = re.compile(r"<font\b[^>]*>|</font\s*>", re.IGNORECASE)
 
+# Lark's markdown parses a small, fixed set of HTML-ish inline tags; anything
+# else in a reply is shown verbatim, which a user cannot tell apart from
+# prose. We do NOT rewrite those tags — a whitelist rewrite would have to
+# guess at Lark's own inline vocabulary (<at>, <person>, <local_datetime>,
+# <link>), and mangling a legitimate one is a worse failure than showing a
+# stray <b>. Measured incidence of leaked formatting HTML was 0 over 477
+# sessions / 60 days, so the cheap guard is to NAME it in the log and build a
+# converter only if the data ever shows up (2026-12-09).
+_LARK_INLINE_TAGS = frozenset({"font", "text_tag", "at"})
+_HTML_TAG_SCAN_RE = re.compile(r"<\s*/?\s*([A-Za-z][A-Za-z0-9-]*)\b[^<>]*>")
+_INLINE_CODE_SPAN_RE = re.compile(r"`[^`\n]*`")
+
+
+def _foreign_html_tags(text: str) -> list[str]:
+  """HTML-ish tag names Lark will render verbatim, in first-seen order.
+
+  Tags we emit on purpose are exempt, and so are ``panel``/``fold`` (the
+  normaliser already reports a malformed one). Inline code spans are exempt:
+  there the author is showing the syntax, not formatting with it.
+  """
+  text = "\n".join(
+    chunk for inside, chunk in _outside_fences(text) if not inside)
+  text = _INLINE_CODE_SPAN_RE.sub("", text)
+  found: list[str] = []
+  for match in _HTML_TAG_SCAN_RE.finditer(text):
+    name = match.group(1).lower()
+    if name in _LARK_INLINE_TAGS or name in ("panel", "fold"):
+      continue
+    if name not in found:
+      found.append(name)
+  return found
+
 # The canonical block syntax is a fence, but the prompt also teaches INLINE
 # HTML (<font color=…>, <text_tag>), and a model that has just written those
 # naturally generalises to a tag-formed block:
@@ -842,6 +874,10 @@ def rich_elements(text: str, *, depth: int = 0) -> list[JsonObject]:
   for kind, info, payload in _split_rich_fences(
       _normalize_html_containers(text)):
     if kind == "markdown":
+      foreign = _foreign_html_tags(payload)
+      if foreign:
+        logger.warning(
+          "reply contains HTML Lark renders verbatim: %s", ", ".join(foreign))
       content = _balance_font_tags(payload).strip("\n")
       if content.strip():
         for piece in _split_overflow_tables(content):

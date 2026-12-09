@@ -1909,6 +1909,42 @@ def test_an_unclosed_tag_block_logs_once_not_once_per_line(caplog):
   assert caplog.text.count("container tag left as literal text") == 1
 
 
+# --- foreign HTML detection (log only, never rewrite) ----------------------
+#
+# Lark renders a fixed set of inline tags; anything else shows verbatim.
+# Measured leak rate was 0 over 477 sessions / 60 days, so this only names
+# the tag in the log — a converter can be added later if the data shows up.
+
+def test_a_foreign_html_tag_in_the_reply_is_logged(caplog):
+  with caplog.at_level(logging.WARNING, logger="nemo.cards"):
+    els = rich_elements("这是 <b>重点</b>，见 <a href='x'>链接</a>")
+  assert [el["tag"] for el in els] == ["markdown"]
+  assert "reply contains HTML Lark renders verbatim: b, a" in caplog.text
+
+
+def test_lark_inline_tags_are_not_reported(caplog):
+  with caplog.at_level(logging.WARNING, logger="nemo.cards"):
+    rich_elements(
+      "<font color='red'>x</font> "
+      "<text_tag color='blue'>y</text_tag> <at id=ou_1></at>")
+  assert "renders verbatim" not in caplog.text
+
+
+def test_html_inside_code_is_not_reported(caplog):
+  """A fence or inline span is the author showing syntax, not formatting."""
+  with caplog.at_level(logging.WARNING, logger="nemo.cards"):
+    rich_elements("```html\n<b>x</b>\n```\n\n行内 `<i>y</i>` 示例")
+  assert "renders verbatim" not in caplog.text
+
+
+def test_a_tag_form_container_is_not_reported_as_foreign(caplog):
+  """panel/fold have their own handling — no duplicate warning."""
+  with caplog.at_level(logging.WARNING, logger="nemo.cards"):
+    rich_elements("<panel blue>\n<u>under</u>\n</panel>")
+  assert "container tag left as literal text" not in caplog.text
+  assert "renders verbatim: u" in caplog.text
+
+
 
 
 def test_panel_with_an_unknown_colour_falls_back(caplog):

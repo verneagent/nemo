@@ -102,7 +102,14 @@ Lark-connected coding agent daemon. Repo focus:
   with its tint declared. The prompt says the fence is canonical, every
   accepted tag rewrite is logged at INFO (repeated use = prompt drift worth
   seeing), and `test_every_block_syntax_the_prompt_teaches_actually_parses`
-  fails CI if the hint promises a block kind the parser cannot render.
+  fails CI if the hint promises a block kind the parser cannot render. A
+  second, narrower guard covers ordinary formatting HTML (`<b>`, `<a href>`,
+  `<ul>`): `_foreign_html_tags` NAMES any tag Lark would render verbatim in
+  the log — it deliberately does not rewrite them, because a whitelist
+  rewrite must guess at Lark's own inline vocabulary and mangling `<at>` /
+  `<person>` is worse than showing a stray `<b>`. Measured leak rate was 0
+  over 477 sessions / 60 days, so detection is right until data justifies a
+  converter.
 - **A bar chart's fields depend on its direction, and the wrong order
   renders axes with no bars.** VChart/Lark: a vertical bar takes
   `xField`=category and `yField`=value; `direction: "horizontal"` transposes
