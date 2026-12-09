@@ -109,7 +109,11 @@ CARD_RENDERING_HINT = (
   "For a bar chart xField is the category and yField is the value; a "
   'horizontal bar adds "direction":"horizontal" AND swaps them '
   '(xField=value, yField=category) — the other order draws axes with no '
-  "bars. Optional wrapper: "
+  "bars. Line / area / bar / scatter use xField + yField; pie, funnel, "
+  "radar and the progress charts use categoryField + valueField, and "
+  "wordCloud uses nameField + valueField — the wrong pair draws an empty "
+  "chart with no error (pie with xField/yField does exactly that). "
+  "Optional wrapper: "
   '{"chart_spec":{...},"aspect_ratio":"4:3"}. At most 5 charts per reply; '
   "an invalid spec is shown as a code block instead of a chart.\n"
   "Two more fenced blocks render as card containers:\n"
@@ -126,9 +130,15 @@ CARD_RENDERING_HINT = (
   "Block containers are FENCES ONLY: the tag form <panel blue>…</panel> / "
   "<fold title>…</fold> is not block syntax — if you write tags the callout "
   "may arrive as literal text. Only <font> and <text_tag> are inline HTML. "
-  "Inline color works in markdown: <font color='red'>…</font> — never let a "
-  "font tag span a blank line. <text_tag color='blue'>label</text_tag> "
-  "renders a short status chip. Markdown tables need the | --- | separator "
+  "USE THEM, don't merely know they exist: put a status chip on the item it "
+  "describes (<text_tag color='green'>已完成</text_tag> 渲染器) and colour "
+  "the one number that matters (<font color='red'>失败 3 次</font>). These "
+  "are the difference between a flat wall of text and a card that reads at "
+  "a glance, so reach for them whenever you report a status, a result or "
+  "an exception. Inline color works in markdown: "
+  "<font color='red'>…</font> — never let a font tag span a blank line. "
+  "<text_tag color='blue'>label</text_tag> renders a short status chip. "
+  "Markdown tables need the | --- | separator "
   "row after the header or they show as literal text; one markdown block "
   "renders at most 4 tables (a 5th would be silently dropped, so we split "
   "the block automatically) and a table longer than 5 data rows paginates."
@@ -651,6 +661,52 @@ def _normalize_bar_axes(spec: JsonObject) -> JsonObject:
   return fixed
 
 
+# Non-cartesian VChart types read a named category/value pair instead of
+# xField/yField. A model that reuses the cartesian pair gets an empty plot
+# with a successful render (2026-12-09: "饼图没有渲染出来" with no log line),
+# so translate the aliases when the canonical names are absent.
+_CHART_CATEGORY_VALUE_FIELDS: dict[str, tuple[str, str]] = {
+  "pie": ("categoryField", "valueField"),
+  "funnel": ("categoryField", "valueField"),
+  "radar": ("categoryField", "valueField"),
+  "linearProgress": ("categoryField", "valueField"),
+  "circularProgress": ("categoryField", "valueField"),
+  "wordCloud": ("nameField", "valueField"),
+}
+
+
+def _normalize_chart_fields(spec: JsonObject) -> JsonObject:
+  """Map xField/yField to the field names a chart type actually reads.
+
+  Only line / area / bar / scatter consume xField/yField; pie, funnel,
+  radar, the progress charts and wordCloud each read a named
+  category/value pair. Lark accepts the wrong spec with code=0 and draws an
+  empty plot, so a silent miss is indistinguishable from a render bug.
+  Canonical names win when both are present.
+  """
+  names = _CHART_CATEGORY_VALUE_FIELDS.get(str(spec.get("type")))
+  if names is None:
+    return spec
+  category_name, value_name = names
+  x_field = spec.get("xField")
+  y_field = spec.get("yField")
+  fixed = dict(spec)
+  changed = False
+  if category_name not in fixed and isinstance(x_field, str):
+    fixed[category_name] = x_field
+    changed = True
+  if value_name not in fixed and isinstance(y_field, str):
+    fixed[value_name] = y_field
+    changed = True
+  if not changed:
+    return spec
+  logger.warning(
+    "chart %s used xField/yField; mapped to %s=%r %s=%r",
+    spec.get("type"), category_name, fixed[category_name],
+    value_name, fixed[value_name])
+  return fixed
+
+
 def _chart_element(payload: str) -> JsonObject | None:
   """Build a Card V2 `chart` element from a ```chart payload, or None.
 
@@ -704,7 +760,7 @@ def _chart_element(payload: str) -> JsonObject | None:
     logger.warning("chart block not rendered: spec has no 'data'")
     return None
 
-  spec = _normalize_bar_axes(spec)
+  spec = _normalize_chart_fields(_normalize_bar_axes(spec))
   element["chart_spec"] = spec
   return element
 

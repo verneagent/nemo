@@ -1673,6 +1673,74 @@ def test_control_swapped_bar_fields_without_normalization_stay_broken():
 
 
 
+def test_pie_uses_category_and_value_fields_even_when_a_model_writes_x_and_y():
+  """VChart pie reads categoryField/valueField; xField/yField draws nothing.
+
+  Lark accepts the wrong spec with code=0 and renders an empty plot, so the
+  only symptom is "饼图没有渲染出来" with no log line (2026-12-09).
+  """
+  md = (
+    "```chart\n"
+    '{"type":"pie","innerRadius":0.6,'
+    '"data":{"values":[{"k":"渲染","v":40},{"k":"解析","v":30}]},'
+    '"xField":"k","yField":"v"}\n'
+    "```"
+  )
+  spec = rich_elements(md)[0]["chart_spec"]
+  assert spec["categoryField"] == "k"
+  assert spec["valueField"] == "v"
+
+
+def test_word_cloud_maps_x_and_y_to_name_and_value_fields():
+  md = (
+    "```chart\n"
+    '{"type":"wordCloud","data":{"values":[{"n":"nemo","w":3}]},'
+    '"xField":"n","yField":"w"}\n'
+    "```"
+  )
+  spec = rich_elements(md)[0]["chart_spec"]
+  assert spec["nameField"] == "n"
+  assert spec["valueField"] == "w"
+
+
+def test_canonical_pie_fields_are_not_overwritten():
+  md = (
+    "```chart\n"
+    '{"type":"pie","data":{"values":[{"k":"a","v":1}]},'
+    '"categoryField":"name","valueField":"count",'
+    '"xField":"k","yField":"v"}\n'
+    "```"
+  )
+  spec = rich_elements(md)[0]["chart_spec"]
+  assert spec["categoryField"] == "name"
+  assert spec["valueField"] == "count"
+
+
+def test_control_pie_without_field_normalization_stays_empty():
+  """Permanent control: the mapping comes from _normalize_chart_fields()."""
+  md = (
+    "```chart\n"
+    '{"type":"pie","data":{"values":[{"k":"a","v":1}]},'
+    '"xField":"k","yField":"v"}\n'
+    "```"
+  )
+  with mock.patch(
+    "nemo.cards._normalize_chart_fields", side_effect=lambda spec: spec,
+  ):
+    spec = rich_elements(md)[0]["chart_spec"]
+  assert "categoryField" not in spec
+  assert "valueField" not in spec
+
+
+def test_prompt_teaches_the_pie_field_pair():
+  """The prompt must name categoryField/valueField for pie: a model that
+  only knows xField/yField writes a chart that silently renders empty."""
+  from nemo.cards import CARD_RENDERING_HINT
+  assert "categoryField" in CARD_RENDERING_HINT
+  assert "valueField" in CARD_RENDERING_HINT
+
+
+def test_wrapped_chart_spec_honours_aspect_ratio():
   md = (
     "```chart\n"
     '{"chart_spec":{"type":"pie","data":{"values":[{"k":"a","v":1}]},'
