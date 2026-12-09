@@ -2,6 +2,7 @@
 
 import json
 import logging
+from unittest import mock
 
 import pytest
 
@@ -1600,7 +1601,78 @@ def test_chart_fence_becomes_a_native_chart_element():
   assert "```chart" not in body
 
 
-def test_chart_spec_accepts_a_layout_wrapper():
+def test_horizontal_bar_fields_are_corrected_when_reversed():
+  """Horizontal bars need xField=value / yField=category.
+
+  The reversed order renders both axes with no bars at all — the exact
+  "chart didn't render, only axes" report from 2026-12-09.
+  """
+  md = (
+    "```chart\n"
+    '{"type":"bar","direction":"horizontal",'
+    '"data":{"values":[{"档位":"80%+","人数":4},{"档位":"5% 以下","人数":1}]},'
+    '"xField":"档位","yField":"人数"}\n'
+    "```"
+  )
+  spec = rich_elements(md)[0]["chart_spec"]
+  assert spec["xField"] == "人数"
+  assert spec["yField"] == "档位"
+
+
+def test_vertical_bar_fields_are_corrected_when_reversed():
+  md = (
+    "```chart\n"
+    '{"type":"bar","data":{"values":[{"day":"Mon","n":3}]},'
+    '"xField":"n","yField":"day"}\n'
+    "```"
+  )
+  spec = rich_elements(md)[0]["chart_spec"]
+  assert spec["xField"] == "day"
+  assert spec["yField"] == "n"
+
+
+def test_correctly_ordered_bar_is_left_alone():
+  md = (
+    "```chart\n"
+    '{"type":"bar","direction":"horizontal",'
+    '"data":{"values":[{"day":"Mon","n":3}]},'
+    '"xField":"n","yField":"day"}\n'
+    "```"
+  )
+  spec = rich_elements(md)[0]["chart_spec"]
+  assert spec["xField"] == "n"
+  assert spec["yField"] == "day"
+
+
+def test_scatter_with_two_numeric_fields_is_left_alone():
+  md = (
+    "```chart\n"
+    '{"type":"scatter","data":{"values":[{"a":1,"b":2}]},'
+    '"xField":"a","yField":"b"}\n'
+    "```"
+  )
+  spec = rich_elements(md)[0]["chart_spec"]
+  assert spec["xField"] == "a"
+  assert spec["yField"] == "b"
+
+
+def test_control_swapped_bar_fields_without_normalization_stay_broken():
+  """Permanent control: the reorder comes from _normalize_bar_axes()."""
+  md = (
+    "```chart\n"
+    '{"type":"bar","direction":"horizontal",'
+    '"data":{"values":[{"k":"A","v":3}]},"xField":"k","yField":"v"}\n'
+    "```"
+  )
+  with mock.patch(
+    "nemo.cards._normalize_bar_axes", side_effect=lambda spec: spec,
+  ):
+    spec = rich_elements(md)[0]["chart_spec"]
+  assert spec["xField"] == "k"
+  assert spec["yField"] == "v"
+
+
+
   md = (
     "```chart\n"
     '{"chart_spec":{"type":"pie","data":{"values":[{"k":"a","v":1}]},'

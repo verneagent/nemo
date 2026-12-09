@@ -104,9 +104,12 @@ CARD_RENDERING_HINT = (
   '{"type":"line","data":{"values":[{"day":"Mon","n":3},{"day":"Tue","n":5}]},'
   '"xField":"day","yField":"n"}\n'
   "```\n"
-  "Chart types: line, area, bar (direction=horizontal for a bar chart), pie "
-  "(innerRadius for a donut), common, funnel, scatter, radar, "
-  "linearProgress, circularProgress, wordCloud. Optional wrapper: "
+  "Chart types: line, area, bar, pie (innerRadius for a donut), common, "
+  "funnel, scatter, radar, linearProgress, circularProgress, wordCloud. "
+  "For a bar chart xField is the category and yField is the value; a "
+  'horizontal bar adds "direction":"horizontal" AND swaps them '
+  '(xField=value, yField=category) — the other order draws axes with no '
+  "bars. Optional wrapper: "
   '{"chart_spec":{...},"aspect_ratio":"4:3"}. At most 5 charts per reply; '
   "an invalid spec is shown as a code block instead of a chart.\n"
   "Two more fenced blocks render as card containers:\n"
@@ -406,6 +409,65 @@ def _split_rich_fences(text: str) -> list[tuple[str, str, str]]:
   return chunks
 
 
+def _field_is_numeric(values: list[JsonValue], field: str) -> bool | None:
+  """Whether every present ``field`` value is a number; None if never seen."""
+  seen = False
+  for row in values:
+    if not isinstance(row, dict):
+      continue
+    value = row.get(field)
+    if value is None:
+      continue
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+      return False
+    seen = True
+  return True if seen else None
+
+
+def _normalize_bar_axes(spec: JsonObject) -> JsonObject:
+  """Swap a bar chart's x/y fields when they are the wrong way round.
+
+  VChart (and Lark's chart docs) require ``xField`` to be the category and
+  ``yField`` the value for a vertical bar; a horizontal bar is the same
+  spec transposed, so it needs ``xField`` = value and ``yField`` = category
+  *plus* ``direction: horizontal``. A spec that sets direction but keeps
+  the vertical field order renders both axes with NO bars (2026-12-09,
+  oc_623b670a…: a \"chart didn't render, only the axes\" report). Fix it
+  here — a silent empty chart is the worst outcome, and the user cannot
+  tell it apart from a Lark bug.
+  """
+  if spec.get("type") != "bar":
+    return spec
+  data = spec.get("data")
+  if not isinstance(data, dict):
+    return spec
+  values = data.get("values")
+  if not isinstance(values, list) or not values:
+    return spec
+  x_field = spec.get("xField")
+  y_field = spec.get("yField")
+  if not isinstance(x_field, str) or not isinstance(y_field, str):
+    return spec
+  x_numeric = _field_is_numeric(values, x_field)
+  y_numeric = _field_is_numeric(values, y_field)
+  if x_numeric is None or y_numeric is None or x_numeric == y_numeric:
+    return spec
+  horizontal = str(spec.get("direction") or "").strip().lower() == "horizontal"
+  misplaced = (
+    (not x_numeric and y_numeric) if horizontal else (x_numeric and not y_numeric)
+  )
+  if not misplaced:
+    return spec
+  fixed = dict(spec)
+  fixed["xField"] = y_field
+  fixed["yField"] = x_field
+  logger.warning(
+    "chart bar had x/y fields swapped for direction=%s; fixed %r/%r -> %r/%r",
+    "horizontal" if horizontal else "vertical", x_field, y_field,
+    fixed["xField"], fixed["yField"])
+  return fixed
+
+
 def _chart_element(payload: str) -> JsonObject | None:
   """Build a Card V2 `chart` element from a ```chart payload, or None.
 
@@ -459,6 +521,7 @@ def _chart_element(payload: str) -> JsonObject | None:
     logger.warning("chart block not rendered: spec has no 'data'")
     return None
 
+  spec = _normalize_bar_axes(spec)
   element["chart_spec"] = spec
   return element
 

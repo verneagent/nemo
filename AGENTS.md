@@ -84,9 +84,19 @@ Lark-connected coding agent daemon. Repo focus:
   the parser as `CARD_RENDERING_HINT`, so the two cannot drift apart. Every
   adapter injects it: claude/opencode build it into their agent prompt,
   codex prepends it as `<system_instructions>` on a thread's first turn,
-  claude-cli passes it via `--append-system-prompt`. Inline `<font color=…>`
+  claude-cli passes it via `--append-system-prompt`, antigravity prepends it
+  as `<system_instructions>` on the first turn. Inline `<font color=…>`
   is balanced at paragraph breaks; a tag spanning a blank line leaks a bare
   `</font>`.
+- **A bar chart's fields depend on its direction, and the wrong order
+  renders axes with no bars.** VChart/Lark: a vertical bar takes
+  `xField`=category and `yField`=value; `direction: "horizontal"` transposes
+  it, so it needs `xField`=value and `yField`=category. The reversed spec is
+  accepted with `code=0` and draws both axes with an empty plot — the user
+  reported it as "图表没有渲染出来" (2026-12-09, oc_623b670a…). The renderer,
+  not the model, owns this: `cards._normalize_bar_axes` detects which field
+  is numeric in `data.values` and swaps the pair when the orientation calls
+  for it, and `CARD_RENDERING_HINT` states the rule.
 - **Panel tints are theme-aware custom colours, never Lark's enum colours.**
   Lark's `background_style` enum values are saturated (a `green` panel put
   black body text on a mid-tone green, unreadable — 2026-12-06). `cards.py`
