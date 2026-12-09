@@ -355,17 +355,21 @@ _FONT_TAG_RE = re.compile(r"<font\b[^>]*>|</font\s*>", re.IGNORECASE)
 # oc_9d7ad8e2…: a 132.45 mm callout the user expected in a Panel). Accept the
 # tag form as a compatibility alias rather than relying on the model to
 # remember which of the two syntaxes is "real".
-_HTML_CONTAINER_RE = re.compile(
-  r"^[ \t]*<(panel|fold)(?:[ \t]+([^<>\n]*))?>[ \t]*\r?\n"
-  r"(.*?)\r?\n[ \t]*</\1[ \t]*>[ \t]*$",
-  re.IGNORECASE | re.MULTILINE | re.DOTALL)
+#
+# This is INPUT tolerance only: the block is rewritten into the fence the
+# parser already handles, so what reaches Lark is still a Card V2
+# interactive_container with a declared tint. A regex would do for the flat
+# case, but it cannot match nested tags (the outer close would end the inner
+# block) and a DOTALL body can swallow an arbitrarily large region, so this
+# is a small line-stack instead — same reason the fence splitter is one.
+_OPEN_CONTAINER_TAG_RE = re.compile(
+  r"^[ \t]*<(panel|fold)(?:[ \t]+([^<>]*))?[ \t]*>[ \t]*$", re.IGNORECASE)
+_CLOSE_CONTAINER_TAG_RE = re.compile(
+  r"^[ \t]*</(panel|fold)[ \t]*>[ \t]*$", re.IGNORECASE)
 # The one-line form: <panel green>all clear</panel>
-_HTML_CONTAINER_INLINE_RE = re.compile(
-  r"^[ \t]*<(panel|fold)(?:[ \t]+([^<>\n]*))?>([^<>\n]*)</\1[ \t]*>[ \t]*$",
-  re.IGNORECASE | re.MULTILINE)
-# A container tag that survived normalisation is a malformed/unclosed block;
-# naming it in the log is what makes that visible instead of silent.
-_SURVIVING_CONTAINER_TAG_RE = re.compile(r"</?(?:panel|fold)\b", re.IGNORECASE)
+_ONE_LINE_CONTAINER_TAG_RE = re.compile(
+  r"^[ \t]*<(panel|fold)(?:[ \t]+([^<>]*))?>([^<>\n]*)</\1[ \t]*>[ \t]*$",
+  re.IGNORECASE)
 
 
 def _fence_lang(line: str) -> str:
@@ -471,39 +475,88 @@ def _panel_colour_from_tag(info: str) -> str:
   return ""
 
 
-def _to_rich_fence(match: re.Match[str]) -> str:
-  kind = match.group(1).lower()
-  info = (match.group(2) or "").strip()
-  body = (match.group(3) or "").strip("\n")
-  if kind == "panel":
-    info = _panel_colour_from_tag(info)
-  opener = f"```{kind}" + (f" {info}" if info else "")
-  return f"{opener}\n{body}\n```"
+def _container_fence_opener(kind: str, info: str) -> str:
+  info = _panel_colour_from_tag(info) if kind == "panel" else info.strip()
+  logger.info("normalized a tag-formed %r container to a fence", kind)
+  return f"```{kind}" + (f" {info}" if info else "")
+
+
+def _rewrite_tag_blocks(chunk: str) -> str:
+  """Rewrite tag-formed containers in one fence-free chunk.
+
+  A stack keeps nesting correct: an inner ``</panel>`` closes the inner
+  block, never the outer one. Anything that does not form a well-closed,
+  non-empty block is left as the text the author wrote and logged once — a
+  malformed tag must never silently swallow prose.
+  """
+  out: list[str] = []
+  # (kind, info, original opener line, body lines)
+  stack: list[tuple[str, str, str, list[str]]] = []
+
+  def sink() -> list[str]:
+    return stack[-1][3] if stack else out
+
+  def keep_literal(lines: list[str]) -> None:
+    logger.warning(
+      "container tag left as literal text (unclosed or malformed): %r",
+      lines[0].strip()[:80])
+    sink().extend(lines)
+
+  for raw in chunk.split("\n"):
+    one = _ONE_LINE_CONTAINER_TAG_RE.match(raw)
+    if one:
+      kind, info, body = (
+        one.group(1).lower(), one.group(2) or "", one.group(3).strip())
+      if not body:
+        keep_literal([raw])
+        continue
+      target = sink()
+      target.append(_container_fence_opener(kind, info))
+      target.append(body)
+      target.append("```")
+      continue
+    opened = _OPEN_CONTAINER_TAG_RE.match(raw)
+    if opened:
+      stack.append((opened.group(1).lower(), opened.group(2) or "", raw, []))
+      continue
+    closed = _CLOSE_CONTAINER_TAG_RE.match(raw)
+    if closed:
+      kind = closed.group(1).lower()
+      if not stack or stack[-1][0] != kind:
+        keep_literal([raw])
+        continue
+      block_kind, info, opener, body = stack.pop()
+      if not any(line.strip() for line in body):
+        keep_literal([opener, *body, raw])
+        continue
+      target = sink()
+      target.append(_container_fence_opener(block_kind, info))
+      target.extend(body)
+      target.append("```")
+      continue
+    sink().append(raw)
+
+  # Unclosed frames: give the author's text back, innermost first.
+  while stack:
+    _kind, _info, opener, body = stack.pop()
+    keep_literal([opener, *body])
+  return "\n".join(out)
 
 
 def _normalize_html_containers(text: str) -> str:
   """Rewrite <panel>/<fold> tag blocks as the fenced form they stand for.
 
-  Whatever still looks like a container tag afterwards (unclosed, or a close
-  tag with no opener) is logged: the previous failure mode was that a model's
-  wrong syntax became plain text with NO trace anywhere, so nobody could tell
-  a rendering bug from prose. A code fence is exempt — there the author is
-  showing the syntax on purpose.
+  This is input tolerance at our own parser boundary, not Lark syntax: the
+  rewrite produces exactly the fence ``rich_elements`` already understands,
+  so the card that reaches Lark is still a Card V2 ``interactive_container``
+  with a declared tint. Every rewrite is logged at INFO, because a model
+  repeatedly using the alias is prompt drift worth seeing, not something to
+  be quietly absorbed. Code fences are exempt — there the author is showing
+  the syntax on purpose.
   """
   parts: list[str] = []
   for inside, chunk in _outside_fences(text):
-    if inside:
-      parts.append(chunk)
-      continue
-    chunk = _HTML_CONTAINER_RE.sub(_to_rich_fence, chunk)
-    chunk = _HTML_CONTAINER_INLINE_RE.sub(_to_rich_fence, chunk)
-    for line in chunk.split("\n"):
-      stripped = line.strip()
-      if _SURVIVING_CONTAINER_TAG_RE.match(stripped):
-        logger.warning(
-          "container tag left as literal text (unclosed or malformed): %r",
-          stripped[:80])
-    parts.append(chunk)
+    parts.append(chunk if inside else _rewrite_tag_blocks(chunk))
   return "\n".join(parts)
 
 

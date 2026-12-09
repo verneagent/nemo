@@ -1874,6 +1874,41 @@ def test_a_container_tag_inside_a_code_fence_is_not_logged(caplog):
   assert "container tag left as literal text" not in caplog.text
 
 
+def test_nested_tag_blocks_nest_instead_of_ending_early():
+  """A stack, not a regex: the inner close ends the INNER block."""
+  el = rich_elements(
+    "<panel blue>\nouter\n<panel green>\ninner\n</panel>\n</panel>")[0]
+  assert el["tag"] == "interactive_container"
+  assert el["background_style"] == "nemo_bg_blue"
+  inner = next(c for c in el["elements"] if c["tag"] == "interactive_container")
+  assert inner["background_style"] == "nemo_bg_green"
+  assert "inner" in inner["elements"][0]["content"]
+
+
+def test_a_mismatched_close_does_not_swallow_the_body(caplog):
+  """`<fold>` closed by `</panel>` is malformed: the author's text comes
+  back literally instead of a container silently eating the prose."""
+  with caplog.at_level(logging.WARNING, logger="nemo.cards"):
+    els = rich_elements("<fold t>\nbody\n</panel>")
+  assert [el["tag"] for el in els] == ["markdown"]
+  assert "body" in els[0]["content"]
+  assert "container tag left as literal text" in caplog.text
+
+
+def test_an_empty_tag_block_stays_literal():
+  """Lark gets no element list, so an empty container is not a card block."""
+  els = rich_elements("<panel blue>\n</panel>")
+  assert [el["tag"] for el in els] == ["markdown"]
+
+
+def test_an_unclosed_tag_block_logs_once_not_once_per_line(caplog):
+  """A 100-line unclosed panel must not flood the log."""
+  with caplog.at_level(logging.WARNING, logger="nemo.cards"):
+    els = rich_elements("<panel blue>\n" + "正文\n" * 100)
+  assert [el["tag"] for el in els] == ["markdown"]
+  assert caplog.text.count("container tag left as literal text") == 1
+
+
 
 
 def test_panel_with_an_unknown_colour_falls_back(caplog):

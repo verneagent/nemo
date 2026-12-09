@@ -94,11 +94,15 @@ Lark-connected coding agent daemon. Repo focus:
   `<panel blue>…</panel>` — which the parser did not know and shipped as
   literal text (2026-12-09, oc_9d7ad8e2…: a 132.45 mm callout the user
   expected in a Panel). `_normalize_html_containers` now accepts the tag form
-  (multi-line, one-line, attribute forms) outside code fences, the prompt says
-  the fence is canonical, and `test_every_block_syntax_the_prompt_teaches_actually_parses`
-  fails CI if the hint promises a block kind the parser cannot render. A tag
-  that still survives normalisation logs a warning — the original bug left no
-  trace anywhere, so nothing could tell a renderer gap from prose.
+  (multi-line, one-line, attribute forms) outside code fences via a small
+  line-stack — so nested tags nest, and a malformed or unclosed block is
+  handed back as the author's literal text plus a warning rather than
+  swallowing prose. This is INPUT tolerance at our parser boundary, not Lark
+  syntax: what reaches Lark is still the same Card V2 `interactive_container`
+  with its tint declared. The prompt says the fence is canonical, every
+  accepted tag rewrite is logged at INFO (repeated use = prompt drift worth
+  seeing), and `test_every_block_syntax_the_prompt_teaches_actually_parses`
+  fails CI if the hint promises a block kind the parser cannot render.
 - **A bar chart's fields depend on its direction, and the wrong order
   renders axes with no bars.** VChart/Lark: a vertical bar takes
   `xField`=category and `yField`=value; `direction: "horizontal"` transposes
