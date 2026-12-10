@@ -4,7 +4,8 @@ import os
 from unittest.mock import patch
 import unittest.mock
 
-from nemo.commands import try_dispatch, is_inline_safe, AgentContext
+from nemo.commands import (
+  try_dispatch, is_inline_safe, fork_thread_command, AgentContext)
 
 
 def _ctx():
@@ -625,6 +626,53 @@ def test_help():
   assert "Commands" in resp
   assert "/tokens" in resp
   assert "/context" not in resp
+
+
+def _help_branch_cells(resp: str) -> dict[str, str]:
+  """`command name -> In branch cell`, parsed from the help table."""
+  cells = {}
+  for line in resp.splitlines():
+    if not line.startswith("| `"):
+      continue
+    parts = line.split("|")
+    name = parts[1].strip().strip("`").split()[0].lstrip("/")
+    cells[name] = parts[-2].strip()
+  return cells
+
+
+def test_help_marks_which_commands_a_branch_thread_accepts():
+  """Every row carries an "In branch" cell: /fork and /consult threads
+  refuse all main-chat commands, so the help must say so instead of letting
+  the user discover it by typing one there."""
+  _, resp = try_dispatch("/help", _ctx())
+  assert "| Command | Description | In branch |" in resp
+  cells = _help_branch_cells(resp)
+  assert cells["esc"] == "✅"
+  assert cells["help"] == "✅"
+  assert cells["model"] == "❌"
+  assert cells["session"] == "❌"
+  assert cells["fork"] == "✅ `/fork close`"
+  assert cells["consult"] == "✅ `/consult close`"
+
+
+def test_help_branch_cells_agree_with_the_branch_router():
+  """The marker is derived from _MAIN_ONLY_COMMANDS, not hand-written: for
+  every row, ✅ must mean the branch accepts it and ❌ the branch refuses
+  it. This pins the two to the same source so they cannot drift apart."""
+  _, resp = try_dispatch("/help", _ctx())
+  for name, cell in _help_branch_cells(resp).items():
+    if name in ("fork", "consult"):
+      # The bare command is refused inside a branch (no nesting); only the
+      # `close` form is accepted, which is exactly what the cell says.
+      assert cell.startswith("✅"), name
+      assert fork_thread_command(f"/{name}") == ("refuse", name)
+      continue
+    routed = fork_thread_command(f"/{name}")
+    if routed is None or routed[0] in ("esc", "help"):
+      assert cell == "✅", f"{name} is accepted but marked {cell}"
+    else:
+      assert routed == ("refuse", name), name
+      assert cell == "❌", f"{name} is refused but marked {cell}"
 
 
 def test_autoapprove_on():

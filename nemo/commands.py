@@ -500,50 +500,76 @@ def try_dispatch(text: str, ctx: AgentContext) -> tuple[bool, str | None]:
   if t == "/help":
     from .agent_factory import AGENT_KINDS
     _agent_opts = "\\|".join(sorted(AGENT_KINDS))
+    rows = [
+      ("/model", "Show current model"),
+      ("/model <name>", "Switch model"),
+      ("/agent", "Show current agent"),
+      (f"/agent <{_agent_opts}>",
+       "Switch coding agent (resets to its default model)"),
+      ("/effort", "Show current reasoning effort"),
+      ("/effort <low\\|medium\\|high\\|max\\|default>", "Set reasoning effort"),
+      ("/clear", "Reset conversation"),
+      ("/undo-clear", "Restore session from last `/clear` (in-memory only)"),
+      ("/cd <dir>", "Change working directory"),
+      ("/esc", "Cancel current operation"),
+      ("/esc <text>", "Cancel and send `<text>` as the next message"),
+      ("/queue <message>",
+       "Queue `<message>` after the current turn; never steer it into a "
+       "running turn"),
+      ("/btw <question>",
+       "Read-only side question; ephemeral, never enters history, doesn't "
+       "interrupt the turn (Claude only)"),
+      ("/fork <prompt>",
+       "Open a **writable** branch in a sub-thread: shares context, has tools "
+       "(incl. Bash), and works in its own git worktree of the project — it "
+       "can edit/test there without touching your main workspace. Changes "
+       "stay on branch `nemo/fork-…`; nothing is merged automatically. "
+       "Requires a git repo. Multi-turn; `/fork close` to end "
+       "(Claude/Codex)"),
+      ("/consult <prompt>",
+       "Open a **read-only** branch in a sub-thread: shares context and tools "
+       "but cannot modify project files. Multi-turn; `/consult close` to end "
+       "(Claude/Codex)"),
+      ("/ping", "Status check"),
+      ("/cost", "Session API cost"),
+      ("/usage", "Plan usage limits"),
+      ("/tokens", "Last known context token snapshot"),
+      ("/version", "Nemo and coding-agent runtime versions"),
+      ("/pid", "Current Nemo process ID"),
+      ("/restart", "Restart this Nemo daemon"),
+      ("/upgrade check", "Check whether a newer Nemo is available"),
+      ("/upgrade", "Run `pipx upgrade captain-nemo`, then restart"),
+      ("/mention", "Toggle @mention requirement"),
+      ("/name <name>", "Rename this group"),
+      ("/norm", "Manage group norms"),
+      ("/guest", "Manage guests"),
+      ("/diag", "Run diagnostics"),
+      ("/session list", "List past sessions in this project"),
+      ("/session info [uuid]",
+       "Show session metadata plus first and last messages"),
+      ("/session recall [uuid\\|keyword]",
+       "Recall a past session (uuid → direct; keyword → pick from sessions "
+       "mentioning it; nothing → pick from all)"),
+      ("/session rm <uuid>", "Remove one past session"),
+      ("/session purge [uuid]",
+       "Remove sessions older than uuid, or all except current"),
+      ("/exit", "Stop agent, keep group"),
+      ("/dissolve", "Stop agent, dissolve group"),
+      ("/help", "This help"),
+      ("/autoapprove", "Toggle auto-approve"),
+      ("/autoesc", "Toggle auto-cancel current turn on new message"),
+    ]
+    table = "\n".join(
+      f"| `{cmd}` | {desc} | {branch_usage(cmd)} |" for cmd, desc in rows)
     return True, (
       "**Agent Commands**\n\n"
-      "| Command | Description |\n"
-      "|---|---|\n"
-      "| `/model` | Show current model |\n"
-      "| `/model <name>` | Switch model |\n"
-      "| `/agent` | Show current agent |\n"
-      f"| `/agent <{_agent_opts}>` | Switch coding agent (resets to its default model) |\n"
-      "| `/effort` | Show current reasoning effort |\n"
-      "| `/effort <low\\|medium\\|high\\|max\\|default>` | Set reasoning effort |\n"
-      "| `/clear` | Reset conversation |\n"
-      "| `/undo-clear` | Restore session from last `/clear` (in-memory only) |\n"
-      "| `/cd <dir>` | Change working directory |\n"
-      "| `/esc` | Cancel current operation |\n"
-      "| `/esc <text>` | Cancel and send `<text>` as the next message |\n"
-      "| `/queue <message>` | Queue `<message>` after the current turn; never steer it into a running turn |\n"
-      "| `/btw <question>` | Read-only side question; ephemeral, never enters history, doesn't interrupt the turn (Claude only) |\n"
-      "| `/fork <prompt>` | Open a **writable** branch in a sub-thread: shares context, has tools (incl. Bash), and works in its own git worktree of the project — it can edit/test there without touching your main workspace. Changes stay on branch `nemo/fork-…`; nothing is merged automatically. Requires a git repo. Multi-turn; `/fork close` to end (Claude/Codex) |\n"
-      "| `/consult <prompt>` | Open a **read-only** branch in a sub-thread: shares context and tools but cannot modify project files. Multi-turn; `/consult close` to end (Claude/Codex) |\n"
-      "| `/ping` | Status check |\n"
-      "| `/cost` | Session API cost |\n"
-      "| `/usage` | Plan usage limits |\n"
-      "| `/tokens` | Last known context token snapshot |\n"
-      "| `/version` | Nemo and coding-agent runtime versions |\n"
-      "| `/pid` | Current Nemo process ID |\n"
-      "| `/restart` | Restart this Nemo daemon |\n"
-      "| `/upgrade check` | Check whether a newer Nemo is available |\n"
-      "| `/upgrade` | Run `pipx upgrade captain-nemo`, then restart |\n"
-      "| `/mention` | Toggle @mention requirement |\n"
-      "| `/name <name>` | Rename this group |\n"
-      "| `/norm` | Manage group norms |\n"
-      "| `/guest` | Manage guests |\n"
-      "| `/diag` | Run diagnostics |\n"
-      "| `/session list` | List past sessions in this project |\n"
-      "| `/session info [uuid]` | Show session metadata plus first and last messages |\n"
-      "| `/session recall [uuid\\|keyword]` | Recall a past session (uuid → direct; keyword → pick from sessions mentioning it; nothing → pick from all) |\n"
-      "| `/session rm <uuid>` | Remove one past session |\n"
-      "| `/session purge [uuid]` | Remove sessions older than uuid, or all except current |\n"
-      "| `/exit` | Stop agent, keep group |\n"
-      "| `/dissolve` | Stop agent, dissolve group |\n"
-      "| `/help` | This help |\n"
-      "| `/autoapprove` | Toggle auto-approve |\n"
-      "| `/autoesc` | Toggle auto-cancel current turn on new message |"
-    )
+      "| Command | Description | In branch |\n"
+      "|---|---|---|\n"
+      f"{table}\n\n"
+      "**In branch** = usable inside a `/fork` / `/consult` thread. "
+      "❌ means the branch refuses it — send it in the main chat. "
+      "A branch cannot open another branch, so `/fork`/`/consult` there "
+      "only accept `close`.")
 
   # /norm
   if t.startswith("/norm"):
@@ -711,6 +737,29 @@ _MAIN_ONLY_COMMANDS = frozenset({
   "fork", "consult",
 })
 
+# Commands a branch thread accepts (everything else in _MAIN_ONLY_COMMANDS is
+# refused there; see fork_thread_command).
+_BRANCH_ALLOWED = frozenset({"esc", "help"})
+
+
+def branch_usage(cmd: str) -> str:
+  """The `/help` "In branch" cell for one command row.
+
+  Derived from `_MAIN_ONLY_COMMANDS` — the same list the branch router
+  refuses on — so the help text cannot claim a command works where the
+  thread rejects it. Anything not a command at all is plain prompt text to
+  the branch model, hence ✅.
+  """
+  name = cmd.strip("`").split()[0].lstrip("/")
+  if name in _BRANCH_ALLOWED:
+    return "✅"
+  if name in ("fork", "consult"):
+    return f"✅ `/{name} close`"
+  if name in _MAIN_ONLY_COMMANDS:
+    return "❌"
+  return "✅"
+
+
 FORK_THREAD_HELP = (
   "**Branch commands**\n\n"
   "| Command | Effect |\n"
@@ -718,9 +767,10 @@ FORK_THREAD_HELP = (
   "| `/fork close` (`/consult close`) | End this branch — its work is committed and the branch is reported |\n"
   "| `/esc` | Stop the running turn |\n"
   "| `/help` | This help |\n\n"
-  "Everything else you type is a normal prompt to this branch. Main-chat "
-  "commands (`/model`, `/agent`, `/restart`, `/clear`, `/session`, …) don't "
-  "apply here — send them in the main chat.")
+  "Anything else is a normal prompt to this branch — except main-chat "
+  "commands (`/model`, `/agent`, `/restart`, `/clear`, `/session`, …), which "
+  "are refused here; send those in the main chat. The main `/help` marks "
+  "every command with ✅/❌ for branch use.")
 
 
 def fork_thread_command(text: str) -> tuple[str, str] | None:
