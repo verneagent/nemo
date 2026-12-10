@@ -717,6 +717,48 @@ def test_a_fork_guard_fails_closed_and_refuses_unsandboxed_bash(tmp_path):
   assert isinstance(unknown, PermissionResultDeny)
 
 
+def test_a_fork_sandbox_network_question_is_allowed(tmp_path):
+  """The sandbox asks the guard before a sandboxed command reaches a host the
+  fork's (empty) allowlist does not cover. Denying that ask left every fork
+  with no network at all: the command saw `CONNECT tunnel failed, response
+  403` and the model reported "this branch has no network" (2026-12-10,
+  oc_9d7ad8e2…). Egress is not what this guard confines — it guards writes,
+  and Bash reaches the filesystem only through the OS sandbox either way."""
+  import asyncio
+  workspace = str(tmp_path / "ws")
+  project = str(tmp_path / "proj")
+  os.makedirs(workspace)
+  os.makedirs(project)
+  guard = _build_fork_write_guard(workspace, project)
+
+  allowed = asyncio.run(
+    guard("SandboxNetworkAccess", {"host": "api.github.com"}, None))
+  assert isinstance(allowed, PermissionResultAllow)
+
+
+def test_control_without_the_network_case_a_fork_is_offline(tmp_path):
+  """Pins the fix: with the new branch patched out, the SAME permission
+  request falls through to the fail-closed default and is DENIED — which the
+  sandbox turns into the 403 the user saw. A fork that is merely read-only
+  still loads no settings, so this is the only thing standing between it and
+  the network."""
+  import asyncio
+  from unittest import mock
+
+  from nemo import claude_agent as ca
+
+  workspace = str(tmp_path / "ws")
+  project = str(tmp_path / "proj")
+  os.makedirs(workspace)
+  os.makedirs(project)
+  guard = _build_fork_write_guard(workspace, project)
+
+  with mock.patch.object(ca, "_SANDBOX_NETWORK_TOOL", "<not-the-ask>"):
+    denied = asyncio.run(
+      guard("SandboxNetworkAccess", {"host": "api.github.com"}, None))
+  assert isinstance(denied, PermissionResultDeny)
+
+
 def test_a_fork_wires_the_monitor_and_websearch_denials(tmp_path):
   """A fork has no daemon watch armer and no client-side search: `Monitor`
   would be spawned by the CLI as its own child (the architecture

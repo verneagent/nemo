@@ -255,6 +255,19 @@ _FORK_PASSTHROUGH_TOOLS = frozenset({
   "WebFetch", "WebSearch",
 })
 
+# The CLI's bash sandbox asks the permission callback before a sandboxed
+# command may reach a host that is not already allowlisted. It is not a tool
+# (no tool input, just `{"host": ...}`), and a fork loads NO settings sources,
+# so its sandbox allowlist is EMPTY and EVERY outbound connection asks. The
+# write guard's fail-closed default denied that ask, and the sandbox reports
+# it to the command as `CONNECT tunnel failed, response 403` +
+# `deny network-outbound <host>:<port> (user denied)` — so every fork was
+# offline (search API, api.github.com, git clone) while the main chat, which
+# runs `bypassPermissions`, reached the same hosts (2026-12-10,
+# oc_9d7ad8e2…). Egress is not what this guard confines: its job is file
+# writes, which Bash reaches only through the OS sandbox either way.
+_SANDBOX_NETWORK_TOOL = "SandboxNetworkAccess"
+
 
 def _path_within(path: str, root: str) -> bool:
   """True if `path` resolves inside `root` (symlinks resolved, both sides)."""
@@ -277,6 +290,10 @@ def _build_fork_write_guard(
     tool_name: str, tool_input: JsonObject, context: object,
   ) -> object:
     del context
+    if tool_name == _SANDBOX_NETWORK_TOOL:
+      # The sandbox's own egress question (see _SANDBOX_NETWORK_TOOL). It
+      # carries no file write, and denying it silently put every fork offline.
+      return _PermissionAllow()
     field = _FORK_WRITE_INPUT_FIELDS.get(tool_name)
     if field is None:
       # Bash normally never reaches this callback (it is pre-approved), but
