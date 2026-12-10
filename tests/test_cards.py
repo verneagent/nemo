@@ -2246,29 +2246,42 @@ def _rgba_rgb(value: str) -> tuple[int, int, int]:
   return int(m.group(1)), int(m.group(2)), int(m.group(3))
 
 
-def _rgba_luminance(value: str) -> float:
-  """Rough relative luminance of an rgba() string (0 = black, 1 = white)."""
-  r, g, b = (c / 255 for c in _rgba_rgb(value))
-  return 0.2126 * r + 0.7152 * g + 0.0722 * b
+def _wcag_luminance(value: str) -> float:
+  """Relative luminance per WCAG (0 = black, 1 = white)."""
+  def lin(c: int) -> float:
+    c = c / 255
+    return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+  r, g, b = _rgba_rgb(value)
+  return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+
+
+def _contrast(a: str, b: str) -> float:
+  la, lb = sorted((_wcag_luminance(a), _wcag_luminance(b)), reverse=True)
+  return (la + 0.05) / (lb + 0.05)
 
 
 def _colour_distance(a: tuple[int, int, int], b: tuple[int, int, int]) -> float:
   return sum((x - y) ** 2 for x, y in zip(a, b)) ** 0.5
 
 
+BLACK = "rgba(0,0,0,1)"
+WHITE = "rgba(255,255,255,1)"
 # A card body is white in light mode and roughly #1f1f1f in dark mode. A
 # panel tint closer than this to the body colour reads as "no background".
 LIGHT_BODY = (255, 255, 255)
 DARK_BODY = (31, 31, 31)
 MIN_LIGHT_TINT_DISTANCE = 45.0
-MIN_DARK_TINT_DISTANCE = 30.0
+MIN_DARK_TINT_DISTANCE = 45.0
+MIN_BLACK_TEXT_CONTRAST = 7.0
+MIN_WHITE_TEXT_CONTRAST = 4.5
 
 
 def test_every_panel_tint_is_visible_against_the_card_body():
-  """The 2026-12-06 palette was so pale (green = rgb(232,246,232), distance
-  34 from white) that the user saw the panel as a white block with no
-  background (2026-12-10, 「白色背景…或是没有背景」). Softness has a floor:
-  every tint must actually separate from the card's body colour."""
+  """Both palettes were once invisible in their own theme (2026-12-10): the
+  light tint rgb(232,246,232) sat 34 from a white card — 「白色背景…或是没有
+  背景」; the dark tint rgb(24,42,28) sat 13 from the dark card body — switching
+  the app to dark mode turned every panel black, 「所有的颜色都没有了」.
+  Softness has a floor in BOTH directions."""
   from nemo.cards import PANEL_TINTS
   for name, (light, dark) in PANEL_TINTS.items():
     light_d = _colour_distance(_rgba_rgb(light), LIGHT_BODY)
@@ -2279,34 +2292,37 @@ def test_every_panel_tint_is_visible_against_the_card_body():
       f"{name} dark tint is indistinguishable from a dark card ({dark_d:.1f})")
 
 
-def test_control_the_old_pale_palette_fails_the_visibility_bound(monkeypatch):
-  """Permanent control: the pre-fix tints pass the luminance check but are
-  invisible washes — the very bug this bound exists for."""
-  pale = {
+def test_control_the_old_palette_fails_the_visibility_bound(monkeypatch):
+  """Permanent control: the first two palettes were invisible washes in
+  their own theme — the very bug these bounds exist for."""
+  old = {
     "green": ("rgba(232,246,232,1)", "rgba(24,42,28,1)"),
     "blue": ("rgba(232,241,254,1)", "rgba(26,38,58,1)"),
     "grey": ("rgba(245,246,247,1)", "rgba(38,39,41,1)"),
   }
   from nemo.cards import PANEL_TINTS
   real = dict(PANEL_TINTS)
-  monkeypatch.setattr("nemo.cards.PANEL_TINTS", pale)
-  for name, (light, _dark) in pale.items():
-    assert _rgba_luminance(light) >= 0.85          # the old test passed
+  monkeypatch.setattr("nemo.cards.PANEL_TINTS", old)
+  for name, (light, dark) in old.items():
     assert _colour_distance(_rgba_rgb(light), LIGHT_BODY) < MIN_LIGHT_TINT_DISTANCE
+    assert _colour_distance(_rgba_rgb(dark), DARK_BODY) < MIN_DARK_TINT_DISTANCE
   monkeypatch.undo()
-  for name, (light, _dark) in real.items():
+  for name, (light, dark) in real.items():
     assert _colour_distance(_rgba_rgb(light), LIGHT_BODY) >= MIN_LIGHT_TINT_DISTANCE
+    assert _colour_distance(_rgba_rgb(dark), DARK_BODY) >= MIN_DARK_TINT_DISTANCE
 
 
-def test_every_panel_tint_is_light_in_light_mode_and_dark_in_dark_mode():
+def test_every_panel_tint_keeps_its_theme_s_own_text_readable():
   """Black body text needs a LIGHT background in light mode and white body
   text needs a DARK one in dark mode. Lark's built-in enum colours are
-  saturated (the pure green made black text unreadable — 2026-12-06), so
-  every tint we emit must be theme-aware and sit at the right end."""
+  saturated (the pure green made black text unreadable — 2026-12-06); ours
+  are tuned by measured contrast instead of a raw lightness guess."""
   from nemo.cards import PANEL_TINTS
   for name, (light, dark) in PANEL_TINTS.items():
-    assert _rgba_luminance(light) >= 0.85, f"{name} light tint too dark"
-    assert _rgba_luminance(dark) <= 0.20, f"{name} dark tint too light"
+    assert _contrast(light, BLACK) >= MIN_BLACK_TEXT_CONTRAST, (
+      f"{name} light tint is too dark for black body text")
+    assert _contrast(dark, WHITE) >= MIN_WHITE_TEXT_CONTRAST, (
+      f"{name} dark tint is too light for white body text")
 
 
 def test_a_card_declares_the_panel_tints_it_uses():
@@ -2314,8 +2330,8 @@ def test_a_card_declares_the_panel_tints_it_uses():
   assert card["config"]["update_multi"] is True
   colors = card["config"]["style"]["color"]
   assert set(colors) == {"nemo_bg_green"}
-  assert _rgba_luminance(colors["nemo_bg_green"]["light_mode"]) >= 0.85
-  assert _rgba_luminance(colors["nemo_bg_green"]["dark_mode"]) <= 0.20
+  assert _contrast(colors["nemo_bg_green"]["light_mode"], BLACK) >= 7.0
+  assert _contrast(colors["nemo_bg_green"]["dark_mode"], WHITE) >= 4.5
 
 
 def test_a_card_without_panels_declares_no_custom_colors():

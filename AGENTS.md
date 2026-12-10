@@ -163,14 +163,22 @@ Lark-connected coding agent daemon. Repo focus:
   blocks (`build_turn_card`, `_markdown_card`) must pass `_card_config(elements)`
   rather than a fixed config, or the token renders with no background at all.
   `PANEL_TINTS` is the single source of truth for the values. **The wash has
-  a floor as well as a ceiling.** The first palette was so pale (green =
-  `rgb(232,246,232)`, distance 34 from a white card body) that on a phone the
-  panel read as a white block with no background (2026-12-10, 「白色背景…
-  或是没有背景」). A live A/B confirmed the mechanism itself was fine
-  (custom tokens render on both create and PATCH); only the values were
-  invisible. `test_every_panel_tint_is_visible_against_the_card_body` bounds
-  every tint at ≥ 45 from white (light mode) and ≥ 30 from `#1f1f1f` (dark
-  mode), so "make it softer" cannot silently erase the panel again.
+  a floor as well as a ceiling, in BOTH themes.** A live A/B (diagnostic
+  cards, 2026-12-10) proved the mechanism is fine — custom `config.style.color`
+  tokens render on create, on PATCH, and in dark mode — but the values were
+  invisible: the light palette was so pale (green = `rgb(232,246,232)`,
+  distance 34 from a white card) that a panel read as a white block
+  (「白色背景…或是没有背景」), and the dark palette sat 13 from the `#1f1f1f`
+  card body, so switching the app to dark mode turned every panel black
+  (「所有的颜色都没有了」). The palette is now bounded both ways:
+  `test_every_panel_tint_is_visible_against_the_card_body` requires every
+  tint ≥ 45 from its own theme's body colour, and
+  `test_every_panel_tint_keeps_its_theme_s_own_text_readable` requires
+  black-text contrast ≥ 7 on light tints and white-text contrast ≥ 4.5 on
+  dark ones, so "make it softer" cannot silently erase the panel again.
+  (Lark never re-renders an old card against a new theme choice in a way we
+  can control — the values have to work at render time, not be tuned per
+  screenshot.)
 - **Lark's silent limits are enforced by the renderer, not just the prompt.**
   A card that breaks one of them is accepted with `code=0` and renders
   empty/wrong, so `cards.py` guards each at build time: >4 tables in one
