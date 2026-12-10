@@ -30,9 +30,13 @@ as ``{env:VAR}`` is read from the environment, mirroring ``presets.py`` and
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
+import ssl
+import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -45,6 +49,28 @@ _DEFAULT_TIMEOUT_S = 20
 _DEFAULT_COUNT = 8
 _MAX_COUNT = 20
 _MAX_SNIPPET = 400
+
+# A connection that dies mid-response is NORMAL on the way out of this box, not
+# something to report: the sandbox egress proxy (and any CDN / keep-alive path)
+# cuts long HTTPS bodies, so the headers arrive complete and then the tunnel
+# ends early. ``resp.read()`` raises ``http.client.IncompleteRead`` — an
+# ``HTTPException``, which is NOT a ``URLError``, so the old handler let it
+# escape as a bare traceback (72 occurrences on 2026-12-10, e.g.
+# "IncompleteRead(801 bytes read, 14940 more expected)", every one from a
+# sandboxed Bash call). Measured A/B on one query: 1/10 truncated through the
+# sandbox proxy, 12/12 clean with the proxy bypassed — same URL, same key, same
+# minute. So: classify, retry, and only then complain.
+_TRANSIENT_ERRORS = (
+  http.client.HTTPException,  # IncompleteRead / RemoteDisconnected / BadStatusLine
+  ConnectionError,  # reset, aborted, broken pipe
+  TimeoutError,  # socket.timeout IS TimeoutError since 3.10
+  ssl.SSLError,  # UNEXPECTED_EOF_WHILE_READING mid-tunnel
+)
+_RETRY_ATTEMPTS = 3
+_RETRY_BASE_DELAY_S = 0.5
+# 429 is Brave's rate limit and 5xx a transient backend fault; both deserve one
+# more attempt. A 401/403/404 never does — retrying those only burns quota.
+_RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
 
 _ENV_REF = re.compile(r"^\{env:([A-Za-z_][A-Za-z0-9_]*)\}$")
 _USER_AGENT = (
@@ -101,16 +127,53 @@ def _backend(config: JsonObject) -> str:
   return name
 
 
-def _http_get(url: str, headers: dict[str, str]) -> str:
-  req = urllib.request.Request(url, headers=headers)
-  try:
-    with urllib.request.urlopen(req, timeout=_DEFAULT_TIMEOUT_S) as resp:
-      return resp.read().decode("utf-8", errors="replace")
-  except urllib.error.HTTPError as exc:
+def _is_transient(exc: BaseException) -> bool:
+  """Would another attempt plausibly succeed?
+
+  ``URLError.reason`` decides it: urllib wraps connect-phase failures, so a
+  reset tunnel or an SSL EOF is retryable while a DNS miss or a refused local
+  searxng is not — retrying that only delays the same loud error.
+  """
+  if isinstance(exc, urllib.error.HTTPError):
+    return exc.code in _RETRY_STATUS
+  if isinstance(exc, urllib.error.URLError):
+    return _is_transient(exc.reason)
+  return isinstance(exc, _TRANSIENT_ERRORS)
+
+
+def _search_error(exc: BaseException, attempts: int) -> SearchError:
+  """Turn a transport failure into the one error type callers understand."""
+  note = f"（已重试 {attempts - 1} 次）" if attempts > 1 else ""
+  if isinstance(exc, urllib.error.HTTPError):
     body = exc.read().decode("utf-8", errors="replace")[:300]
-    raise SearchError(f"搜索 API 返回 HTTP {exc.code}: {body}") from exc
-  except urllib.error.URLError as exc:
-    raise SearchError(f"连不上搜索 API: {exc.reason}") from exc
+    return SearchError(f"搜索 API 返回 HTTP {exc.code}: {body}{note}")
+  if isinstance(exc, urllib.error.URLError):
+    return SearchError(f"连不上搜索 API: {exc.reason}{note}")
+  return SearchError(f"搜索连接被中断: {exc}{note}")
+
+
+def _http_get(url: str, headers: dict[str, str]) -> str:
+  """GET a URL, retrying a response the network cut short.
+
+  Every failure still ends in ``SearchError``: a truncated body must never be
+  mistaken for "the backend genuinely returned no results".
+  """
+  for attempt in range(1, _RETRY_ATTEMPTS + 1):
+    req = urllib.request.Request(url, headers=headers)
+    try:
+      with urllib.request.urlopen(req, timeout=_DEFAULT_TIMEOUT_S) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+      if attempt < _RETRY_ATTEMPTS and _is_transient(exc):
+        # stderr, not stdout: stdout is the results the model reads.
+        print(
+          f"[nemo-search] 连接中断（{str(exc)[:80]}），"
+          f"重试 {attempt + 1}/{_RETRY_ATTEMPTS}",
+          file=sys.stderr)
+        time.sleep(_RETRY_BASE_DELAY_S * 2 ** (attempt - 1))
+        continue
+      raise _search_error(exc, attempt) from exc
+  raise AssertionError("unreachable: every path returns or raises")
 
 
 def _parse_json(body: str, what: str) -> JsonValue:
