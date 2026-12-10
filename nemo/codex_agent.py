@@ -17,7 +17,7 @@ from typing import Callable
 
 from .channel import Channel
 from .cards import CARD_RENDERING_HINT
-from .coding_agent import CodingAgent, EndpointConfig
+from .coding_agent import CodingAgent, EndpointConfig, ForkWorkspaceSpec
 from .db import Database
 from .turn import (
   AnswerEvent, DoneEvent, ErrorEvent, ProgressEvent, TurnEvent, canonical_usage,
@@ -70,6 +70,20 @@ _CODEX_FORK_DIRECTIVE = (
   "STRICTLY READ-ONLY: you may read files, grep, and run read-only commands, "
   "but you CANNOT modify any file (an OS sandbox blocks all writes — write "
   "attempts will fail). Investigate and answer; do not attempt edits."
+)
+
+# Prepended to a WRITABLE fork's first turn. cwd is the fork's isolated
+# snapshot; the project directory stays outside the sandbox's writable roots.
+_CODEX_FORK_WRITE_DIRECTIVE = (
+  "FORK MODE — writable isolated branch. You branched from the main "
+  "session's context. You MAY edit files, run tests and run builds, but ONLY "
+  "inside your workspace at {workspace} ({tracking}). The project at "
+  "{project} is STRICTLY READ-ONLY: the sandbox blocks every write there, so "
+  "read it for reference but never edit it and never run a mutating git "
+  "command against it. Do all work in the workspace and verify it there. "
+  "When you finish, report which files you changed and how you verified "
+  "them. Do not merge into the project or main branch — the host commits "
+  "the workspace when the branch closes."
 )
 
 
@@ -239,6 +253,7 @@ class CodexCodingAgent(CodingAgent):
     system_prompt: str = "",
     endpoint: EndpointConfig | None = None,
     read_only: bool = False,
+    workspace: ForkWorkspaceSpec | None = None,
   ):
     del credentials, chat_id, db, channel
     self._permission_mode = permission_mode
@@ -257,7 +272,11 @@ class CodexCodingAgent(CodingAgent):
     # Read-only fork mode: runs the sidecar with sandboxMode=read-only so it
     # cannot modify the project; resumes a private copy of the parent rollout
     # (see fork()). _fork_rollout_path is that throwaway copy, removed on stop.
+    # With a `workspace` the fork is writable instead: cwd is that isolated
+    # snapshot and the sandbox is workspace-write, so the project stays out of
+    # the writable tree.
     self._read_only = read_only
+    self._workspace = workspace
     self._fork_note_pending = read_only
     self._fork_rollout_path = ""
 
@@ -458,14 +477,17 @@ class CodexCodingAgent(CodingAgent):
 
   async def fork(
     self, parent_session_id: str, project_dir: str, model: str,
+    workspace: ForkWorkspaceSpec | None = None,
   ) -> "CodingAgent | None":
-    """Spawn a started, read-only Codex fork — see CodingAgent.fork.
+    """Spawn a started Codex fork — see CodingAgent.fork.
 
     Branches the parent thread by copying its rollout to a private id (Codex
     resume APPENDS, so a shared id would clobber the main session) and resuming
-    that copy; runs sandboxMode=read-only so it cannot modify the project.
-    Inherits this agent's endpoint / effort / system prompt. If the parent
-    rollout isn't on disk, the fork starts fresh (no branched context).
+    that copy. With a ``workspace`` it runs sandboxMode=workspace-write with
+    the workspace as cwd (the project stays read-only); without one it is
+    read-only against the project. Inherits this agent's endpoint / effort /
+    system prompt. If the parent rollout isn't on disk, the fork starts fresh
+    (no branched context).
     """
     fork = CodexCodingAgent(
       {}, "", None, None,
@@ -473,6 +495,7 @@ class CodexCodingAgent(CodingAgent):
       system_prompt=self._system_prompt,
       endpoint=self._endpoint,
       read_only=True,
+      workspace=workspace,
     )
     fork.set_effort(self._effort)
     new_id, copied = _seed_fork_rollout(parent_session_id)
@@ -539,7 +562,17 @@ class CodexCodingAgent(CodingAgent):
     # the fork directive once, on the fork's first turn.
     if self._read_only and self._fork_note_pending:
       self._fork_note_pending = False
-      return f"{_CODEX_FORK_DIRECTIVE.format(project=self._project_dir)}\n\n{prompt}"
+      if self._workspace is not None:
+        tracking = (
+          f"on branch `{self._workspace.branch}`"
+          if self._workspace.branch else
+          "(no git branch — the project is not a git repository)")
+        note = _CODEX_FORK_WRITE_DIRECTIVE.format(
+          project=self._project_dir, workspace=self._workspace.path,
+          tracking=tracking)
+      else:
+        note = _CODEX_FORK_DIRECTIVE.format(project=self._project_dir)
+      return f"{note}\n\n{prompt}"
     # Codex SDK has no system-prompt field, so inject instructions by
     # prepending to the first turn of a thread. Subsequent turns inherit them
     # via the persisted thread context. The card hint always goes in: without
@@ -561,15 +594,24 @@ class CodexCodingAgent(CodingAgent):
       raise RuntimeError("Codex provider currently supports only bypassPermissions mode")
 
     args = ["node", str(_SIDE_CAR_SCRIPT)]
-    args.extend(["--cwd", self._project_dir])
+    # A writable fork runs IN its isolated snapshot; the project directory is
+    # never the cwd, so the sandbox cannot write to it.
+    cwd = self._workspace.path if self._workspace is not None else self._project_dir
+    args.extend(["--cwd", cwd])
     if self._model:
       args.extend(["--model", self._model])
     if self._effort:
       args.extend(["--effort", self._effort])
-    if self._read_only:
+    if self._workspace is not None:
+      # Writes allowed in the workspace only (plus the repo's shared git dir,
+      # which holds metadata). No scratch-cwd trick needed: resume is keyed by
+      # rollout id, not cwd.
+      args.extend(["--sandbox", "workspace-write"])
+      for extra in self._workspace.add_dirs:
+        args.extend(["--add-dir", extra])
+    elif self._read_only:
       # Native Codex read-only sandbox: blocks all project writes while reads
-      # and read-only commands still work. No scratch-cwd trick needed (resume
-      # is keyed by rollout id, not cwd), so cwd stays the project.
+      # and read-only commands still work.
       args.extend(["--sandbox", "read-only"])
     if self._session_id:
       args.extend(["--resume", self._session_id])

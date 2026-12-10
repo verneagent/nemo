@@ -931,6 +931,183 @@ def test_fork_command_during_turn_opens_fork(tmp_path):
   assert len(spy.opened) == 1, f"expected one fork open, got {spy.opened}"
   assert spy.opened[0]["prompt"] == "investigate the bug"
   assert spy.opened[0]["anchor_msg_id"] == "om_fork"
+  # `/fork` is the writable command; `/consult` is the read-only one.
+  assert spy.opened[0]["writable"] is True
+
+
+def test_commands_inside_a_branch_thread_act_on_the_branch(tmp_path):
+  """A MAIN-chat command typed in a live branch thread must not reach the
+  branch model as a prompt and must not touch the main session: it is refused
+  in the thread. `/esc` stops that branch's turn, and a plain follow-up is
+  routed to it as before."""
+  from nemo.channel import IncomingMessage
+
+  class _LiveBranchManager:
+    def __init__(self, *_a, **_k):
+      self.noticed = []
+      self.routed = []
+      self.interrupted = []
+
+    def get(self, thread_id):
+      return object() if thread_id == "omt_live" else None
+
+    def count(self):
+      return 1
+
+    async def open(self, **_kwargs):
+      raise AssertionError("/fork must not open another branch here")
+
+    async def notice(self, thread_id, text):
+      self.noticed.append((thread_id, text))
+
+    def active_turn(self, _thread_id):
+      return 7
+
+    async def interrupt(self, thread_id, expect_seq=None):
+      self.interrupted.append(thread_id)
+      return True
+
+    def route(self, thread_id, prompt):
+      self.routed.append((thread_id, prompt))
+      return True
+
+    async def close(self, _thread_id):
+      return False
+
+    async def shutdown(self):
+      pass
+
+  spy = _LiveBranchManager()
+
+  messages = [
+    IncomingMessage(event_type="im.message.receive_v1", chat_id="oc_test",
+                    sender_id="ou_user", message_id="om_a",
+                    thread_id="omt_live", msg_type="text",
+                    text="/model claude-opus-4-6", create_time="1"),
+    IncomingMessage(event_type="im.message.receive_v1", chat_id="oc_test",
+                    sender_id="ou_user", message_id="om_b",
+                    thread_id="omt_live", msg_type="text",
+                    text="/esc try the other file", create_time="2"),
+    IncomingMessage(event_type="im.message.receive_v1", chat_id="oc_test",
+                    sender_id="ou_user", message_id="om_c",
+                    thread_id="omt_live", msg_type="text",
+                    text="now run the tests", create_time="3"),
+    IncomingMessage(event_type="im.message.receive_v1", chat_id="oc_test",
+                    sender_id="ou_user", message_id="om_exit", msg_type="text",
+                    text="/exit", create_time="4"),
+  ]
+
+  class _BranchChannel(_QueuedChannel):
+    async def send_card(self, _chat_id, _card):
+      return "om_card"
+
+    async def update_card(self, card_id, _card):
+      return card_id
+
+  with mock.patch("nemo.agent.load_credentials", return_value={
+    "app_id": "app_id", "app_secret": "app_secret",
+    "email": "user@example.com",
+  }), \
+       mock.patch("nemo.agent.Database", _FakeDB), \
+       mock.patch("nemo.agent.LarkChannel",
+                  return_value=_BranchChannel("oc_test", messages)), \
+       mock.patch("nemo.agent.build_coding_agent",
+                  return_value=_FakeAgent()), \
+       mock.patch("nemo.agent.ForkManager", return_value=spy), \
+       mock.patch("nemo.group_config.load_config", return_value={}), \
+       mock.patch("nemo.config.load_relay_config", return_value=("", "")), \
+       mock.patch("signal.signal"):
+    result = asyncio.run(main_loop("oc_test", str(tmp_path), "claude-opus-4-6"))
+
+  assert result == 0
+  # `/model` refused in the thread, never sent to the branch as a prompt.
+  assert len(spy.noticed) == 1, spy.noticed
+  thread_id, text = spy.noticed[0]
+  assert thread_id == "omt_live"
+  assert "main-chat command" in text
+  assert "/model claude-opus-4-6" not in [p for _t, p in spy.routed]
+  # `/esc <text>` interrupts the branch, then sends the text as a follow-up.
+  assert spy.interrupted == ["omt_live"]
+  assert spy.routed == [("omt_live", "try the other file"),
+                        ("omt_live", "now run the tests")]
+
+
+def test_close_in_a_dead_branch_thread_says_it_already_ended(tmp_path):
+  """A `/fork close` in a thread whose branch is gone (closed twice, or after
+  a daemon restart) must not answer "send it inside the branch's thread" —
+  the user IS in it. It says the branch already ended and names `git branch`."""
+  class _NoBranchManager:
+    def __init__(self, *_a, **_k):
+      pass
+
+    def get(self, _thread_id):
+      return None  # no live branch for any thread
+
+    def count(self):
+      return 0
+
+    async def open(self, **_kwargs):
+      raise AssertionError("must not open")
+
+    async def notice(self, *_a):
+      raise AssertionError("must not notice")
+
+    async def interrupt(self, _thread_id):
+      return False
+
+    def route(self, _thread_id, _prompt):
+      raise AssertionError("must not route")
+
+    async def close(self, _thread_id):
+      return False
+
+    async def shutdown(self):
+      pass
+
+  sent = []
+
+  class _CaptureChannel(_QueuedChannel):
+    async def send_card(self, _chat_id, card):
+      sent.append(str(card))
+      return "om_card"
+
+    async def update_card(self, card_id, _card):
+      return card_id
+
+  messages = [
+    IncomingMessage(event_type="im.message.receive_v1", chat_id="oc_test",
+                    sender_id="ou_user", message_id="om_a",
+                    thread_id="omt_dead", msg_type="text",
+                    text="/fork close", create_time="1"),
+    IncomingMessage(event_type="im.message.receive_v1", chat_id="oc_test",
+                    sender_id="ou_user", message_id="om_exit", msg_type="text",
+                    text="/exit", create_time="2"),
+  ]
+
+  with mock.patch("nemo.agent.load_credentials", return_value={
+    "app_id": "app_id", "app_secret": "app_secret",
+    "email": "user@example.com",
+  }), \
+       mock.patch("nemo.agent.Database", _FakeDB), \
+       mock.patch("nemo.agent.LarkChannel",
+                  return_value=_CaptureChannel("oc_test", messages)), \
+       mock.patch("nemo.agent.build_coding_agent",
+                  return_value=_FakeAgent()), \
+       mock.patch("nemo.agent.ForkManager",
+                  return_value=_NoBranchManager()), \
+       mock.patch("nemo.group_config.load_config", return_value={}), \
+       mock.patch("nemo.config.load_relay_config", return_value=("", "")), \
+       mock.patch("signal.signal"):
+    assert asyncio.run(
+      main_loop("oc_test", str(tmp_path), "claude-opus-4-6")) == 0
+
+  body = "\n".join(sent)
+  # Truthful in both directions: the command did not come from a live branch,
+  # but a thread_id alone cannot prove the branch died (topic groups stamp
+  # every message), so it must not assert one.
+  assert "already ended" not in body, body
+  assert "No branch is open here" in body, body
+  assert "git branch" in body, body
 
 
 def test_message_during_turn_steers_instead_of_queuing(tmp_path):
@@ -5983,3 +6160,133 @@ def test_leftover_monitors_are_announced_once_after_a_restart(tmp_path):
   assert "已经随着进程终止全部停止" not in prompts[1]
   # Re-arming in turn 1 is persisted for the NEXT restart.
   assert ("bmon2", "new watch") in recorded
+
+
+# -- closed-fork Merge / Discard buttons -------------------------------------
+
+
+class _SpyForkManager:
+  """Stands in for ForkManager so a card-action click is observable."""
+
+  instances: list["_SpyForkManager"] = []
+
+  def __init__(self, *_a, **_kw):
+    self.branch_actions: list[tuple[str, str]] = []
+    self._tasks: set = set()
+    _SpyForkManager.instances.append(self)
+
+  def get(self, _tid):
+    return None
+
+  def count(self):
+    return 0
+
+  async def branch_action(self, action, card_msg_id):
+    self.branch_actions.append((action, card_msg_id))
+    return True
+
+  async def open(self, **_kw):
+    pass
+
+  async def close(self, _tid):
+    return False
+
+  async def interrupt(self, _tid):
+    pass
+
+  async def notice(self, _tid, _text):
+    pass
+
+  async def route(self, _tid, _text):
+    pass
+
+  async def shutdown(self):
+    pass
+
+
+def test_fork_branch_action_click_acts_on_the_branch(tmp_path):
+  """A Merge / Discard click on a CLOSED fork's card must reach
+  ForkManager.branch_action with the card's own message id (the frozen note
+  is keyed by it) — outside any turn, since the fork is already closed."""
+  from nemo.channel import IncomingMessage
+  from nemo.fork import encode_branch_action
+
+  _SpyForkManager.instances.clear()
+  action = encode_branch_action("fork_merge", str(tmp_path), "nemo/fork-x")
+  queued = _QueuedChannel("oc_test", [
+    IncomingMessage(
+      event_type="card.action.trigger", chat_id="oc_test",
+      operator_id="ou_user", sender_id="ou_user",
+      message_id="om_close_card",
+      action_value={"action": action, "chat_id": "oc_test"},
+      create_time="1"),
+    # A plain message gives the spawned branch_action task a loop turn.
+    IncomingMessage(
+      event_type="im.message.receive_v1", chat_id="oc_test",
+      sender_id="ou_user", message_id="om_ping", msg_type="text",
+      text="/ping", create_time="2"),
+    IncomingMessage(
+      event_type="im.message.receive_v1", chat_id="oc_test",
+      sender_id="ou_user", message_id="om_exit", msg_type="text",
+      text="/exit", create_time="3"),
+  ])
+
+  with mock.patch("nemo.agent.load_credentials", return_value={
+    "app_id": "app_id", "app_secret": "app_secret",
+    "email": "user@example.com",
+  }), \
+       mock.patch("nemo.agent.Database", _FakeDB), \
+       mock.patch("nemo.agent.LarkChannel", return_value=queued), \
+       mock.patch("nemo.agent.build_coding_agent", return_value=_FakeAgent()), \
+       mock.patch("nemo.agent.ForkManager", _SpyForkManager), \
+       mock.patch("nemo.agent._send_response", new=mock.AsyncMock()), \
+       mock.patch("nemo.group_config.load_config", return_value={}), \
+       mock.patch("nemo.config.load_relay_config", return_value=("", "")), \
+       mock.patch("signal.signal"):
+    rc = asyncio.run(
+      main_loop("oc_test", str(tmp_path), "claude-opus-4-7", agent="claude"))
+
+  assert rc == 0
+  calls = [c for m in _SpyForkManager.instances for c in m.branch_actions]
+  assert calls == [(action, "om_close_card")], calls
+
+
+def test_fork_branch_action_from_a_stranger_is_ignored(tmp_path):
+  """Merging or deleting a branch is a repo mutation — a chat member who is
+  not the operator/coowner/guest must not be able to trigger it."""
+  from nemo.channel import IncomingMessage
+  from nemo.fork import encode_branch_action
+
+  _SpyForkManager.instances.clear()
+  action = encode_branch_action("fork_drop", str(tmp_path), "nemo/fork-x")
+  queued = _QueuedChannel("oc_test", [
+    IncomingMessage(
+      event_type="card.action.trigger", chat_id="oc_test",
+      operator_id="ou_stranger", sender_id="ou_stranger",
+      message_id="om_close_card",
+      action_value={"action": action, "chat_id": "oc_test"},
+      create_time="1"),
+    IncomingMessage(
+      event_type="im.message.receive_v1", chat_id="oc_test",
+      sender_id="ou_user", message_id="om_exit", msg_type="text",
+      text="/exit", create_time="2"),
+  ])
+
+  with mock.patch("nemo.agent.load_credentials", return_value={
+    "app_id": "app_id", "app_secret": "app_secret",
+    "email": "user@example.com",
+  }), \
+       mock.patch("nemo.agent.Database", _FakeDB), \
+       mock.patch("nemo.agent.LarkChannel", return_value=queued), \
+       mock.patch("nemo.agent.build_coding_agent", return_value=_FakeAgent()), \
+       mock.patch("nemo.agent.ForkManager", _SpyForkManager), \
+       mock.patch("nemo.agent._send_response", new=mock.AsyncMock()), \
+       mock.patch("nemo.group_config.load_config", return_value={}), \
+       mock.patch("nemo.config.load_relay_config", return_value=("", "")), \
+       mock.patch("signal.signal"):
+    rc = asyncio.run(
+      main_loop("oc_test", str(tmp_path), "claude-opus-4-7", agent="claude"))
+
+  assert rc == 0
+  calls = [c for m in _SpyForkManager.instances for c in m.branch_actions]
+  assert calls == [], calls

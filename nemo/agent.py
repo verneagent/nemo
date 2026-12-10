@@ -2621,7 +2621,8 @@ async def main_loop(
     on_context=_queue_shell_context,
   )
 
-  # /fork — read-only multi-turn sub-threads. The manager owns all fork
+  # /fork — isolated multi-turn sub-threads, each with its own SDK client and
+  # its own writable snapshot of the project. The manager owns all fork
   # lifecycle + card rendering; the main loop only routes thread-scoped
   # messages to it (see fork-routing below) and spawns open/close tasks.
   async def _fork_notify(text: str) -> None:
@@ -2635,11 +2636,13 @@ async def main_loop(
     t.add_done_callback(_fork_tasks.discard)
 
   def _route_fork_message(msg: IncomingMessage) -> bool:
-    """If `msg` lands in a live fork's sub-thread, route it to that fork
-    (concurrent with the main conversation) and return True. `/fork close`
-    inside the thread closes it. Fork messages never enter main-chat
-    history and bypass the @mention requirement (being in the thread is
-    intent enough)."""
+    """If `msg` lands in a live fork's sub-thread, act on it there and return
+    True (concurrent with the main conversation). `/fork close` closes it;
+    `/esc` stops its running turn; `/help` lists what works here; every other
+    MAIN-chat command is refused with a pointer to the main chat — it would
+    otherwise be sent to the branch model as prose. Branch messages never
+    enter main-chat history and bypass the @mention requirement (being in the
+    thread is intent enough)."""
     sess = fork_mgr.get(msg.thread_id)
     if sess is None:
       return False
@@ -2647,10 +2650,29 @@ async def main_loop(
     if ftext:
       fp = messages.strip_parent_quote(
         messages.strip_mentions(ftext, [msg], bot_open_id=bot_open_id) or ftext)
-      if commands.is_fork_close(fp):
-        _spawn_fork(fork_mgr.close(msg.thread_id))
-      else:
-        fork_mgr.route(msg.thread_id, fp)
+      kind = commands.fork_thread_command(fp)
+      if kind is not None:
+        action, arg = kind
+        if action == "close":
+          _spawn_fork(fork_mgr.close(msg.thread_id))
+        elif action == "esc":
+          # The interrupt is a separate task, so the follow-up is routed
+          # right away; a late interrupt must not kill it — the manager
+          # pins the interrupt to the turn that was running when the user
+          # asked (`expect_seq`).
+          _spawn_fork(
+            fork_mgr.interrupt(msg.thread_id,
+                               expect_seq=fork_mgr.active_turn(msg.thread_id)))
+          if arg:
+            fork_mgr.route(msg.thread_id, arg)
+        elif action == "help":
+          _spawn_fork(
+            fork_mgr.notice(msg.thread_id, commands.FORK_THREAD_HELP))
+        else:  # refuse
+          _spawn_fork(
+            fork_mgr.notice(msg.thread_id, commands.fork_refusal(arg)))
+        return True
+      fork_mgr.route(msg.thread_id, fp)
     return True
   # One-shot flag: prepend a pacing hint to the next user prompt after an
   # SDK timeout. Cleared after use or on /clear.
@@ -2927,6 +2949,18 @@ async def main_loop(
             log.info("Ignoring unauthorized fork stop by %s", reply.operator_id)
             continue
           _spawn_fork(fork_mgr.interrupt(action_str.split(":", 1)[1]))
+          continue
+        if action_str.startswith(("fork_merge:", "fork_drop:")):
+          # A closed fork's Merge / Discard button. The branch may be long
+          # gone from memory (the card outlives the session), so everything
+          # needed is encoded in the action itself.
+          from .guests import is_authorized_sender
+          if operator_open_id and not is_authorized_sender(
+              reply.operator_id, operator_open_id, _member_roles):
+            log.info("Ignoring unauthorized fork branch action by %s",
+                     reply.operator_id)
+            continue
+          _spawn_fork(fork_mgr.branch_action(action_str, reply.message_id))
           continue
         log.info("Ignoring card action outside turn: %s", reply.action_value)
         continue
@@ -3639,20 +3673,24 @@ async def main_loop(
               _sdk_session_id, response.split(":", 1)[1]))
           _btw_tasks.add(_idle_btw)
           _idle_btw.add_done_callback(_btw_tasks.discard)
-        elif response and response.startswith("__fork__:"):
-          # Fire-and-forget: opening a fork starts a separate SDK subprocess
+        elif response and (response.startswith("__fork__:")
+                           or response.startswith("__consult__:")):
+          # Fire-and-forget: opening a branch starts a separate SDK subprocess
           # (seconds) and must not block the main loop. ForkManager.open is
           # self-contained — it posts its own decline/status messages.
+          kind, fork_prompt = response.split(":", 1)
           _spawn_fork(fork_mgr.open(
             main_agent=coding_agent, anchor_msg_id=reply.message_id,
             parent_sid=_sdk_session_id, project_dir=project_dir,
-            model=model, prompt=response.split(":", 1)[1]))
+            model=model, prompt=fork_prompt, writable=kind == "__fork__"))
         elif response == "__fork_close__":
-          # `/fork close` is meant to be sent INSIDE a fork thread (handled by
-          # fork routing before dispatch). Reaching here = typed in main chat.
+          # A live branch intercepts close before dispatch, so reaching here
+          # means the main chat — or a thread whose branch already ended. The
+          # wording differs: the old fixed text told people standing IN a dead
+          # thread to send it "inside the branch's thread".
           await _send_response(
             channel, chat_id,
-            "Send `/fork close` inside the fork's own thread to close it.", db)
+            commands.close_outside_branch_text(reply.thread_id), db)
         elif response == "__session_list__":
           await _handle_session_list(
             channel, chat_id, project_dir, db, _sdk_session_id)
@@ -4348,18 +4386,22 @@ async def main_loop(
                 channel, chat_id, coding_agent, _sdk_session_id, btw_q))
             _btw_tasks.add(btw_task)
             btw_task.add_done_callback(_btw_tasks.discard)
-          elif response and response.startswith("__fork__:"):
-            # Open a fork mid-turn: spawned so the signal watcher keeps
-            # reacting to esc/stop and the main turn is never touched. The
-            # fork runs concurrently on its own SDK subprocess.
+          elif response and (response.startswith("__fork__:")
+                             or response.startswith("__consult__:")):
+            # Open a branch mid-turn: spawned so the signal watcher keeps
+            # reacting to esc/stop and the main turn is never touched. It runs
+            # concurrently on its own SDK subprocess. `__fork__` = writable
+            # (git worktree), `__consult__` = the read-only branch.
+            kind, fork_prompt = response.split(":", 1)
             _spawn_fork(fork_mgr.open(
               main_agent=coding_agent, anchor_msg_id=msg.message_id,
               parent_sid=_sdk_session_id, project_dir=project_dir,
-              model=model, prompt=response.split(":", 1)[1]))
+              model=model, prompt=fork_prompt,
+              writable=kind == "__fork__"))
           elif response == "__fork_close__":
             await _send_response(
               channel, chat_id,
-              "Send `/fork close` inside the fork's own thread to close it.",
+              commands.close_outside_branch_text(msg.thread_id),
               db)
           elif response and response.startswith("__effort__:"):
             new_effort = response.split(":", 1)[1]
@@ -4549,6 +4591,17 @@ async def main_loop(
                          msg.operator_id)
                 continue
               _spawn_fork(fork_mgr.interrupt(action.split(":", 1)[1]))
+              continue
+            if action.startswith(("fork_merge:", "fork_drop:")):
+              # Closed fork's Merge / Discard button, clicked while the main
+              # turn is running. Independent of this turn — never signals it.
+              from .guests import is_authorized_sender
+              if operator_open_id and not is_authorized_sender(
+                  msg.operator_id, operator_open_id, _member_roles):
+                log.info("Ignoring unauthorized in-turn fork branch action "
+                         "by %s", msg.operator_id)
+                continue
+              _spawn_fork(fork_mgr.branch_action(action, msg.message_id))
               continue
             if action == "model_picker_submit":
               # Empty Submit click mid-turn — tell the user to pick a

@@ -163,6 +163,23 @@ def test_convert_button_action():
     assert ev.sender_id == "ou_op1"
 
 
+def test_convert_fork_branch_button_keeps_token_and_card_id():
+    """A closed fork's Merge/Discard click must survive the converter whole:
+    the daemon decodes the branch out of the action text and PATCHes the
+    frozen card by ``message_id`` — losing either breaks the button."""
+    action = "fork_drop:eyJwcm9qZWN0IjoiL3RtcC9yZXBvIn0"
+    ev = _relay_msg_to_event({
+        "text": action,
+        "msg_type": "button_action",
+        "sender_id": "ou_op",
+        "message_id": "om_close_card",
+        "create_time": "1700000010500",
+    }, "oc_chat1")
+    assert ev.event_type == "card.action.trigger"
+    assert ev.action_value == {"action": action}
+    assert ev.message_id == "om_close_card"
+
+
 def test_convert_select_action():
     msg = {
         "text": "option_a",

@@ -166,6 +166,67 @@ def test_fork_no_arg_shows_usage():
   assert handled
   assert resp is not None and not resp.startswith("__fork__:")
   assert "Usage:" in resp
+  assert "/consult" in resp, "the read-only alternative must be named"
+
+
+def test_consult_is_the_read_only_branch():
+  handled, resp = try_dispatch("/consult review the diff", _ctx())
+  assert handled
+  assert resp == "__consult__:review the diff"
+  assert is_inline_safe(resp)
+  # The usage text must say it cannot write, or users will expect edits.
+  handled, usage = try_dispatch("/consult", _ctx())
+  assert handled and "READ-ONLY" in usage
+
+
+def test_consult_close_works_like_fork_close():
+  from nemo.commands import is_fork_close
+  handled, resp = try_dispatch("/consult close", _ctx())
+  assert handled
+  assert resp == "__fork_close__"
+  assert is_fork_close("/consult close")
+
+
+def test_fork_thread_command_classification():
+  from nemo.commands import fork_thread_command
+  # Commands a branch thread actually honours.
+  assert fork_thread_command("/fork close") == ("close", "")
+  assert fork_thread_command("/consult close") == ("close", "")
+  assert fork_thread_command("/esc") == ("esc", "")
+  assert fork_thread_command("/esc now try the other file") == (
+    "esc", "now try the other file")
+  assert fork_thread_command("/help") == ("help", "")
+  # Main-chat commands are refused by name...
+  assert fork_thread_command("/model claude-opus-4-6") == ("refuse", "model")
+  assert fork_thread_command("/restart") == ("refuse", "restart")
+  assert fork_thread_command("/clear") == ("refuse", "clear")
+  # ...including opening a branch from a branch.
+  assert fork_thread_command("/fork fix it") == ("refuse", "fork")
+  # Plain prose and unknown slash text are prompts, not commands.
+  assert fork_thread_command("please fix the typo") is None
+  assert fork_thread_command("/api/users is broken") is None
+
+
+def test_fork_refusal_names_what_does_work():
+  from nemo.commands import fork_refusal
+  msg = fork_refusal("model")
+  assert "`/model`" in msg and "main chat" in msg
+  assert "/fork close" in msg and "/esc" in msg
+
+
+def test_close_outside_a_branch_never_claims_the_branch_already_ended():
+  """A non-empty thread_id is NOT evidence of a dead branch: topic-mode chats
+  stamp EVERY message with a thread id, so `/fork close` typed at the top
+  level of a topic group would be told "this branch has already ended".
+  (Control for the old wording: keying on thread_id did exactly that.) The
+  text must instead be true in both cases — main chat and a gone branch."""
+  from nemo.commands import close_outside_branch_text
+  for tid in ("", "omt_1"):
+    text = close_outside_branch_text(tid)
+    assert "already ended" not in text
+    assert "No branch is open here" in text
+    assert "git branch" in text
+    assert "inside that branch's own thread" in text
 
 
 def test_model_show_emits_picker_action():
@@ -927,3 +988,12 @@ def test_usage_forwards_for_claude_cli_else_static():
   assert handled and resp == "__forward__:/usage"
   handled, resp = try_dispatch("/usage", _ctx_agent("claude"))
   assert handled and resp is not None and "claude.ai/settings/usage" in resp
+
+
+def test_every_session_affecting_main_command_is_refused_in_a_branch():
+  """`/compact`, `/undo` and `/undoclear` act on the MAIN session id; left
+  out of the refusal list they reach the branch model as prose and get
+  answered with no effect (the failure the list exists to prevent)."""
+  from nemo.commands import fork_thread_command
+  for name in ("compact", "undo", "undoclear", "undo-clear", "clear"):
+    assert fork_thread_command(f"/{name}") == ("refuse", name)

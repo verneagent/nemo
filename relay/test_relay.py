@@ -547,6 +547,27 @@ class RelayTestCase(unittest.TestCase):
         f"Expected 'y' in {key}",
       )
 
+  def test_fork_branch_button_carries_action_and_card_id(self):
+    """A close-card Merge/Discard button must arrive with BOTH the full
+    action token (the daemon decodes project+branch out of it) and the card's
+    own message id (the frozen note is keyed by it). The relay forwards only
+    ``value["action"]`` as the text, so nothing else may be relied on."""
+    action = "fork_merge:eyJwcm9qZWN0IjoiL3RtcC9yZXBvIn0"
+    self._webhook({
+      "header": {"token": "tok1", "event_type": "card.action.trigger"},
+      "event": {
+        "action": {"value": {"action": action, "chat_id": "oc_fb",
+                             "root_id": "om_fb_root"}},
+        "operator": {"open_id": "ou_op"},
+        "context": {"open_chat_id": "oc_fb",
+                    "open_message_id": "om_close_card"},
+      },
+    })
+    result = self._get("/replies/chat:oc_fb?since=")
+    replies = [r for r in result["replies"] if r["text"] == action]
+    self.assertTrue(replies, f"Expected the fork action in {result['replies']}")
+    self.assertEqual(replies[0]["message_id"], "om_close_card")
+
   def test_no_push_without_chat_or_root(self):
     """Worker: if (!rootId && !chatId) return — no push happens."""
     self._webhook({
@@ -908,6 +929,29 @@ class RelayTestCase(unittest.TestCase):
     # picker visible until the bot PATCHes it.
     self.assertIn("toast", result)
     self.assertNotIn("card", result)
+
+  def test_button_action_fork_merge_does_not_echo_its_token(self):
+    """The /fork close card's Merge button lands ``fork_merge:<token>``;
+    the daemon PATCHes that same card to the merge result. The relay must
+    not replace it with a "Confirmed" card, and the toast must not echo the
+    token — it carries the (base64'd) project path and branch."""
+    token = "fork_merge:WyJhIl0"
+    result = self._webhook({
+      "header": {"token": "tok1", "event_type": "card.action.trigger"},
+      "event": {
+        "action": {
+          "value": {"action": token, "chat_id": "oc_fork_a"},
+          "tag": "button",
+        },
+        "operator": {"open_id": "ou_op"},
+        "context": {
+          "open_chat_id": "oc_fork_a",
+          "open_message_id": "om_fork_close",
+        },
+      },
+    })
+    self.assertNotIn("card", result)
+    self.assertNotIn(token, str(result))
 
   def test_button_action_session_recall_routes_with_card_id(self):
     """Each /session recall picker row is a PLAIN button (not a form): the

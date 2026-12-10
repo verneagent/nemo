@@ -1,11 +1,14 @@
 """Tests for nemo.fork — the /fork ForkManager (open / route / close).
 
-Deterministic: fakes stand in for the channel and the read-only fork agent,
-so these cover the manager's logic without a live SDK. End-to-end behaviour
-(real fork_session branch + sandbox read-only) is validated separately.
+Deterministic: fakes stand in for the channel and the fork agent, so these
+cover the manager's logic without a live SDK. The workspace is real (a plain
+copy of a tiny temp project), because open() builds it. End-to-end behaviour
+(real fork_session branch + OS sandbox) is validated separately.
 """
 
 import asyncio
+import os
+import subprocess
 
 from nemo.fork import ForkManager
 from nemo.turn import AnswerEvent, DoneEvent, ProgressEvent
@@ -41,12 +44,14 @@ class _FakeMainAgent:
     self._supports = supports
     self.fork_agents = []
     self.fork_calls = []
+    self.workspaces = []
 
   def supports_fork(self):
     return self._supports
 
-  async def fork(self, parent_sid, project_dir, model):
+  async def fork(self, parent_sid, project_dir, model, workspace=None):
     self.fork_calls.append((parent_sid, project_dir, model))
+    self.workspaces.append(workspace)
     if not self._supports:
       return None
     a = _FakeForkAgent()
@@ -73,23 +78,52 @@ class _ThreadChannel:
     return mid
 
 
-def _mgr(ch, notes, **kw):
+def _proj(tmp_path) -> str:
+  """A tiny real git project — open() snapshots it into a fork worktree.
+
+  `/fork` is writable and requires a git repo (a non-git project is refused
+  and pointed at /consult), so the fixture has to be one.
+  """
+  p = tmp_path / "proj"
+  p.mkdir(exist_ok=True)
+  (p / "app.py").write_text("print('hi')\n", encoding="utf-8")
+  if (p / ".git").is_dir():
+    return str(p)  # idempotent: tests may call _proj twice on one tmp_path
+  subprocess.run(["git", "-C", str(p), "init", "-q"], check=True)
+  subprocess.run(["git", "-C", str(p), "-c", "user.name=t", "-c",
+                  "user.email=t@t", "add", "-A"], check=True)
+  subprocess.run(["git", "-C", str(p), "-c", "user.name=t", "-c",
+                  "user.email=t@t", "commit", "-qm", "init"], check=True)
+  return str(p)
+
+
+def _plain_proj(tmp_path) -> str:
+  """A directory that is NOT a git repo (the /consult case)."""
+  p = tmp_path / "plain"
+  p.mkdir(exist_ok=True)
+  (p / "app.py").write_text("print('hi')\n", encoding="utf-8")
+  return str(p)
+
+
+def _mgr(ch, notes, tmp_path, **kw):
   async def notify(t):
     notes.append(t)
-  return ForkManager(ch, "oc_test", notify, **kw)
+  return ForkManager(
+    ch, "oc_test", notify, fork_root=str(tmp_path / "forks"), **kw)
 
 
-def test_open_creates_thread_and_runs_first_turn():
+def test_open_creates_thread_and_runs_first_turn(tmp_path):
   async def _run():
     ch = _ThreadChannel()
     main = _FakeMainAgent()
     notes = []
-    mgr = _mgr(ch, notes)
+    mgr = _mgr(ch, notes, tmp_path)
+    project = _proj(tmp_path)
     await mgr.open(main_agent=main, anchor_msg_id="om_fork",
-                   parent_sid="psid", project_dir="/p", model="m",
+                   parent_sid="psid", project_dir=project, model="m",
                    prompt="investigate the auth flow")
     # Forked from the live parent session, in the right project.
-    assert main.fork_calls == [("psid", "/p", "m")]
+    assert main.fork_calls == [("psid", project, "m")]
     # Root card opened as a threaded reply to the /fork message.
     assert ch.thread_cards and ch.thread_cards[0][0] == "om_fork"
     # Registered by the thread_id Lark returned (omt_1).
@@ -105,13 +139,13 @@ def test_open_creates_thread_and_runs_first_turn():
   asyncio.run(_run())
 
 
-def test_route_runs_followup_turn_on_same_fork():
+def test_route_runs_followup_turn_on_same_fork(tmp_path):
   async def _run():
     ch = _ThreadChannel()
     main = _FakeMainAgent()
-    mgr = _mgr(ch, [])
+    mgr = _mgr(ch, [], tmp_path)
     await mgr.open(main_agent=main, anchor_msg_id="om_fork",
-                   parent_sid="psid", project_dir="/p", model="m",
+                   parent_sid="psid", project_dir=_proj(tmp_path), model="m",
                    prompt="first")
     await asyncio.gather(*list(mgr._tasks))
     # A follow-up in the fork thread runs another turn on the SAME agent.
@@ -123,13 +157,13 @@ def test_route_runs_followup_turn_on_same_fork():
   asyncio.run(_run())
 
 
-def test_close_stops_agent_and_unregisters():
+def test_close_stops_agent_and_unregisters(tmp_path):
   async def _run():
     ch = _ThreadChannel()
     main = _FakeMainAgent()
-    mgr = _mgr(ch, [])
+    mgr = _mgr(ch, [], tmp_path)
     await mgr.open(main_agent=main, anchor_msg_id="om_fork",
-                   parent_sid="psid", project_dir="/p", model="m",
+                   parent_sid="psid", project_dir=_proj(tmp_path), model="m",
                    prompt="first")
     await asyncio.gather(*list(mgr._tasks))
     assert await mgr.close("omt_1") is True
@@ -141,52 +175,52 @@ def test_close_stops_agent_and_unregisters():
   asyncio.run(_run())
 
 
-def test_decline_when_agent_cannot_fork():
+def test_decline_when_agent_cannot_fork(tmp_path):
   async def _run():
     ch = _ThreadChannel()
     main = _FakeMainAgent(supports=False)
     notes = []
-    mgr = _mgr(ch, notes)
+    mgr = _mgr(ch, notes, tmp_path)
     await mgr.open(main_agent=main, anchor_msg_id="om_fork",
-                   parent_sid="", project_dir="/p", model="m", prompt="x")
+                   parent_sid="", project_dir=_proj(tmp_path), model="m", prompt="x")
     assert mgr.count() == 0
     assert ch.thread_cards == []
     assert notes and "Claude or Codex" in notes[0]
   asyncio.run(_run())
 
 
-def test_decline_when_channel_has_no_threads():
+def test_decline_when_channel_has_no_threads(tmp_path):
   async def _run():
     ch = _ThreadChannel(threads=False)
     main = _FakeMainAgent()
     notes = []
-    mgr = _mgr(ch, notes)
+    mgr = _mgr(ch, notes, tmp_path)
     await mgr.open(main_agent=main, anchor_msg_id="om_fork",
-                   parent_sid="", project_dir="/p", model="m", prompt="x")
+                   parent_sid="", project_dir=_proj(tmp_path), model="m", prompt="x")
     assert mgr.count() == 0
     assert main.fork_calls == []  # bailed before spinning up an agent
     assert notes and "sub-threads" in notes[0]
   asyncio.run(_run())
 
 
-def test_decline_when_max_forks_reached():
+def test_decline_when_max_forks_reached(tmp_path):
   async def _run():
     ch = _ThreadChannel()
     main = _FakeMainAgent()
     notes = []
-    mgr = _mgr(ch, notes, max_forks=2)
+    mgr = _mgr(ch, notes, tmp_path, max_forks=2)
     for i in range(2):
       await mgr.open(main_agent=main, anchor_msg_id=f"om_{i}",
-                     parent_sid="", project_dir="/p", model="m", prompt="x")
+                     parent_sid="", project_dir=_proj(tmp_path), model="m", prompt="x")
     assert mgr.count() == 2
     await mgr.open(main_agent=main, anchor_msg_id="om_3",
-                   parent_sid="", project_dir="/p", model="m", prompt="x")
+                   parent_sid="", project_dir=_proj(tmp_path), model="m", prompt="x")
     assert mgr.count() == 2  # rejected
-    assert notes and "Too many open forks" in notes[-1]
+    assert notes and "Too many open branches" in notes[-1]
   asyncio.run(_run())
 
 
-def test_interrupt_stops_in_flight_turn_renders_stopped():
+def test_interrupt_stops_in_flight_turn_renders_stopped(tmp_path):
   """The fork-scoped Stop interrupts only this fork's turn: PATCHes its card
   to Stopping → Stopped and calls the fork agent's interrupt()."""
   async def _run():
@@ -225,13 +259,13 @@ def test_interrupt_stops_in_flight_turn_renders_stopped():
       def supports_fork(self):
         return True
 
-      async def fork(self, *_a):
+      async def fork(self, *_a, **_kw):
         return agent
 
     ch = _ThreadChannel()
-    mgr = _mgr(ch, [])
+    mgr = _mgr(ch, [], tmp_path)
     await mgr.open(main_agent=_Main(), anchor_msg_id="om_f", parent_sid="p",
-                   project_dir="/p", model="m", prompt="go")
+                   project_dir=_proj(tmp_path), model="m", prompt="go")
     await asyncio.wait_for(started.wait(), 3)  # turn running, working card up
     assert mgr.get("omt_1").renderer is not None
 
@@ -250,15 +284,15 @@ def test_interrupt_stops_in_flight_turn_renders_stopped():
   asyncio.run(_run())
 
 
-def test_fork_working_card_has_fork_scoped_stop_button():
+def test_fork_working_card_has_fork_scoped_stop_button(tmp_path):
   """The fork's progress card carries a fork_stop:<thread_id> button so a
   click interrupts THIS fork, not the main turn."""
   async def _run():
     ch = _ThreadChannel()
     main = _FakeMainAgent()
-    mgr = _mgr(ch, [])
+    mgr = _mgr(ch, [], tmp_path)
     await mgr.open(main_agent=main, anchor_msg_id="om_f", parent_sid="p",
-                   project_dir="/p", model="m", prompt="go")
+                   project_dir=_proj(tmp_path), model="m", prompt="go")
     await asyncio.gather(*list(mgr._tasks))
     # First card opened in the thread is the working card (build_turn_card).
     _, card = ch.thread_cards[-1] if ch.thread_cards else (None, {})
@@ -273,16 +307,339 @@ def test_fork_working_card_has_fork_scoped_stop_button():
   asyncio.run(_run())
 
 
-def test_shutdown_stops_all_forks():
+def test_open_gives_each_fork_its_own_writable_workspace(tmp_path):
+  """A fork never sees the live project dir as writable: it gets its own
+  snapshot, and writing there leaves the project untouched."""
   async def _run():
     ch = _ThreadChannel()
     main = _FakeMainAgent()
-    mgr = _mgr(ch, [])
+    mgr = _mgr(ch, [], tmp_path)
+    project = _proj(tmp_path)
+    await mgr.open(main_agent=main, anchor_msg_id="om_fork",
+                   parent_sid="psid", project_dir=project, model="m",
+                   prompt="change the greeting")
+    await asyncio.gather(*list(mgr._tasks))
+
+    spec = main.workspaces[0]
+    assert spec is not None, "open() must hand the fork an isolated workspace"
+    assert spec.path != project
+    assert os.path.isdir(spec.path)
+    # The snapshot is a real checkout: existing files are there to edit.
+    assert os.path.isfile(os.path.join(spec.path, "app.py"))
+
+    # A write inside the workspace is what a fork does; the project must not
+    # change. This is the whole point of the isolation.
+    with open(os.path.join(spec.path, "app.py"), "w", encoding="utf-8") as f:
+      f.write("print('changed by fork')\n")
+    with open(os.path.join(project, "app.py"), encoding="utf-8") as f:
+      assert f.read() == "print('hi')\n"
+
+    # A second fork gets its OWN snapshot, not the first one's.
+    await mgr.open(main_agent=main, anchor_msg_id="om_fork2",
+                   parent_sid="psid", project_dir=project, model="m",
+                   prompt="other task")
+    assert main.workspaces[1].path != spec.path
+  asyncio.run(_run())
+
+
+def test_a_non_git_project_is_refused_and_points_at_consult(tmp_path):
+  """`/fork` is writable and works on a git branch. A non-git project has no
+  branch to review or merge back from, so it is REFUSED (not silently made
+  read-only) with a pointer to /consult."""
+  async def _run():
+    ch = _ThreadChannel()
+    main = _FakeMainAgent()
+    notes = []
+    mgr = _mgr(ch, notes, tmp_path)
+    await mgr.open(main_agent=main, anchor_msg_id="om_f",
+                   parent_sid="p", project_dir=_plain_proj(tmp_path),
+                   model="m", prompt="go")
+    assert mgr.count() == 0
+    assert ch.thread_cards == []
+    assert main.fork_calls == [], "no agent may be started for a refusal"
+    assert notes and "not a git repository" in notes[0]
+    assert "/consult" in notes[0]
+  asyncio.run(_run())
+
+
+def test_consult_opens_a_read_only_branch_without_a_workspace(tmp_path):
+  """`/consult` IS the old read-only branch: no workspace, and the adapter is
+  asked to fork with workspace=None (read-only sandbox)."""
+  async def _run():
+    ch = _ThreadChannel()
+    main = _FakeMainAgent()
+    notes = []
+    mgr = _mgr(ch, notes, tmp_path)
+    await mgr.open(main_agent=main, anchor_msg_id="om_c",
+                   parent_sid="p", project_dir=_plain_proj(tmp_path),
+                   model="m", prompt="review this", writable=False)
+    await asyncio.gather(*list(mgr._tasks))
+    assert mgr.count() == 1
+    assert main.workspaces == [None]
+    assert notes == []
+    sess = mgr.get("omt_1")
+    assert sess.writable is False
+    title = ch.thread_cards[0][1]["header"]["title"]["content"]
+    assert "Consult" in title
+  asyncio.run(_run())
+
+
+def test_close_reports_the_branch_a_fork_left_its_work_on(tmp_path):
+  """Closing a writable fork reports the branch and how to review it; the
+  rewrite lands in a real commit, so the work is never lost."""
+  async def _run():
+    ch = _ThreadChannel()
+    main = _FakeMainAgent()
+    mgr = _mgr(ch, [], tmp_path)
+    project = _proj(tmp_path)
+    await mgr.open(main_agent=main, anchor_msg_id="om_f",
+                   parent_sid="p", project_dir=project, model="m", prompt="go")
+    await asyncio.gather(*list(mgr._tasks))
+    spec = main.workspaces[0]
+    branch = spec.branch
+    with open(os.path.join(spec.path, "app.py"), "w", encoding="utf-8") as f:
+      f.write("print('changed by fork')\n")
+    assert await mgr.close("omt_1") is True
+    body = str(ch.thread_cards[-1][1])
+    assert branch in body, body
+    assert "git merge" in body, body
+    # The work survives on the branch even though the worktree is released.
+    shown = subprocess.run(["git", "-C", project, "show",
+                            f"{branch}:app.py"],
+                           capture_output=True, text=True, check=True).stdout
+    assert "changed by fork" in shown
+  asyncio.run(_run())
+
+
+def test_notice_posts_into_the_branch_thread(tmp_path):
+  """A refusal/help line must land in the branch's own thread — answering in
+  the main chat would put the text next to no question."""
+  async def _run():
+    ch = _ThreadChannel()
+    main = _FakeMainAgent()
+    mgr = _mgr(ch, [], tmp_path)
+    await mgr.open(main_agent=main, anchor_msg_id="om_f",
+                   parent_sid="p", project_dir=_proj(tmp_path), model="m",
+                   prompt="go")
+    await asyncio.gather(*list(mgr._tasks))
+    before = len(ch.thread_cards)
+    await mgr.notice("omt_1", "`/model` is a main-chat command")
+    assert len(ch.thread_cards) == before + 1
+    assert "main-chat command" in str(ch.thread_cards[-1][1])
+    # Unknown thread → no card, no crash.
+    await mgr.notice("omt_nope", "x")
+    assert len(ch.thread_cards) == before + 1
+  asyncio.run(_run())
+
+
+def test_shutdown_stops_all_forks(tmp_path):
+  async def _run():
+    ch = _ThreadChannel()
+    main = _FakeMainAgent()
+    mgr = _mgr(ch, [], tmp_path)
     for i in range(2):
       await mgr.open(main_agent=main, anchor_msg_id=f"om_{i}",
-                     parent_sid="", project_dir="/p", model="m", prompt="x")
+                     parent_sid="", project_dir=_proj(tmp_path), model="m", prompt="x")
     await asyncio.gather(*list(mgr._tasks))
     await mgr.shutdown()
     assert mgr.count() == 0
     assert all(a.stopped for a in main.fork_agents)
   asyncio.run(_run())
+
+
+# -- close-card Merge / Discard buttons --------------------------------------
+
+
+def _card_buttons(card) -> list[tuple[str, str]]:
+  """(label, action) for every button in a simple card body."""
+  out = []
+  for el in card.get("body", {}).get("elements", []):
+    if el.get("tag") != "column_set":
+      continue
+    for col in el.get("columns", []):
+      for btn in col.get("elements", []):
+        out.append((btn["text"]["content"], btn["value"]["action"]))
+  return out
+
+
+def _closed_fork_with_changes(tmp_path):
+  """Open a fork, edit its checkout, close it. Returns (ch, mgr, project,
+  branch, close_card_id)."""
+  async def _setup():
+    ch = _ThreadChannel()
+    main = _FakeMainAgent()
+    mgr = _mgr(ch, [], tmp_path)
+    project = _proj(tmp_path)
+    await mgr.open(main_agent=main, anchor_msg_id="om_f",
+                   parent_sid="p", project_dir=project, model="m", prompt="go")
+    await asyncio.gather(*list(mgr._tasks))
+    spec = main.workspaces[0]
+    with open(os.path.join(spec.path, "app.py"), "w", encoding="utf-8") as f:
+      f.write("print('changed by fork')\n")
+    assert await mgr.close("omt_1") is True
+    card_id = next(iter(mgr._close_notes))
+    return ch, mgr, project, spec.branch, card_id
+  return asyncio.run(_setup())
+
+
+def test_branch_action_token_round_trips(tmp_path):
+  from nemo.fork import decode_branch_action, encode_branch_action
+  action = encode_branch_action("fork_drop", "/a b/项目|repo", "nemo/fork-x")
+  assert decode_branch_action(action) == (
+    "fork_drop", "/a b/项目|repo", "nemo/fork-x")
+  # Not our action / garbage → None, never an exception.
+  assert decode_branch_action("model_switch:x") is None
+  assert decode_branch_action("fork_merge:!!!not base64!!!") is None
+  assert decode_branch_action("fork_merge:") is None
+
+
+def test_close_card_offers_merge_and_discard_for_a_kept_branch(tmp_path):
+  ch, mgr, project, branch, card_id = _closed_fork_with_changes(tmp_path)
+  assert card_id
+  labels = [label for label, _ in _card_buttons(ch.thread_cards[-1][1])]
+  assert labels == ["合并到当前分支", "丢弃分支"]
+  from nemo.fork import decode_branch_action
+  actions = {decode_branch_action(a) for _, a in
+             _card_buttons(ch.thread_cards[-1][1])}
+  assert ("fork_merge", project, branch) in actions
+  assert ("fork_drop", project, branch) in actions
+
+
+def test_no_buttons_when_the_fork_changed_nothing(tmp_path):
+  async def _run():
+    ch = _ThreadChannel()
+    mgr = _mgr(ch, [], tmp_path)
+    await mgr.open(main_agent=_FakeMainAgent(), anchor_msg_id="om_f",
+                   parent_sid="p", project_dir=_proj(tmp_path), model="m",
+                   prompt="go")
+    await asyncio.gather(*list(mgr._tasks))
+    assert await mgr.close("omt_1") is True
+    assert _card_buttons(ch.thread_cards[-1][1]) == []
+  asyncio.run(_run())
+
+
+def test_a_failed_diff_never_reads_as_a_fork_that_changed_nothing():
+  """When the commit went through but `git diff` listed nothing (a git
+  failure), the card must not claim the fork made no changes — the branch
+  exists and holds work the user would then never look at."""
+
+  class _Ws:
+    branch = "nemo/fork-z"
+    base = "0123456789abcdef"
+
+  text = ForkManager._close_card_text(_Ws(), [], "", True)
+  assert "no changes" not in text
+  assert "could not be read" in text
+  assert "nemo/fork-z" in text
+  # Control: nothing committed really is "no changes".
+  plain = ForkManager._close_card_text(_Ws(), [], "", False)
+  assert "no changes" in plain
+
+
+def test_merge_button_merges_the_branch_and_freezes_the_card(tmp_path):
+  ch, mgr, project, branch, card_id = _closed_fork_with_changes(tmp_path)
+  action = next(a for _, a in _card_buttons(ch.thread_cards[-1][1])
+                if a.startswith("fork_merge:"))
+
+  assert asyncio.run(mgr.branch_action(action, card_id)) is True
+
+  shown = subprocess.run(["git", "-C", project, "show", "HEAD:app.py"],
+                         capture_output=True, text=True, check=True).stdout
+  assert "changed by fork" in shown
+  # The card is PATCHed in place: original note kept, buttons gone.
+  mid, card = ch.updates[-1]
+  assert mid == card_id
+  assert "Merged" in str(card)
+  assert "nothing was merged" in str(card)  # the original close note
+  # The Discard button is gone (deleting a merged branch would not undo the
+  # merge), so the card names the command that still works.
+  assert "git branch -D" in str(card)
+  assert _card_buttons(card) == []
+  assert card_id not in mgr._close_notes
+
+
+def test_discard_button_deletes_the_branch(tmp_path):
+  ch, mgr, project, branch, card_id = _closed_fork_with_changes(tmp_path)
+  action = next(a for _, a in _card_buttons(ch.thread_cards[-1][1])
+                if a.startswith("fork_drop:"))
+
+  assert asyncio.run(mgr.branch_action(action, card_id)) is True
+
+  listed = subprocess.run(["git", "-C", project, "branch", "--list", branch],
+                          capture_output=True, text=True, check=True).stdout
+  assert listed.strip() == ""
+  assert "Deleted branch" in str(ch.updates[-1][1])
+
+
+def test_a_failed_action_reports_instead_of_raising(tmp_path):
+  """The branch is gone (already merged and deleted elsewhere): the click
+  must explain, not crash, and must not claim success."""
+  ch, mgr, project, branch, card_id = _closed_fork_with_changes(tmp_path)
+  subprocess.run(["git", "-C", project, "branch", "-D", branch], check=True,
+                 capture_output=True)
+  action = next(a for _, a in _card_buttons(ch.thread_cards[-1][1])
+                if a.startswith("fork_merge:"))
+
+  assert asyncio.run(mgr.branch_action(action, card_id)) is True
+
+  card = ch.updates[-1][1]
+  assert "Could not merge" in str(card)
+  assert "no longer exists" in str(card)
+  # A failed action puts its buttons BACK: the user can retry (or discard)
+  # instead of being dead-ended on a frozen card.
+  assert [label for label, _ in _card_buttons(card)] == [
+    "合并到当前分支", "丢弃分支"]
+  assert card_id in mgr._close_notes
+
+
+def test_an_action_on_a_card_we_no_longer_know_posts_a_result(tmp_path):
+  """After a daemon restart the note map is empty; the button still works and
+  posts its result under the card rather than silently doing nothing."""
+  ch, mgr, project, branch, card_id = _closed_fork_with_changes(tmp_path)
+  mgr._close_notes.clear()
+  action = next(a for _, a in _card_buttons(ch.thread_cards[-1][1])
+                if a.startswith("fork_drop:"))
+  before = len(ch.updates)
+
+  assert asyncio.run(mgr.branch_action(action, card_id)) is True
+
+  assert len(ch.updates) == before            # no PATCH...
+  assert "Deleted branch" in str(ch.thread_cards[-1][1])  # ...a new card
+
+
+def test_an_interrupt_pinned_to_an_ended_turn_never_kills_the_follow_up(
+  tmp_path,
+):
+  """`/esc <text>` spawns the interrupt and routes the follow-up immediately.
+  By the time the interrupt task runs, the old turn may be over and the new
+  one holding the lock — the interrupt must be dropped, not sent to the new
+  turn."""
+  from nemo.fork import ForkSession
+
+  class _Agent:
+    def __init__(self):
+      self.interrupts = 0
+
+    async def interrupt(self):
+      self.interrupts += 1
+      return True
+
+  async def _run():
+    agent = _Agent()
+    mgr = _mgr(_ThreadChannel(), [], tmp_path)
+    sess = ForkSession(
+      agent=agent, root_msg_id="om_r", thread_id="omt_x",
+      chat_id="oc_test", prompt0="go")
+    sess.active_seq = 3        # the follow-up turn took the lock
+    mgr._forks["omt_x"] = sess
+
+    dropped = await mgr.interrupt("omt_x", expect_seq=2)
+
+    # No expect_seq (the Stop button) still interrupts whatever is running.
+    stopped = await mgr.interrupt("omt_x")
+    return dropped, stopped, agent.interrupts
+
+  dropped, stopped, interrupts = asyncio.run(_run())
+  assert dropped is False, "a pinned interrupt for an ended turn must be dropped"
+  assert stopped is True
+  assert interrupts == 1, "only the unpinned stop reached the agent"

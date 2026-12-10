@@ -1,0 +1,640 @@
+"""Isolated writable workspace for a ``/fork`` branch.
+
+A fork runs concurrently with the main conversation, so it must never write
+to the live project directory: both would race on the same files and the
+user's working tree would change under them mid-turn. Instead each fork gets
+its own snapshot:
+
+* **worktree** — the project lives in a git repo (possibly itself a linked
+  worktree). A linked worktree is created off a snapshot of the *current*
+  working tree — committed state plus staged/unstaged edits, captured with
+  ``git stash create`` which does NOT touch the real index or working tree —
+  on a new branch ``nemo/fork-<id>``. Cheap (seconds) and the result is an
+  ordinary branch the user can diff and merge with tools they already use.
+  Untracked files are copied in because ``stash create`` ignores them.
+
+A project that is not a git repo (or has no commit yet) gets **no** writable
+branch: ``create`` raises and the caller falls back to the original read-only
+fork. There is deliberately no plain-copy backend — duplicating an arbitrary
+directory (a home dir, a dataset) is expensive, unbounded, and has no branch
+to review or merge the work back from.
+
+The project directory stays outside the fork's writable sandbox in every
+case: cwd is the workspace and the project is never an added directory, so a
+runaway ``rm -rf`` only destroys the snapshot.
+
+The **daemon** commits the snapshot when the fork closes (see
+``ForkWorkspace.commit``) — the fork's own ``git`` may be blocked by its OS
+sandbox, the daemon is not. The worktree is then removed but its branch
+survives, so closing a fork never loses work.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import shutil
+import subprocess
+import time
+from dataclasses import dataclass
+
+from .coding_agent import ForkWorkspaceSpec
+
+log = logging.getLogger(__name__)
+
+# A single ``git``/``cp`` call must never wedge the daemon loop.
+_GIT_TIMEOUT = 60
+
+# A snapshot is created by walking the whole project, so a directory that is
+# really "everything I own" (a home dir) is refused up front instead of
+# copying it. A large monorepo still fits comfortably.
+MAX_SNAPSHOT_FILES = 200_000
+MAX_SNAPSHOT_BYTES = 20 * 1024 ** 3
+# Every branch this module creates. merge/drop validate against it because
+# their input arrives from a card action token, and a token can be crafted by
+# anyone able to post an interactive card: without the prefix check a click
+# could merge or delete an unrelated branch in any repo the daemon can reach.
+FORK_BRANCH_PREFIX = "nemo/fork-"  # 20 GiB
+
+# ``sweep`` runs once per daemon process; a re-entered main loop must not
+# reap worktrees that belong to forks still alive in this process.
+_swept_roots: set[str] = set()
+
+
+class ForkWorkspaceError(RuntimeError):
+  """The fork's isolated workspace could not be created."""
+
+
+@dataclass
+class ForkWorkspace:
+  """One fork's writable, project-isolated directory."""
+
+  path: str                     # cwd the fork runs in (writable)
+  project: str                  # the read-only project dir the fork branched from
+  branch: str = ""              # git branch holding the changes
+  worktree_top: str = ""        # git worktree root (may be above `path`)
+  base: str = ""                # commit the snapshot started from
+  add_dirs: tuple[str, ...] = ()  # extra writable dirs (git metadata)
+  meta_path: str = ""           # <root>/<id>.json, read by sweep()
+
+  def spec(self) -> ForkWorkspaceSpec:
+    """The agent-facing subset (see ``CodingAgent.fork``)."""
+    return ForkWorkspaceSpec(
+      path=self.path, branch=self.branch, add_dirs=self.add_dirs)
+
+  # -- change reporting -----------------------------------------------------
+
+  def changed_files(self) -> list[str]:
+    """Repo-relative changed paths between the snapshot and the branch."""
+    out = _git_out(self.worktree_top, "diff", "--name-only", self.base, self.branch)
+    return [line for line in out.splitlines() if line.strip()]
+
+  def commit(self, message: str) -> bool:
+    """Stage and commit everything in the workspace. Daemon-side on purpose:
+    the fork's sandbox may block writes to the repo's git dir. Returns True if
+    a commit was created."""
+    _git_ok(self.worktree_top, "add", "-A")
+    # -c user.* : a daemon host may have no global git identity configured.
+    commit = _run([
+      "git", "-C", self.worktree_top,
+      "-c", "user.name=nemo", "-c", "user.email=nemo@localhost",
+      "commit", "--no-verify", "-m", message,
+    ])
+    if commit.returncode == 0:
+      return True
+    # "nothing to commit" is the normal no-change case, not a failure.
+    if "nothing to commit" in (commit.stdout + commit.stderr):
+      return False
+    log.warning("fork workspace commit failed: %s",
+                (commit.stderr or commit.stdout).strip()[:400])
+    return False
+
+  def cleanup(self) -> str:
+    """Release the workspace. Returns a non-empty path if it was kept.
+
+    The worktree directory is removed but its branch is kept (that branch IS
+    the fork's output). If the worktree still holds uncommitted changes (the
+    commit failed), it is KEPT: deleting it would silently discard work.
+    """
+    # A dirty-check that FAILED must be treated as dirty. `_git_out` returns
+    # "" for a non-zero exit, an OSError and a timeout alike, so using it here
+    # read a failed/timeout `git status` as "clean" and force-removed a
+    # worktree whose uncommitted work the commit had just failed to save.
+    try:
+      status = _run(["git", "-C", self.path, "status", "--porcelain"])
+    except (OSError, subprocess.TimeoutExpired) as e:
+      log.warning(
+        "fork workspace: cannot check %s for uncommitted changes (%s) — "
+        "keeping it", self.path, e)
+      return self.path
+    if status.returncode != 0:
+      log.warning(
+        "fork workspace: git status failed for %s (%s) — keeping it",
+        self.path, (status.stderr or status.stdout).strip()[:300])
+      return self.path
+    if status.stdout.strip():
+      log.warning(
+        "fork workspace: %s still has uncommitted changes — keeping it",
+        self.path)
+      return self.path
+    changed = _git_out(self.worktree_top, "rev-parse", self.branch).strip()
+    base = _git_out(self.worktree_top, "rev-parse", self.base).strip()
+    # The worktree is registered at its TOP, which differs from `self.path`
+    # when the project is a subdirectory of the repo (`path` is then
+    # `<worktree>/sub`). Removing `path` is rejected by git ("not a working
+    # tree") and the rmtree fallback would only delete the subdir, leaving
+    # the worktree — and its registration — behind.
+    try:
+      removed = _run(["git", "-C", self.worktree_top, "worktree", "remove",
+                      "--force", self.worktree_top or self.path])
+    except (OSError, subprocess.TimeoutExpired) as e:
+      # Keeping the directory is the safe outcome; raising out of cleanup()
+      # would escape the fire-and-forget close task and leave no card at all.
+      log.warning("fork workspace: worktree remove could not run: %s", e)
+      return self.worktree_top or self.path
+    if removed.returncode != 0:
+      # Best effort: a stale/locked worktree still must not leak a directory.
+      shutil.rmtree(self.worktree_top or self.path, ignore_errors=True)
+      _git_ok(self.worktree_top, "worktree", "prune")
+    if changed and base and changed == base:
+      # Nothing was written — drop the empty branch instead of littering.
+      # The worktree dir is gone by now, so address the repo through the
+      # project (a subdirectory of it is fine for a branch operation).
+      _git_ok(self.project, "branch", "-D", self.branch)
+      self.branch = ""
+    _remove_quietly(self.meta_path)
+    return ""
+
+
+def merge_branch(project: str, branch: str) -> str:
+  """Merge a CLOSED fork's branch into the project's current HEAD.
+
+  Returns the branch that was merged into. Raises ``ForkWorkspaceError`` when
+  git refuses (a conflict, or a dirty working tree) — the merge is then
+  ABORTED so the checkout returns to its pre-merge state, and the branch is
+  left untouched (it still holds the work).
+  """
+  feature = branch or ""
+  top = _git_out(project, "rev-parse", "--show-toplevel").strip()
+  if not top:
+    raise ForkWorkspaceError(f"{project} is not a git repository")
+  if not feature:
+    raise ForkWorkspaceError("no branch to merge")
+  if not feature.startswith(FORK_BRANCH_PREFIX):
+    raise ForkWorkspaceError(
+      f"{feature} is not a fork branch; refusing to merge it")
+  if not _git_out(top, "rev-parse", "--verify", f"refs/heads/{feature}"):
+    raise ForkWorkspaceError(f"branch {feature} no longer exists")
+  target = _git_out(top, "rev-parse", "--abbrev-ref", "HEAD").strip() or "HEAD"
+  # --no-ff keeps the fork's work as one identifiable merge commit instead of
+  # silently fast-forwarding it into the main line.
+  try:
+    done = _run([
+      "git", "-C", top,
+      "-c", "user.name=nemo", "-c", "user.email=nemo@localhost",
+      "merge", "--no-ff", "--no-verify", "-m", f"Merge {feature}", feature,
+    ])
+  except (OSError, subprocess.TimeoutExpired) as e:
+    # A merge that never returned may have written MERGE_HEAD / conflict
+    # markers before dying; leaving that behind while reporting a clean
+    # abort would hand the user a half-merged checkout.
+    _git_ok(top, "merge", "--abort")
+    raise ForkWorkspaceError(
+      f"git merge did not finish ({e}); the merge was aborted") from e
+  if done.returncode == 0:
+    return target
+  # A conflicted merge leaves a dirty index and a MERGE_HEAD; undo it so a
+  # failed merge never leaves the user's checkout half-merged.
+  _git_ok(top, "merge", "--abort")
+  detail = (done.stderr or done.stdout).strip()
+  raise ForkWorkspaceError(detail[:400] or "git merge failed")
+
+
+def drop_branch(project: str, branch: str) -> str:
+  """Delete a CLOSED fork's branch (the user chose to discard its work).
+
+  Returns the branch name. git refuses while the branch is still checked out
+  in a worktree (a fork that could not be committed cleanly is kept there) —
+  that refusal is surfaced instead of being forced, because the worktree is
+  the only copy of the uncommitted work.
+  """
+  feature = branch or ""
+  top = _git_out(project, "rev-parse", "--show-toplevel").strip()
+  if not top:
+    raise ForkWorkspaceError(f"{project} is not a git repository")
+  if not feature:
+    raise ForkWorkspaceError("no branch to delete")
+  if not feature.startswith(FORK_BRANCH_PREFIX):
+    raise ForkWorkspaceError(
+      f"{feature} is not a fork branch; refusing to delete it")
+  if not _git_out(top, "rev-parse", "--verify", f"refs/heads/{feature}"):
+    raise ForkWorkspaceError(f"branch {feature} no longer exists")
+  done = _run(["git", "-C", top, "branch", "-D", feature])
+  if done.returncode != 0:
+    detail = (done.stderr or done.stdout).strip()
+    raise ForkWorkspaceError(detail[:400] or "git branch -D failed")
+  return feature
+
+
+def create(project_dir: str, root: str, fork_id: str) -> ForkWorkspace:
+  """Snapshot ``project_dir`` into a fresh writable workspace under ``root``."""
+  project = os.path.abspath(project_dir)
+  if not os.path.isdir(project):
+    raise ForkWorkspaceError(f"project directory does not exist: {project}")
+  _refuse_unsafe_snapshot(project, root)
+  os.makedirs(root, exist_ok=True)
+  path = os.path.join(root, fork_id)
+  meta_path = os.path.join(root, f"{fork_id}.json")
+
+  top = _git_out(project, "rev-parse", "--show-toplevel").strip()
+  if not top:
+    raise ForkWorkspaceError(
+      f"{project} is not a git repository")
+  ws = _create_worktree(project, top, path, fork_id, meta_path)
+  if ws is None:
+    raise ForkWorkspaceError(
+      f"could not create a git worktree for {project} (no commits yet, or "
+      f"git refused — see the daemon log)")
+  return ws
+
+
+def _is_within(child: str, parent: str) -> bool:
+  """True if ``child`` is ``parent`` or below it (real paths, symlinks resolved)."""
+  child, parent = os.path.realpath(child), os.path.realpath(parent)
+  return child == parent or child.startswith(parent.rstrip(os.sep) + os.sep)
+
+
+def _refuse_unsafe_snapshot(project: str, root: str) -> None:
+  """Reject a project/root pair that would put the snapshot inside itself, or
+  a tree too large to snapshot.
+
+  The default fork root is ``~/.nemo/forks/<chat>``, so forking from the *home
+  directory* puts the destination inside the source. While the copy backend
+  existed, ``cp -R`` then copied the destination into itself, recursing until
+  the path was too long and littering the project with ``forks/x/forks/x/…``
+  (verified on macOS, 2026-12-10) — and ``sweep`` could delete entries under a
+  root that contains the project. Both directions are still refused: a
+  worktree checked out inside the project is just as wrong (git would see it
+  as untracked content).
+  """
+  if _is_within(root, project):
+    raise ForkWorkspaceError(
+      f"the fork workspace root ({root}) is inside the project directory "
+      f"({project}); pick a directory outside it, or fork from a subdirectory")
+  if _is_within(project, root):
+    raise ForkWorkspaceError(
+      f"the fork workspace root ({root}) contains the project directory "
+      f"({project}); sweeping old workspaces could delete files in the "
+      f"project — pick a fork root outside it")
+  files, size = _snapshot_size(project)
+  if files > MAX_SNAPSHOT_FILES or size > MAX_SNAPSHOT_BYTES:
+    raise ForkWorkspaceError(
+      f"the project has {files:,} files (~{size / 1024 ** 3:.1f} GB), too "
+      f"large to snapshot for a writable fork; fork from a smaller directory")
+
+
+def _snapshot_size(project: str) -> tuple[int, int]:
+  """Count files/bytes of the tree a worktree snapshot would actually hold.
+
+  git's own view is the right one: tracked files plus untracked
+  non-ignored ones — exactly what ``stash create`` + ``_copy_untracked``
+  put in the worktree. Walking the directory instead counted ignored trees
+  such as ``node_modules`` (or a huge ``.venv``), so a repository git itself
+  considers small was refused as "too large to snapshot".
+
+  A non-git directory (refused a moment later by ``create``) has no
+  ``ls-files`` view; it falls back to walking, which is the best available
+  answer for the refusal message.
+  """
+  listing = _git_out(
+    project, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+  if not listing:
+    return _walk_size(project)
+  files = size = 0
+  for rel in listing.split("\0"):
+    if not rel:
+      continue
+    try:
+      st = os.lstat(os.path.join(project, rel))
+    except OSError:
+      continue  # deleted between listing and stat
+    files += 1
+    size += st.st_size
+    if files > MAX_SNAPSHOT_FILES or size > MAX_SNAPSHOT_BYTES:
+      return files, size
+  return files, size
+
+
+def _walk_size(project: str) -> tuple[int, int]:
+  """Fallback for a non-git tree: count every file except ``.git``."""
+  files = size = 0
+  for dirpath, dirnames, filenames in os.walk(project, onerror=lambda _e: None):
+    dirnames[:] = [d for d in dirnames if d != ".git"]
+    for name in filenames:
+      try:
+        st = os.lstat(os.path.join(dirpath, name))
+      except OSError:
+        continue
+      files += 1
+      size += st.st_size
+      if files > MAX_SNAPSHOT_FILES or size > MAX_SNAPSHOT_BYTES:
+        return files, size
+  return files, size
+
+
+def _create_worktree(
+  project: str, top: str, path: str, fork_id: str, meta_path: str,
+) -> ForkWorkspace | None:
+  # A repo with no commits yet has no base — the caller refuses the fork.
+  head = _git_out(top, "rev-parse", "HEAD").strip()
+  if not head:
+    return None
+  # Include uncommitted work: the fork must see the files as the user does
+  # right now, not as of the last commit. `stash create` writes a commit
+  # object without touching the index, working tree, or stash list. It needs
+  # a committer identity like any commit — without one git exits non-zero on
+  # a machine with no global user.name, and a silent fallback to `head` would
+  # hand the fork a snapshot that is missing exactly the edits the user has
+  # in front of them.
+  stash = _run([
+    "git", "-C", project,
+    "-c", "user.name=nemo", "-c", "user.email=nemo@localhost",
+    "stash", "create",
+  ])
+  base = stash.stdout.strip() if stash.returncode == 0 else ""
+  if not base:
+    if stash.returncode != 0:
+      log.warning(
+        "fork workspace: git stash create failed (%s); the snapshot starts "
+        "at HEAD and does not include uncommitted edits",
+        (stash.stderr or stash.stdout).strip()[:300])
+    base = head
+  branch = f"{FORK_BRANCH_PREFIX}{fork_id}"
+  try:
+    added = _run(["git", "-C", top, "worktree", "add", "-b", branch, path, base])
+  except (OSError, subprocess.TimeoutExpired) as e:
+    # A hung/blocked git must REFUSE the fork (the caller turns None into a
+    # ForkWorkspaceError) instead of escaping as a bare exception out of a
+    # fire-and-forget task, where it leaves a worktree behind and no card.
+    log.warning("fork workspace: git worktree add could not run: %s", e)
+    return None
+  if added.returncode != 0:
+    log.warning("fork workspace: git worktree add failed: %s",
+                (added.stderr or added.stdout).strip()[:400])
+    return None
+
+  # `git rev-parse --show-toplevel` resolves symlinks (e.g. macOS
+  # /var → /private/var) while the caller's project_dir may not, so compare
+  # REAL paths — a lexical relpath across the two spellings escapes the
+  # worktree with a pile of `..` (caught by the smoke test, 2026-12-10).
+  real_project = os.path.realpath(project)
+  rel = os.path.relpath(real_project, os.path.realpath(top))
+  if rel == os.curdir or rel.startswith(os.pardir):
+    cwd = path
+  else:
+    cwd = os.path.join(path, rel)
+  os.makedirs(cwd, exist_ok=True)
+  _copy_untracked(project, cwd)
+  # Commit the exact starting state as the branch's baseline. Without this the
+  # snapshot's own pre-existing untracked files would be reported (and
+  # committed) as "the fork changed them", and the fork would begin with a
+  # dirty `git status`. Everything after this point is the fork's doing.
+  base = _baseline_commit(path, base)
+
+  ws = ForkWorkspace(
+    path=cwd, project=project, branch=branch,
+    worktree_top=path, base=base,
+    add_dirs=_git_write_roots(path),
+    meta_path=meta_path,
+  )
+  _write_meta(ws)
+  return ws
+
+
+def _git_write_roots(worktree: str) -> tuple[str, ...]:
+  """The git directory a fork's Bash may write: its own, and nothing shared.
+
+  A linked worktree needs to refresh its own index, which lives in the
+  per-worktree git dir under ``<common>/worktrees/<name>/``. The repo's
+  SHARED ``objects`` / ``refs`` / ``logs`` are deliberately NOT writable: a
+  fork could then ``git update-ref refs/heads/main`` or delete a real branch,
+  and those are the user's history, not the snapshot's. Reading them still
+  works (the sandbox confines writes, not reads), so status/diff/log need
+  nothing more. A consequence is that a fork cannot stage or commit — the
+  daemon makes the commit when the fork closes, which is the design.
+  ``hooks`` and ``config`` are excluded for the same reason as before: a
+  write into either is not metadata, it is code (or the redirection of it)
+  the user's repo would execute later.
+  """
+  roots: list[str] = []
+  own = _git_out(worktree, "rev-parse", "--git-dir").strip()
+  if own:
+    own_abs = os.path.abspath(os.path.join(worktree, own))
+    if os.path.isdir(own_abs):
+      roots.append(own_abs)
+  return tuple(roots)
+
+
+def _baseline_commit(path: str, base: str) -> str:
+  """Commit the snapshot as the fork branch's starting point; return its sha."""
+  _git_ok(path, "add", "-A")
+  done = _run([
+    "git", "-C", path,
+    "-c", "user.name=nemo", "-c", "user.email=nemo@localhost",
+    # --no-verify: the repo's pre-commit hook may lint/test the whole tree.
+    # It is the user's policy for THEIR commits, not ours — and here it would
+    # leave a dirty window at fork creation (and a failed commit at close).
+    "commit", "--allow-empty", "--quiet", "--no-verify",
+    "-m", "nemo fork: baseline snapshot",
+  ])
+  if done.returncode != 0:
+    log.warning("fork workspace: baseline commit failed: %s",
+                (done.stderr or done.stdout).strip()[:300])
+    return base
+  return _git_out(path, "rev-parse", "HEAD").strip() or base
+
+
+def _copy_untracked(project: str, dst_root: str) -> None:
+  """Carry untracked (non-ignored) files into the snapshot.
+
+  ``git stash create`` covers the index and tracked working tree only, so a
+  fork would otherwise miss a brand-new file the user just wrote.
+  """
+  out = _git_out(project, "ls-files", "--others", "--exclude-standard", "-z")
+  if not out:
+    return
+  for rel in out.split("\0"):
+    if not rel:
+      continue
+    src = os.path.join(project, rel)
+    if not os.path.isfile(src):
+      continue  # empty dirs / vanished files carry no content
+    dst = os.path.join(dst_root, rel)
+    try:
+      os.makedirs(os.path.dirname(dst), exist_ok=True)
+      shutil.copy2(src, dst)
+    except OSError as e:
+      log.warning("fork workspace: could not copy untracked %s: %s", rel, e)
+
+
+def _write_meta(ws: ForkWorkspace) -> None:
+  """Record enough for ``sweep`` to reclaim this workspace after a restart.
+
+  Written NEXT TO the workspace (``<root>/<id>.json``), never inside it: a
+  metadata file in the snapshot would show up in the fork's ``git status``
+  and be swept into its commit."""
+  if not ws.meta_path:
+    return
+  try:
+    with open(ws.meta_path, "w", encoding="utf-8") as f:
+      json.dump({
+        "project": ws.project, "worktree": ws.worktree_top,
+        "branch": ws.branch, "base": ws.base,
+        "created": int(time.time()),
+        # Owner pid: a second daemon for the same chat (the launchd +
+        # nohup double-daemon case) must not sweep a LIVE fork out from
+        # under the daemon that is still running it.
+        "pid": os.getpid(),
+      }, f)
+  except OSError as e:
+    log.warning("fork workspace: could not write %s: %s", ws.meta_path, e)
+
+
+def _pid_alive(pid: int) -> bool:
+  """True if a process with this pid exists (for us or another uid)."""
+  try:
+    os.kill(pid, 0)
+  except ProcessLookupError:
+    return False
+  except PermissionError:
+    return True
+  return True
+
+
+def sweep(root: str) -> None:
+  """Reclaim worktrees a previous daemon process left behind.
+
+  Runs once per process (a re-entered main loop must not reap live forks).
+  A worktree is removed only after committing whatever it holds, so the work
+  survives on its branch. Anything else under the root is unrecognised and
+  removed — it is not a fork workspace this module can account for.
+  """
+  if root in _swept_roots or not os.path.isdir(root):
+    _swept_roots.add(root)
+    return
+  _swept_roots.add(root)
+  try:
+    names = sorted(os.listdir(root))
+  except OSError as e:
+    log.warning("fork workspace: cannot list %s to sweep it: %s", root, e)
+    return
+  for name in names:
+    if name.endswith(".json"):
+      continue
+    path = os.path.join(root, name)
+    if not os.path.isdir(path):
+      continue
+    meta = f"{path}.json"
+    try:
+      with open(meta, encoding="utf-8") as f:
+        info = json.load(f)
+    except (OSError, ValueError):
+      log.warning("fork workspace: removing unrecognised leftover %s", path)
+      shutil.rmtree(path, ignore_errors=True)
+      _remove_quietly(meta)
+      continue
+    project = str(info.get("project") or "")
+    if not project:
+      log.warning("fork workspace: removing leftover with no project %s", path)
+      shutil.rmtree(path, ignore_errors=True)
+      _remove_quietly(meta)
+      continue
+    top = str(info.get("worktree") or path)
+    owner = info.get("pid")
+    if isinstance(owner, int) and owner != os.getpid() and _pid_alive(owner):
+      # Another daemon still owns this workspace (duplicate daemons for one
+      # chat do happen). Reclaiming it would commit a half-written snapshot
+      # and delete the directory under a live fork.
+      log.info("fork workspace: leaving %s alone — pid %s still owns it",
+               path, owner)
+      continue
+    # One unreclaimable leftover (a git timeout, a permission change, a
+    # corrupt repo) must not abort daemon startup: sweep runs from
+    # ForkManager.__init__, so an escaping exception takes the whole bot down
+    # before it answers a single message. Log it and keep going.
+    try:
+      ws = ForkWorkspace(
+        path=str(path), project=project,
+        branch=str(info.get("branch") or ""), worktree_top=top,
+        base=str(info.get("base") or ""),
+        # Without meta_path a reclaimed workspace left its <id>.json behind,
+        # so the metadata of every crashed daemon accumulated under the root.
+        meta_path=meta)
+      ws.commit("nemo fork (recovered on daemon start)")
+      ws.cleanup()
+    except (OSError, subprocess.SubprocessError, ForkWorkspaceError) as e:
+      log.warning("fork workspace: could not reclaim %s: %s", path, e)
+      continue
+    log.info("fork workspace: reclaimed leftover worktree %s", path)
+
+
+def _remove_quietly(path: str) -> None:
+  """Remove a metadata file; a missing one is normal, a failure is logged."""
+  try:
+    os.remove(path)
+  except FileNotFoundError:
+    pass
+  except OSError as e:
+    log.warning("fork workspace: could not remove %s: %s", path, e)
+
+
+# -- helpers ----------------------------------------------------------------
+
+
+def _run(cmd: list[str], cwd: str | None = None,
+         timeout: int = _GIT_TIMEOUT) -> subprocess.CompletedProcess[str]:
+  return subprocess.run(
+    cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout,
+    env=_git_env())
+
+
+# Variables that pin git to SOMEBODY ELSE'S repository. `git commit` exports
+# GIT_INDEX_FILE (and friends) to its hooks; a hook that runs the test suite
+# then made every nested `git -C <tmp>` operate on the outer repo's index
+# ("fatal: .git/index: index file open failed: Not a directory"), failing
+# 15 fork tests and blocking the commit. The daemon can be started from a
+# similar wrapper, so its own git commands must not inherit them either.
+_GIT_ENV_LEAKS = (
+  "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+  "GIT_PREFIX", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+)
+
+
+def _git_env() -> dict[str, str] | None:
+  """The environment without a caller-imposed repo, or None to inherit."""
+  if not any(k in os.environ for k in _GIT_ENV_LEAKS):
+    return None
+  env = dict(os.environ)
+  for key in _GIT_ENV_LEAKS:
+    env.pop(key, None)
+  return env
+
+
+def _git_out(cwd: str, *args: str) -> str:
+  try:
+    done = _run(["git", "-C", cwd, *args])
+  except (OSError, subprocess.TimeoutExpired) as e:
+    log.warning("git %s failed: %s", " ".join(args), e)
+    return ""
+  if done.returncode != 0:
+    return ""
+  return done.stdout
+
+
+def _git_ok(cwd: str, *args: str) -> bool:
+  try:
+    return _run(["git", "-C", cwd, *args]).returncode == 0
+  except (OSError, subprocess.TimeoutExpired) as e:
+    log.warning("git %s failed: %s", " ".join(args), e)
+    return False

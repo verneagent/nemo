@@ -19,7 +19,7 @@ from typing import Awaitable, Callable, cast
 
 from .channel import Channel
 from .cards import CARD_RENDERING_HINT
-from .coding_agent import CodingAgent, EndpointConfig
+from .coding_agent import CodingAgent, EndpointConfig, ForkWorkspaceSpec
 from .db import Database
 from .permissions import build_ask_user_question_handler, build_permission_handler
 from .sdk_thread import SDKThread
@@ -204,16 +204,121 @@ _FORK_DIRECTIVE = (
   "scratch space ({scratch}) — put any temporary scripts or output there."
 )
 
-# Tools a read-only fork may use: everything investigative, minus the file
-# mutators. Bash stays (sandbox makes project writes impossible) so the fork
-# can run tests / git / grep. Write/Edit/NotebookEdit are removed because they
-# bypass the bash sandbox; Agent/Skill are removed as escape hatches (a
-# subagent/skill could write outside the sandbox); AskUserQuestion is removed
-# because rendering it into the fork sub-thread is not wired for v1.
+# Appended after the main system prompt for a WRITABLE `/fork` branch.
+# The project directory is still physically read-only (it is neither the cwd
+# nor an added writable dir), so the fork writes into its own snapshot —
+# `nemo.fork_workspace` builds it, the daemon commits and reports it.
+_FORK_WRITE_DIRECTIVE = (
+  "FORK MODE — writable isolated branch. You are a forked side-conversation "
+  "that branched from the main session's context. You MAY write files, run "
+  "tests and run builds — but ONLY inside your workspace at {workspace}, "
+  "{tracking}. The project at {project} is STRICTLY READ-ONLY for you: an OS "
+  "sandbox blocks every write there, so read it with absolute paths for "
+  "reference but never edit it and never run a mutating git command against "
+  "it. Do all of your work in the workspace, and verify it there (the "
+  "workspace is a complete checkout, not just the changed files). When you "
+  "finish, report which files you changed and how you verified the change. "
+  "Do NOT merge into the project or the main branch yourself — the host "
+  "commits the workspace when this branch closes and reports the branch to "
+  "the user."
+)
+
+# Tools every fork may use: everything investigative, plus Bash (the OS
+# sandbox is what limits writes, not the tool list, so a fork can still run
+# tests / git / grep). A writable fork additionally gets _FORK_WRITE_TOOLS.
 _FORK_ALLOWED_TOOLS = [
   "Bash", "BashOutput", "KillShell",
   "Read", "Grep", "Glob", "WebSearch", "WebFetch", "TodoWrite",
 ]
+_FORK_WRITE_TOOLS = ["Write", "Edit", "NotebookEdit"]
+# Always denied in a fork, writable or not (escape hatches / unwired UI).
+_FORK_DENIED_TOOLS = [
+  "Agent", "Skill", "AskUserQuestion", "mcp__*",
+]
+
+# File-mutating tools and the input field that names their target. These are
+# gated by the PERMISSION layer, not by the OS bash sandbox (see
+# `_build_fork_write_guard`) — that asymmetry is why a writable fork must be
+# in `default` permission mode: under `bypassPermissions` the CLI would
+# auto-approve a Write straight into the main project.
+_FORK_WRITE_INPUT_FIELDS = {
+  "Write": "file_path",
+  "Edit": "file_path",
+  "NotebookEdit": "notebook_path",
+}
+
+# Tools a writable fork may use untouched. Everything else reaching the guard
+# (i.e. not pre-approved above and not denied) is refused: the callback is the
+# last gate before a tool runs, so its default must be DENY, not allow.
+_FORK_PASSTHROUGH_TOOLS = frozenset({
+  "Read", "Grep", "Glob", "Bash", "BashOutput", "KillShell", "TodoWrite",
+  "WebFetch", "WebSearch",
+})
+
+
+def _path_within(path: str, root: str) -> bool:
+  """True if `path` resolves inside `root` (symlinks resolved, both sides)."""
+  real = os.path.realpath(path)
+  real_root = os.path.realpath(root)
+  return real == real_root or real.startswith(real_root + os.sep)
+
+
+def _build_fork_write_guard(
+  workspace: str, project: str,
+) -> "Callable[[str, JsonObject, object], Awaitable[object]]":
+  """Permission callback that confines a writable fork's file edits.
+
+  The OS bash sandbox already confines Bash to the workspace; Write/Edit
+  bypass it, so they are checked here instead. Anything outside the workspace
+  — the main project above all — is DENIED with an explanation, so the model
+  learns the rule instead of silently mutating the wrong tree.
+  """
+  async def _can_use_tool(
+    tool_name: str, tool_input: JsonObject, context: object,
+  ) -> object:
+    del context
+    field = _FORK_WRITE_INPUT_FIELDS.get(tool_name)
+    if field is None:
+      # Bash normally never reaches this callback (it is pre-approved), but
+      # the OS sandbox is what confines it — a call asking to disable the
+      # sandbox would bypass that entirely, so it is refused outright.
+      if tool_name == "Bash" and tool_input.get("dangerouslyDisableSandbox"):
+        return _PermissionDeny(
+          "Bash 不能在分支里关闭沙箱（dangerouslyDisableSandbox）。"
+          f"分支的写操作只能发生在 {workspace} 里。")
+      if tool_name in _FORK_PASSTHROUGH_TOOLS:
+        return _PermissionAllow()
+      # Fail closed: an unknown tool is not provably confined to the workspace.
+      return _PermissionDeny(
+        f"{tool_name} 在分支里不可用。分支只能使用受限的文件与 shell 工具，"
+        f"写操作仅限于 {workspace}。")
+    target = tool_input.get(field)
+    if not isinstance(target, str) or not target:
+      # Fail closed: an unparseable edit target is not provably safe.
+      return _PermissionDeny(
+        f"{tool_name} needs a file path; write inside {workspace}.")
+    if not os.path.isabs(target):
+      # A relative path is relative to the FORK's cwd, not the daemon's.
+      # realpath() on the raw value would resolve it against the daemon's
+      # working directory and deny a perfectly valid in-workspace write.
+      target = os.path.join(workspace, target)
+    if _path_within(target, project) or not _path_within(target, workspace):
+      return _PermissionDeny(
+        f"{tool_name} can only modify files inside the fork's workspace "
+        f"({workspace}). {target} is outside it — the main project is "
+        f"read-only for this branch.")
+    return _PermissionAllow()
+  return _can_use_tool
+
+
+def _PermissionAllow() -> object:
+  from claude_agent_sdk import PermissionResultAllow
+  return PermissionResultAllow()
+
+
+def _PermissionDeny(message: str) -> object:
+  from claude_agent_sdk import PermissionResultDeny
+  return PermissionResultDeny(message=message)
 # Claude Code's cron tools are REPL-only ("jobs fire while the REPL is idle").
 # This daemon runs the CLI headless under the Agent SDK, so a job registers
 # successfully and then never ticks (2026-10-27: a group was promised a
@@ -225,6 +330,13 @@ _FORK_ALLOWED_TOOLS = [
 # whose completion the idle drainer surfaces as a real follow-up turn.
 _CRON_DISALLOWED_TOOLS = [
   "CronCreate", "CronList", "CronDelete", "ScheduleWakeup",
+]
+
+# Read-only fork: the file mutators are denied outright because they bypass
+# the bash sandbox. (A writable fork gets _FORK_WRITE_TOOLS allowed and keeps
+# only _FORK_DENIED_TOOLS + cron denied.)
+_FORK_DISALLOWED_TOOLS = [
+  *_FORK_WRITE_TOOLS, *_FORK_DENIED_TOOLS, *_CRON_DISALLOWED_TOOLS,
 ]
 
 # How many Monitors may be live at once in one conversation. Each one is a
@@ -246,12 +358,6 @@ def _deny_tool(reason: str) -> dict[str, object]:
     },
   }
 
-
-_FORK_DISALLOWED_TOOLS = [
-  "Write", "Edit", "NotebookEdit", "Agent", "Skill", "AskUserQuestion",
-  "mcp__*",
-  *_CRON_DISALLOWED_TOOLS,
-]
 
 # Hard ceiling so a wedged side query can't hang the chat indefinitely.
 _BTW_TIMEOUT = 120
@@ -604,6 +710,9 @@ class ClaudeCodingAgent(CodingAgent):
   _watch_armer: Callable[
     [dict[str, object]], Awaitable[tuple[bool, str]]] | None = None
   _host_loop: asyncio.AbstractEventLoop | None = None
+  # Writable fork snapshot; None for a non-fork agent (and for tests that
+  # build an agent with __new__ and never set it).
+  _workspace: ForkWorkspaceSpec | None = None
 
   def __init__(
     self,
@@ -615,6 +724,7 @@ class ClaudeCodingAgent(CodingAgent):
     system_prompt: str = "",
     endpoint: EndpointConfig | None = None,
     read_only: bool = False,
+    workspace: ForkWorkspaceSpec | None = None,
   ):
     self._credentials = credentials
     self._chat_id = chat_id
@@ -627,8 +737,11 @@ class ClaudeCodingAgent(CodingAgent):
     # exposed read-only via an OS sandbox while cwd points at a private
     # scratch dir. _fork_parent_id is the session this fork branched from;
     # it drives fork_session=True on (re)connect until the fork's own
-    # session id materialises.
+    # session id materialises. `workspace` turns the fork writable: cwd
+    # becomes that isolated snapshot (never the project) and the write tools
+    # are allowed; _scratch_dir still holds the reply-anchor handoff file.
     self._read_only = read_only
+    self._workspace = workspace
     self._scratch_dir = ""
     self._fork_parent_id = ""
     self._sdk = SDKThread()
@@ -726,12 +839,10 @@ class ClaudeCodingAgent(CodingAgent):
     if self._read_only and not self._scratch_dir:
       import tempfile
       self._scratch_dir = tempfile.mkdtemp(prefix="nemo_fork_")
-    # A read-only fork runs with cwd=scratch (so the project stays read-only),
-    # but the Claude CLI keys session transcripts by a cwd-derived slug. The
-    # parent transcript lives under the PROJECT slug; resuming/forking it from
-    # the scratch cwd would look under the SCRATCH slug and miss it (→ silent
-    # "fresh session", losing all branched context). Copy the parent jsonl
-    # into the scratch slug so resume+fork_session find it.
+    # A fork runs with cwd = its isolated workspace (writable) or, without
+    # one, the private scratch dir (read-only). Either way the project stays
+    # outside the writable tree. cwd also keys the CLI's transcript slug, so
+    # a fork must seed the parent transcript under THAT slug.
     if self._read_only and self._fork_parent_id:
       self._seed_fork_transcript(project_dir, self._fork_parent_id)
     self._options = self._build_options(project_dir, model, resume=resume)
@@ -935,6 +1046,34 @@ class ClaudeCodingAgent(CodingAgent):
     except Exception as exc:  # never block tool use on a bookkeeping error
       log.warning("PreToolUse Monitor hook error: %s", exc)
       return {}
+
+  async def _on_fork_tool_use(
+    self,
+    hook_input: object,
+    tool_use_id: object,
+    context: object,
+  ) -> dict[str, object]:
+    """PreToolUse for a FORK: no daemon-armed Monitor, no gateway WebSearch.
+
+    A fork is not wired to the main conversation's watch manager, so allowing
+    ``Monitor`` would let the CLI spawn a watch as its own child — the exact
+    architecture ``nemo/watches.py`` replaced. ``WebSearch`` is Anthropic's
+    server tool; on any other upstream the results are fabricated, so the
+    fork gets the same denial (and the same ``nemo-search`` pointer) as the
+    main turn.
+    """
+    del tool_use_id, context
+    if not isinstance(hook_input, dict):
+      return {}
+    tool_name = hook_input.get("tool_name")
+    if tool_name == "WebSearch":
+      return self._on_websearch_call()
+    if tool_name == "Monitor":
+      return _deny_tool(
+        "分支里不能挂后台监控（Monitor）。监控由主对话的 daemon 管理，"
+        "分支没有这个通道。请改用普通的后台命令（`cmd &`），或者在回答里"
+        "说明需要继续观察什么。")
+    return {}
 
   async def _on_pre_compact(
     self,
@@ -1421,19 +1560,24 @@ class ClaudeCodingAgent(CodingAgent):
       return ""
     return _format_size_warning(size)
 
+  def _fork_cwd(self) -> str:
+    """cwd a fork runs in: its writable workspace, else the read-only
+    scratch dir (empty for a non-fork agent)."""
+    return self._workspace.path if self._workspace else self._scratch_dir
+
   def _seed_fork_transcript(self, parent_project_dir: str, parent_sid: str) -> None:
-    """Copy the parent session jsonl into this fork's scratch-cwd slug.
+    """Copy the parent session jsonl into the fork's cwd slug.
 
     Claude stores transcripts at ``<config>/projects/<cwd-slug>/<sid>.jsonl``.
     Resume/fork look them up by the *current* cwd's slug, so a fork running in
-    a scratch cwd can only branch the parent if the parent transcript also
-    exists under the scratch slug. Best-effort: if the source isn't there yet
-    (parent never flushed), resume falls back to a fresh session, same as the
-    main agent's start() path.
+    a workspace/scratch cwd can only branch the parent if the parent
+    transcript also exists under that slug. Best-effort: if the source isn't
+    there yet (parent never flushed), resume falls back to a fresh session,
+    same as the main agent's start() path.
     """
     import shutil
     src = _session_jsonl_path(parent_project_dir, parent_sid)
-    dst = _session_jsonl_path(self._scratch_dir, parent_sid)
+    dst = _session_jsonl_path(self._fork_cwd(), parent_sid)
     try:
       if os.path.exists(src) and src != dst:
         os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -1446,14 +1590,16 @@ class ClaudeCodingAgent(CodingAgent):
 
   async def fork(
     self, parent_session_id: str, project_dir: str, model: str,
+    workspace: ForkWorkspaceSpec | None = None,
   ) -> "CodingAgent | None":
-    """Spawn a started, read-only Claude fork — see CodingAgent.fork.
+    """Spawn a started Claude fork — see CodingAgent.fork.
 
     Branches from ``parent_session_id`` (fork_session=True) so the fork sees
-    the current context but writes to a throwaway transcript; runs sandboxed
-    over a scratch cwd so it cannot modify ``project_dir``. Inherits this
-    agent's credentials / endpoint / effort / system prompt so the fork hits
-    the same model routing (and the parent's cached prompt prefix).
+    the current context but writes to a throwaway transcript. With a
+    ``workspace`` it may edit files there (the project itself stays
+    read-only); without one it is read-only against the scratch cwd.
+    Inherits this agent's credentials / endpoint / effort / system prompt so
+    the fork hits the same model routing (and the parent's cached prefix).
     """
     fork = ClaudeCodingAgent(
       self._credentials, self._chat_id, self._db, self._channel,
@@ -1461,6 +1607,7 @@ class ClaudeCodingAgent(CodingAgent):
       system_prompt=self._system_prompt,
       endpoint=self._endpoint,
       read_only=True,
+      workspace=workspace,
     )
     fork.set_effort(self._effort)
     await fork.start(
@@ -1497,15 +1644,19 @@ class ClaudeCodingAgent(CodingAgent):
     if self._sdk_started:
       self._sdk.stop()
       self._sdk_started = False
+    fork_cwd = self._fork_cwd()
     if self._scratch_dir:
       import shutil
       shutil.rmtree(self._scratch_dir, ignore_errors=True)
-      # Also drop the fork's per-cwd transcript dir (seeded parent copy +
-      # the fork's own throwaway jsonl) so ~/.claude/projects doesn't grow a
-      # dead slug per fork.
-      slug_dir = os.path.dirname(_session_jsonl_path(self._scratch_dir, "x"))
+    # Also drop the fork's per-cwd transcript dir (seeded parent copy + the
+    # fork's own throwaway jsonl) so ~/.claude/projects doesn't grow a dead
+    # slug per fork. The workspace itself belongs to the caller (it is the
+    # fork's output), so it is never removed here.
+    if fork_cwd:
+      import shutil
+      slug_dir = os.path.dirname(_session_jsonl_path(fork_cwd, "x"))
       shutil.rmtree(slug_dir, ignore_errors=True)
-      self._scratch_dir = ""
+    self._scratch_dir = ""
 
   def _build_agent_prompt(self) -> str:
     agent_prompt = (
@@ -1664,51 +1815,90 @@ class ClaudeCodingAgent(CodingAgent):
   def _build_fork_options(
     self, project_dir: str, model: str, resume: str = "",
   ) -> object:
-    """Options for a read-only fork (see _FORK_DIRECTIVE).
+    """Options for a fork (see _FORK_DIRECTIVE / _FORK_WRITE_DIRECTIVE).
 
-    cwd is a private scratch dir, NOT the project — the OS bash sandbox makes
-    cwd writable but blocks writes everywhere else, so keeping the project
-    outside the workspace (and out of add_dirs, which would re-add it as
-    writable) makes it physically read-only while reads/Read/Grep/Glob still
-    work on absolute project paths. File-mutating tools are disallowed
-    outright since they bypass the bash sandbox. Runs bypassPermissions: with
-    writes impossible there is nothing dangerous to gate, so no permission
-    cards are needed in the fork sub-thread.
+    cwd is the fork's own workspace (or, read-only, a private scratch dir) —
+    never the project. The project is not added to the writable set, so the
+    OS bash sandbox makes it physically read-only while reads/Read/Grep/Glob
+    still work on absolute project paths. A writable fork's Write/Edit are
+    permission-gated by `_build_fork_write_guard` (so it runs `default`
+    permission mode) and it loads NO settings sources, so a user-level
+    permission allowlist cannot pre-approve its way past that guard. Bash
+    stays confined by the OS sandbox. The only extra writable root is this
+    worktree's own git dir — never the repo's shared objects/refs/logs (a
+    fork could rewrite a real branch) and never its hooks or config.
     """
     from claude_agent_sdk import ClaudeAgentOptions, HookMatcher
     from claude_agent_sdk.types import PermissionMode
 
-    agent_prompt = (
-      f"{self._build_agent_prompt()}\n\n"
-      + _FORK_DIRECTIVE.format(project=project_dir, scratch=self._scratch_dir)
-    )
+    writable = self._workspace is not None
+    if self._workspace is not None:
+      tracking = (
+        f"on branch `{self._workspace.branch}`"
+        if self._workspace.branch else
+        "(no git branch — this project is not a git repository)")
+      fork_note = _FORK_WRITE_DIRECTIVE.format(
+        project=project_dir, workspace=self._workspace.path,
+        tracking=tracking)
+    else:
+      fork_note = _FORK_DIRECTIVE.format(
+        project=project_dir, scratch=self._scratch_dir)
+
+    agent_prompt = f"{self._build_agent_prompt()}\n\n{fork_note}"
 
     def _stderr_handler(line: str) -> None:
       log.info("[fork-stderr] %s", line.rstrip())
 
+    allowed = list(_FORK_ALLOWED_TOOLS)
+    denied = (
+      [*_FORK_DENIED_TOOLS, *_CRON_DISALLOWED_TOOLS] if writable
+      else list(_FORK_DISALLOWED_TOOLS))
     opts: dict[str, object] = dict(
-      allowed_tools=list(_FORK_ALLOWED_TOOLS),
-      disallowed_tools=list(_FORK_DISALLOWED_TOOLS),
+      allowed_tools=allowed,
+      disallowed_tools=denied,
       sandbox={"enabled": True, "autoAllowBashIfSandboxed": True},
       permission_mode=cast(PermissionMode, "bypassPermissions"),
-      # Don't auto-load the project's hooks/settings into the fork — its cwd
-      # is scratch anyway, and a fork should stay lean and side-effect-free.
-      setting_sources=["user"],
+      # Load NO settings sources. A user-level `permissions.allow: ["Write"]`
+      # would pre-approve Write and the call would never reach
+      # can_use_tool — the path guard is the ONLY thing confining a writable
+      # fork's edits, so it must not be bypassable by the user's own settings
+      # (which were written for the main session, not for a sandboxed fork).
+      setting_sources=[],
       system_prompt={
         "type": "preset",
         "preset": "claude_code",
         "append": agent_prompt,
       },
-      cwd=self._scratch_dir,
+      cwd=self._fork_cwd(),
       model=model,
       env=self._build_env(project_dir, model),
       cli_path=_resolve_cli_path() or None,
       stderr=_stderr_handler,
       hooks={
+        # A fork has no daemon-owned watch registry (set_watch_armer is only
+        # wired on the MAIN agent) and no client-side search: without these
+        # matchers the CLI would spawn Monitors as its own children and the
+        # gateway would FAKE WebSearch results. Same rules as the main turn.
+        "PreToolUse": [
+          HookMatcher(matcher="Monitor", hooks=[self._on_fork_tool_use]),
+          HookMatcher(matcher="WebSearch", hooks=[self._on_fork_tool_use]),
+        ],
         "PreCompact": [HookMatcher(hooks=[self._on_pre_compact])],
       },
       max_buffer_size=16 * 1024 * 1024,
     )
+    if writable:
+      # Write/Edit are NOT pre-approved: they must reach can_use_tool so the
+      # path guard can confine them to the workspace. `default` (rather than
+      # bypass) is what makes the CLI consult that guard at all.
+      opts["permission_mode"] = cast(PermissionMode, "default")
+      opts["can_use_tool"] = _build_fork_write_guard(
+        self._workspace.path, project_dir)
+      if self._workspace is not None and self._workspace.add_dirs:
+        # The worktree's own git dir (its index/HEAD/locks) must be writable
+        # for `git status`-style commands. The repo's shared refs/objects are
+        # read-only to the fork on purpose: they are the user's history.
+        opts["add_dirs"] = list(self._workspace.add_dirs)
     if resume:
       opts["resume"] = resume
       # Branch from the parent transcript on first connect (and on any

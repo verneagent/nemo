@@ -49,6 +49,20 @@ class EndpointConfig:
   disable_prompt_caching: bool = False
 
 
+@dataclass(frozen=True)
+class ForkWorkspaceSpec:
+  """Where a writable ``/fork`` branch may write.
+
+  Built by ``nemo.fork_workspace``: the project directory is snapshotted into
+  an isolated workspace and stays READ-ONLY to the fork, so a concurrent
+  branch can never race the main conversation on the same files. Adapters
+  translate this into their own sandbox (cwd + extra writable roots).
+  """
+  path: str                     # cwd of the fork (the only writable tree)
+  branch: str = ""              # git branch holding the work
+  add_dirs: tuple[str, ...] = ()  # extra writable roots (shared git metadata)
+
+
 class CodingAgent(ABC):
   """Abstract coding agent that executes turns."""
 
@@ -221,29 +235,34 @@ class CodingAgent(ABC):
     return []
 
   def supports_fork(self) -> bool:
-    """True if this adapter can spawn a read-only forked sub-session.
+    """True if this adapter can spawn a forked sub-session.
 
     Forking branches the *current* conversation context into an
-    independent, multi-turn, tool-enabled sub-session that is physically
-    unable to modify the project (see ``fork``). Claude (SDK
-    ``fork_session`` + bash sandbox) and Codex (rollout-copy +
-    ``sandboxMode=read-only``) support it; OpenCode inherits ``False``.
+    independent, multi-turn, tool-enabled sub-session. With a
+    ``ForkWorkspaceSpec`` the fork may write — but only inside its own
+    isolated snapshot, never in the live project (see
+    ``nemo.fork_workspace``). Claude (SDK ``fork_session`` + bash sandbox)
+    and Codex (rollout-copy + sandbox modes) support it; OpenCode inherits
+    ``False``.
     """
     return False
 
   async def fork(
     self, parent_session_id: str, project_dir: str, model: str,
+    workspace: ForkWorkspaceSpec | None = None,
   ) -> "CodingAgent | None":
-    """Spawn a read-only forked sub-agent for a `/fork` sub-thread.
+    """Spawn a forked sub-agent for a `/fork` sub-thread.
 
     The returned agent is started and ready to ``run_turn``: it branches
-    from ``parent_session_id`` (so it sees the current context, ephemeral
-    — nothing written back), exposes tools but is sandboxed so it CANNOT
-    modify ``project_dir``. Returns ``None`` when unsupported (the caller
-    surfaces a "Claude-only" note). Caller owns the lifecycle and must
-    ``stop()`` the fork to release its subprocess + scratch dir.
+    from ``parent_session_id`` (so it sees the current context, ephemeral —
+    nothing written back) and gets tools. ``workspace`` decides write
+    access: when given, the fork runs with that path as its cwd and may edit
+    there (the project directory itself stays read-only); when ``None`` it
+    is sandboxed read-only against the project. Returns ``None`` when
+    unsupported. Caller owns the lifecycle, must ``stop()`` the fork, and
+    owns the workspace's commit/cleanup.
     """
-    del parent_session_id, project_dir, model
+    del parent_session_id, project_dir, model, workspace
     return None
 
   def trailing_note(self, sdk_session_id: str) -> str:

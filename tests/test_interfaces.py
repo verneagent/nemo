@@ -286,6 +286,16 @@ def test_fork_options_disallow_file_mutators_keep_investigative():
   assert "Grep" in opts.allowed_tools
 
 
+def test_fork_options_load_no_settings_sources():
+  """A user-level ``permissions.allow: ["Write"]`` would pre-approve Write,
+  so the call would never reach the fork's path guard (a pre-approved tool
+  is not sent to can_use_tool). The writable fork therefore loads NO
+  settings at all — its confinement must not depend on the user's config."""
+  a = _make_fork_agent()
+  opts = a._build_fork_options("/Users/me/proj", "claude-x")
+  assert opts.setting_sources == []
+
+
 def test_fork_options_sandbox_and_scratch_cwd():
   """The project must NOT be cwd (cwd is sandbox-writable); it lives outside
   the workspace so the sandbox blocks writes to it while reads still work."""

@@ -340,10 +340,12 @@ def try_dispatch(text: str, ctx: AgentContext) -> tuple[bool, str | None]:
       )
     return True, f"__btw__:{question}"
 
-  # /fork <prompt> — open a read-only forked sub-thread (Claude only). Unlike
-  # /btw it is multi-turn and tool-enabled (incl. Bash), but runs sandboxed so
-  # it physically cannot modify the project. Lives in its own Lark sub-thread;
-  # keep replying in the thread to continue it. `/fork close` ends it.
+  # /fork <prompt> — open a WRITABLE branch in a Lark sub-thread (Claude or
+  # Codex). Writes go into its own git worktree snapshot of the current state,
+  # on branch `nemo/fork-<id>`, so it can edit/test without racing the main
+  # conversation. Requires a git repository; a non-git project has no branch
+  # to review or merge, so it is REFUSED and pointed at /consult (the
+  # read-only branch). `/fork close` ends it.
   fork_m = re.match(
     r"^/fork(?:\s+(.+))?$",
     text.strip(),
@@ -355,13 +357,37 @@ def try_dispatch(text: str, ctx: AgentContext) -> tuple[bool, str | None]:
       return True, "__fork_close__"
     if not arg:
       return True, (
-        "Usage: `/fork <prompt>` — open a read-only branch in a Lark "
-        "sub-thread. It shares the current conversation context and has "
-        "tools (including Bash), but is sandboxed so it CANNOT modify "
-        "project files. Multi-turn — just keep replying in the thread. "
-        "`/fork close` ends it. Claude or Codex agent."
+        "Usage: `/fork <prompt>` — open a writable branch in a Lark "
+        "sub-thread. It shares the current conversation context, has tools "
+        "(including Bash), and works in its own git worktree of the project, "
+        "so it can edit and run tests without touching your main workspace. "
+        "Changes stay on branch `nemo/fork-…` when you close it; nothing is "
+        "merged automatically. Requires a git repository — use `/consult` "
+        "for a read-only branch. `/fork close` ends it. Claude or Codex "
+        "agent."
       )
     return True, f"__fork__:{arg}"
+
+  # /consult <prompt> — the read-only branch: same context, same tools, but
+  # it can only READ the project (no edits, sandboxed). Useful for reviewing,
+  # debugging, or a second opinion without giving it write access.
+  consult_m = re.match(
+    r"^/consult(?:\s+(.+))?$",
+    text.strip(),
+    re.IGNORECASE | re.DOTALL,
+  )
+  if consult_m:
+    arg = (consult_m.group(1) or "").strip()
+    if arg.lower() == "close":
+      return True, "__fork_close__"
+    if not arg:
+      return True, (
+        "Usage: `/consult <prompt>` — open a READ-ONLY branch in a Lark "
+        "sub-thread. It shares the current conversation context and has "
+        "tools, but cannot modify project files (sandboxed). Multi-turn — "
+        "keep replying in the thread. `/consult close` ends it. Claude or "
+        "Codex agent.")
+    return True, f"__consult__:{arg}"
 
   # /esc — bare cancels the current turn; with trailing text, cancel then
   # send the text as a new message (case preserved from the original input).
@@ -491,7 +517,8 @@ def try_dispatch(text: str, ctx: AgentContext) -> tuple[bool, str | None]:
       "| `/esc <text>` | Cancel and send `<text>` as the next message |\n"
       "| `/queue <message>` | Queue `<message>` after the current turn; never steer it into a running turn |\n"
       "| `/btw <question>` | Read-only side question; ephemeral, never enters history, doesn't interrupt the turn (Claude only) |\n"
-      "| `/fork <prompt>` | Open a read-only branch in a sub-thread: shares context, has tools (incl. Bash), but sandboxed so it can't modify project files. Multi-turn; `/fork close` to end (Claude/Codex) |\n"
+      "| `/fork <prompt>` | Open a **writable** branch in a sub-thread: shares context, has tools (incl. Bash), and works in its own git worktree of the project — it can edit/test there without touching your main workspace. Changes stay on branch `nemo/fork-…`; nothing is merged automatically. Requires a git repo. Multi-turn; `/fork close` to end (Claude/Codex) |\n"
+      "| `/consult <prompt>` | Open a **read-only** branch in a sub-thread: shares context and tools but cannot modify project files. Multi-turn; `/consult close` to end (Claude/Codex) |\n"
       "| `/ping` | Status check |\n"
       "| `/cost` | Session API cost |\n"
       "| `/usage` | Plan usage limits |\n"
@@ -662,8 +689,90 @@ _NEEDS_SDK = ("__clear__", "__undo_clear__", "__esc__", "__queue__:",
 
 
 def is_fork_close(text: str) -> bool:
-  """True if `text` is the `/fork close` command (sent inside a fork thread)."""
-  return bool(re.match(r"^/fork\s+close\s*$", text.strip(), re.IGNORECASE))
+  """True if `text` closes a branch thread (`/fork close` / `/consult close`)."""
+  return bool(re.match(r"^/(?:fork|consult)\s+close\s*$", text.strip(),
+                       re.IGNORECASE))
+
+
+# Commands that act on the MAIN chat or the daemon itself. Inside a branch
+# thread these must not reach the model as a prompt (it would answer "/model
+# claude-x" as if it were prose) and must not run against the main session
+# either — the branch is a separate agent with its own context.
+_MAIN_ONLY_COMMANDS = frozenset({
+  # undo/undoclear/undo-clear all address the MAIN SDK session id; compact is
+  # the main conversation's context compaction. Left out, they reach the
+  # branch model as prose and get answered instead of refused.
+  "model", "agent", "effort", "clear", "undo", "undoclear", "undo-clear",
+  "compact", "cd", "queue", "btw",
+  "ping", "cost", "usage", "tokens", "version", "pid", "restart", "upgrade",
+  "mention", "name", "norm", "guest", "diag", "session", "exit", "dissolve",
+  "autoapprove", "autoesc",
+  # A branch cannot open another branch.
+  "fork", "consult",
+})
+
+FORK_THREAD_HELP = (
+  "**Branch commands**\n\n"
+  "| Command | Effect |\n"
+  "|---|---|\n"
+  "| `/fork close` (`/consult close`) | End this branch — its work is committed and the branch is reported |\n"
+  "| `/esc` | Stop the running turn |\n"
+  "| `/help` | This help |\n\n"
+  "Everything else you type is a normal prompt to this branch. Main-chat "
+  "commands (`/model`, `/agent`, `/restart`, `/clear`, `/session`, …) don't "
+  "apply here — send them in the main chat.")
+
+
+def fork_thread_command(text: str) -> tuple[str, str] | None:
+  """Classify a slash command typed inside a branch thread.
+
+  Returns ``("close", "")``, ``("esc", follow_up_text)``, ``("help", "")``,
+  ``("refuse", command_name)``, or None when this is not a recognised
+  command (unknown slash text goes to the model as a prompt, as before).
+  """
+  m = re.match(r"^/([A-Za-z][A-Za-z-]*)(?:\s+(.*))?$", text.strip(), re.DOTALL)
+  if not m:
+    return None
+  name = m.group(1).lower()
+  rest = (m.group(2) or "").strip()
+  if name in ("fork", "consult") and rest.lower() == "close":
+    return ("close", "")
+  if name == "esc":
+    return ("esc", rest)
+  if name == "help":
+    return ("help", "")
+  if name in _MAIN_ONLY_COMMANDS:
+    return ("refuse", name)
+  return None
+
+
+def fork_refusal(name: str) -> str:
+  """Why a main-chat command is refused inside a branch thread."""
+  return (
+    f"`/{name}` is a main-chat command — it doesn't apply inside a branch "
+    "thread. Send it in the main chat. Here you can use `/fork close`, "
+    "`/esc` (stop this turn) or `/help`.")
+
+
+def close_outside_branch_text(thread_id: str) -> str:
+  """Answer to a close command that reached the MAIN dispatcher.
+
+  A close normally never gets here: a live branch intercepts it before
+  dispatch. Landing here means the command did not come from a live branch —
+  typed in the main chat, or the branch is already gone (closed earlier, or
+  the daemon restarted). ``thread_id`` cannot tell those apart: topic-mode
+  chats stamp EVERY message with a thread id, so a non-empty one is not
+  evidence of a dead branch (it would tell a top-level `/fork close` in a
+  topic group that "this branch has already ended"). One wording covers both
+  without guessing.
+  """
+  del thread_id
+  return (
+    "No branch is open here, so there is nothing to close. If you meant a "
+    "branch that was open earlier, it has ended (closed, or the daemon "
+    "restarted) and its changes are on a `nemo/fork-…` branch "
+    "(`git branch` lists it). To end a live branch, send `/fork close` "
+    "inside that branch's own thread.")
 
 
 def is_inline_safe(response: str | None) -> bool:

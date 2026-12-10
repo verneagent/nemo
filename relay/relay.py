@@ -610,13 +610,23 @@ async def _handle_card_action(event: dict) -> tuple[int, dict]:
     # daemon PATCHes the picker to a locked confirmation — same multi-step
     # ownership as the model picker, so suppress the generic "Selected:"
     # flash here.
+    # ``fork_merge:`` / ``fork_drop:`` are the /fork close card's buttons: the
+    # daemon PATCHes that card to the merge/discard result, so the relay must
+    # not replace it with a "Confirmed" card. Their action value is a base64
+    # token carrying the project path and branch, so it is also never echoed
+    # into the toast.
     BOT_OWNED_CARD_PREFIXES = (
       "askq:", "model_switch:", "model_picker_submit",
-      "session_recall:",
+      "session_recall:", "fork_merge:", "fork_drop:",
     )
     if action_text.startswith(BOT_OWNED_CARD_PREFIXES):
+        content = f"{toast_verb}: {action_text}"
+        if action_text.startswith("fork_merge:"):
+            content = "正在合并分支…"
+        elif action_text.startswith("fork_drop:"):
+            content = "正在删除分支…"
         return 200, {
-            "toast": {"type": toast_type, "content": f"{toast_verb}: {action_text}"},
+            "toast": {"type": toast_type, "content": content},
         }
 
     title = value.get("title", "Confirmed")

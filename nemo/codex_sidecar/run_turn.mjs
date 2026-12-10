@@ -14,6 +14,7 @@ function parseArgs(rawArgs) {
     resume: "",
     effort: "",
     sandbox: "",
+    addDirs: [],
   };
   for (let i = 0; i < rawArgs.length; i += 1) {
     const arg = rawArgs[i];
@@ -35,6 +36,9 @@ function parseArgs(rawArgs) {
         throw new Error(`invalid --sandbox value: ${value}`);
       }
       options.sandbox = value;
+    } else if (arg === "--add-dir") {
+      const value = rawArgs[++i] ?? "";
+      if (value) options.addDirs.push(value);
     } else {
       throw new Error(`unknown arg: ${arg}`);
     }
@@ -82,8 +86,10 @@ async function main() {
     modelReasoningEffort: options.effort || undefined,
     skipGitRepoCheck: true,
     // Default full-access for normal turns; /fork passes --sandbox read-only
-    // so a forked branch physically cannot modify the project.
+    // (read-only branch) or workspace-write plus --add-dir for the repo's
+    // shared git metadata (writable branch, confined to its own workspace).
     sandboxMode: options.sandbox || "danger-full-access",
+    additionalDirectories: options.addDirs.length ? options.addDirs : undefined,
     approvalPolicy: "never",
   };
   await streamToStdout(

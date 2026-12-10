@@ -749,3 +749,42 @@ def test_codex_trailing_note_stays_quiet_below_warning_threshold():
   }
 
   assert agent.trailing_note("sess-x") == ""
+
+
+def test_codex_writable_fork_runs_in_its_workspace(tmp_path):
+  """A writable fork's cwd is its isolated snapshot, never the project, and
+  the sandbox is workspace-write with only the git metadata added."""
+  from nemo.coding_agent import ForkWorkspaceSpec
+
+  project = str(tmp_path / "proj")
+  ws = str(tmp_path / "ws")
+  git_dir = str(tmp_path / "proj" / ".git")
+  agent = CodexCodingAgent(
+    {}, "", None, None, read_only=True,
+    workspace=ForkWorkspaceSpec(
+      path=ws, branch="nemo/fork-x", add_dirs=(git_dir,)))
+  agent._project_dir = project
+  agent._model = "m"
+
+  cmd = agent._build_command()
+
+  assert cmd[cmd.index("--cwd") + 1] == ws
+  assert cmd[cmd.index("--sandbox") + 1] == "workspace-write"
+  assert cmd[cmd.index("--add-dir") + 1] == git_dir
+  # The prompt tells the model where it may write and where it may only read.
+  prompt = agent._prepare_prompt("go")
+  assert ws in prompt and project in prompt and "READ-ONLY" in prompt
+
+
+def test_control_codex_fork_without_a_workspace_stays_read_only(tmp_path):
+  """Control for the test above: the flags follow the workspace, so dropping
+  it restores the read-only sandbox."""
+  agent = CodexCodingAgent({}, "", None, None, read_only=True)
+  agent._project_dir = str(tmp_path / "proj")
+  agent._model = "m"
+
+  cmd = agent._build_command()
+
+  assert cmd[cmd.index("--cwd") + 1] == str(tmp_path / "proj")
+  assert cmd[cmd.index("--sandbox") + 1] == "read-only"
+  assert "--add-dir" not in cmd

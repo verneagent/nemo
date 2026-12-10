@@ -821,11 +821,20 @@ def start_nemo(chat_id: str, verbose: bool = False,
                permission_mode: str = "bypassPermissions",
                agent: str = "claude",
                model: str = "",
-               extra_env: dict[str, str] | None = None) -> int:
-  """Start a nemo process. Returns PID."""
+               extra_env: dict[str, str] | None = None,
+               project_dir: str = "") -> int:
+  """Start a nemo process. Returns PID.
+
+  ``project_dir`` overrides the daemon's project (cwd is always the repo so
+  ``python -m nemo`` resolves). A phase that MUTATES the project — e.g. the
+  /fork merge button — must pass a throwaway project so the live repo is
+  never touched.
+  """
   cmd = [sys.executable, "-m", "nemo", "--chat-id", chat_id,
          "--permission-mode", permission_mode,
          "--agent", agent]
+  if project_dir:
+    cmd.extend(["--project-dir", project_dir])
   if model:
     cmd.extend(["--model", model])
   if verbose:
@@ -2778,15 +2787,21 @@ def _inject_local_webhook(relay_url: str, vtok: str, message: dict) -> None:
 
 
 def _inject_local_card_action(relay_url: str, vtok: str, chat_id: str,
-                              action: str) -> None:
-  """POST a card.action.trigger (button click) to a (local) relay /webhook."""
+                              action: str, card_message_id: str = "") -> None:
+  """POST a card.action.trigger (button click) to a (local) relay /webhook.
+
+  ``card_message_id`` mirrors Lark's ``context.open_message_id`` — the id of
+  the card that fired the click. Handlers that PATCH that card (the /fork
+  close card's Merge/Discard) key on it, so it must be a REAL card id.
+  """
   payload = {
     "header": {"token": vtok, "event_type": "card.action.trigger",
                "event_id": f"evt_act_{int(time.time()*1000)}"},
     "event": {
       "operator": {"open_id": OPERATOR_OPEN_ID},
       "action": {"value": {"action": action, "chat_id": chat_id}},
-      "context": {"open_chat_id": chat_id},
+      "context": {"open_chat_id": chat_id,
+                  "open_message_id": card_message_id},
     },
   }
   req = urllib.request.Request(
@@ -2796,16 +2811,28 @@ def _inject_local_card_action(relay_url: str, vtok: str, chat_id: str,
 
 
 def run_fork_tests(chat_id: str, result: "E2EResult", agent: str = "claude",
-                   verbose: bool = False) -> str:
+                   verbose: bool = False, model: str = "") -> str:
   """Phase 13: /fork live round-trip through a LOCAL relay.
 
   Validates the full stack with our thread_id forwarding fix in the loop:
-  /fork opens a REAL Lark sub-thread (tenant-token send), the read-only fork
-  runs a turn, a follow-up injected with the Lark-assigned thread_id routes
-  back to that fork (the round-trip the remote relay can't do yet), and
-  /fork close tears it down. Manages its own relay + daemon + temp chat.
+  /fork opens a REAL Lark sub-thread (tenant-token send), the writable fork
+  writes a file in its OWN git worktree, a follow-up injected with the
+  Lark-assigned thread_id routes back to that fork (the round-trip the remote
+  relay can't do yet), /fork close keeps the branch, and the close card's
+  Merge / Discard buttons are clicked over the relay and proven on disk.
+  Manages its own relay + daemon + temp chat + throwaway git project — the
+  merge MUST NOT touch the live repo, so the daemon runs against a temp one.
   """
   print(f"{Colors.BOLD}Phase 13: /fork (local-relay round-trip){Colors.RESET}")
+  fork_proj = tempfile.mkdtemp(prefix="nemo_fork_proj_")
+  subprocess.run(["git", "init", "-q", fork_proj], check=False)
+  with open(os.path.join(fork_proj, "app.py"), "w", encoding="utf-8") as f:
+    f.write("print('base')\n")
+  subprocess.run(["git", "-C", fork_proj, "-c", "user.name=t", "-c",
+                  "user.email=t@t", "add", "-A"], check=False)
+  subprocess.run(["git", "-C", fork_proj, "-c", "user.name=t", "-c",
+                  "user.email=t@t", "commit", "-qm", "init"], check=False)
+  print(f"  throwaway fork project: {fork_proj}")
   port = 19877
   stop_relay, vtok, akey = _start_local_relay(port)
   relay_url = f"http://127.0.0.1:{port}"
@@ -2824,7 +2851,8 @@ def run_fork_tests(chat_id: str, result: "E2EResult", agent: str = "claude",
         return ""
       created = True
     print(f"  Starting nemo against local relay {relay_url}...")
-    pid = start_nemo(chat_id, verbose=verbose, agent=agent)
+    pid = start_nemo(chat_id, verbose=verbose, agent=agent, model=model,
+                     project_dir=fork_proj)
     if not wait_for_ready(pid, timeout=40, agent=agent):
       result.fail("T100 daemon ready", "no SDK connection in 40s")
       LogAnalyzer(pid).dump_tail(20, "fork-start")
@@ -2843,21 +2871,33 @@ def run_fork_tests(chat_id: str, result: "E2EResult", agent: str = "claude",
       result.fail("T100 anchor", f"no real start-card id to anchor on ({anchor_id!r})")
       return chat_id
 
-    # T101: /fork opens a real Lark sub-thread (capture the assigned id).
+    # T101: /fork opens a real Lark sub-thread (capture the assigned id, the
+    # worktree the branch runs in, and the branch itself). The first turn
+    # writes a file so the close card has a surviving branch to act on.
     print("  [T101] /fork opens a sub-thread...")
     m = log.mark()
     ts = str(int(time.time() * 1000))
     _inject_local_webhook(relay_url, vtok, {
       "chat_id": chat_id, "message_type": "text",
       "content": json.dumps(
-        {"text": "/fork Reply with exactly the word READY and nothing else."}),
+        {"text": "/fork Create a file named e2e_fork_probe.txt in the "
+                 "current directory containing exactly the line: hello from "
+                 "fork. Then stop — do not touch any other file."}),
       "create_time": ts, "message_id": anchor_id})
     if not log.wait_for_since(r"fork opened: thread=", m, timeout=90):
       result.fail("T101 /fork opens thread", "no 'fork opened' in daemon log")
       log.dump_tail(30, "T101")
       return chat_id
-    tm = re.search(r"fork opened: thread=(\S+)", log.read_since(m))
+    opened = log.read_since(m)
+    tm = re.search(r"fork opened: thread=(\S+) root=(\S+) workspace=(\S+) "
+                   r"branch=(\S+)", opened)
     thread_id = tm.group(1) if tm else ""
+    fork_ws = tm.group(3) if tm else ""
+    fork_branch = tm.group(4) if tm else ""
+    if fork_ws in ("", "None"):
+      result.fail("T101 /fork opens thread",
+                  "no writable worktree — /fork needs a git project")
+      return chat_id
     if not thread_id.startswith("omt_"):
       result.fail("T101 /fork opens thread",
                   f"no real Lark thread_id (got {thread_id!r})")
@@ -2889,6 +2929,26 @@ def run_fork_tests(chat_id: str, result: "E2EResult", agent: str = "claude",
                   "no 'fork route' — thread_id not forwarded or not routed")
       log.dump_tail(30, "T103")
 
+    # T106: the writable fork actually wrote a file — in ITS OWN worktree,
+    # never the project.
+    print("  [T106] fork writes inside its isolated worktree...")
+    probe = os.path.join(fork_ws, "e2e_fork_probe.txt")
+    probe_deadline = time.time() + 180
+    while time.time() < probe_deadline and not os.path.exists(probe):
+      time.sleep(2)
+    if os.path.exists(probe):
+      time.sleep(3)  # let the turn settle before close stops the agent
+      result.ok("T106 fork writes in its worktree", probe)
+    else:
+      result.fail("T106 fork writes in its worktree",
+                  f"{probe} never appeared (branch={fork_branch})")
+      log.dump_tail(30, "T106")
+    if os.path.exists(os.path.join(fork_proj, "e2e_fork_probe.txt")):
+      result.fail("T106 project untouched",
+                  "the fork's file leaked into the live project")
+    else:
+      result.ok("T106 project untouched", "project has no probe file")
+
     # T105: fork-scoped Stop button — a fork_stop:<thread_id> card action
     # routes to ForkManager.interrupt for THIS fork (relay card-action path).
     print("  [T105] fork-scoped stop routes to interrupt...")
@@ -2917,12 +2977,72 @@ def run_fork_tests(chat_id: str, result: "E2EResult", agent: str = "claude",
     else:
       result.fail("T104 /fork close", "no 'fork closed' in log")
       log.dump_tail(20, "T104")
+    closed = log.read_since(m3)
+    cm = re.search(r"fork closed: thread=\S+ branch=(\S*) card=(\S+)", closed)
+    close_branch = cm.group(1) if cm else ""
+    close_card = cm.group(2) if cm else ""
+
+    # T107: the close card's Merge button — a fork_merge:<token> click over
+    # the relay must land the branch in the project's current checkout. The
+    # click carries the REAL close-card id, so the card is frozen (not
+    # duplicated) and the token carries project+branch (the session is gone).
+    print("  [T107] close card's Merge button merges the branch...")
+    if not close_branch or not close_card:
+      result.fail("T107 merge button",
+                  f"no branch/close-card to act on "
+                  f"(branch={close_branch!r} card={close_card!r})")
+    else:
+      from nemo.fork import encode_branch_action
+      m_merge = log.mark()
+      _inject_local_card_action(
+        relay_url, vtok, chat_id,
+        encode_branch_action("fork_merge", fork_proj, close_branch),
+        card_message_id=close_card)
+      if log.wait_for_since(
+          r"fork merged: branch=" + re.escape(close_branch), m_merge,
+          timeout=30):
+        result.ok("T107 merge button", f"merged {close_branch}")
+      else:
+        result.fail("T107 merge button", "no 'fork merged' in log")
+        log.dump_tail(30, "T107")
+      merged = os.path.join(fork_proj, "e2e_fork_probe.txt")
+      if os.path.exists(merged):
+        with open(merged, encoding="utf-8") as f:
+          body = f.read()
+        (result.ok if "hello from fork" in body else result.fail)(
+          "T107 merge lands the work", repr(body[:40]))
+      else:
+        result.fail("T107 merge lands the work", "probe file not in project")
+
+      # T108: the Discard HANDLER, injected directly. The merge froze the
+      # close card (deleting a merged branch does not undo the merge), so the
+      # button is deliberately gone from the UI; the action is still live and
+      # must reach git for real, which is what this phase proves.
+      print("  [T108] Discard handler (injected) deletes the branch...")
+      m_drop = log.mark()
+      _inject_local_card_action(
+        relay_url, vtok, chat_id,
+        encode_branch_action("fork_drop", fork_proj, close_branch),
+        card_message_id=close_card)
+      if log.wait_for_since(
+          r"fork dropped: branch=" + re.escape(close_branch), m_drop,
+          timeout=30):
+        result.ok("T108 discard button", f"deleted {close_branch}")
+      else:
+        result.fail("T108 discard button", "no 'fork dropped' in log")
+        log.dump_tail(30, "T108")
+      listed = subprocess.run(
+        ["git", "-C", fork_proj, "branch", "--list", close_branch],
+        capture_output=True, text=True).stdout
+      (result.ok if not listed.strip() else result.fail)(
+        "T108 branch is gone", listed.strip() or "no such branch")
     print()
     return chat_id
   finally:
     if pid:
       kill_nemo(pid)
     stop_relay()
+    shutil.rmtree(fork_proj, ignore_errors=True)
     if prev_url is None:
       os.environ.pop("NEMO_RELAY_URL", None)
     else:
@@ -4009,7 +4129,7 @@ def main():
   if args.fork:
     print()
     used_chat = run_fork_tests(chat_id, result, agent=args.agent,
-                               verbose=args.verbose)
+                               verbose=args.verbose, model=args.model)
     # run_fork_tests dissolves its own temp chat; don't double-dissolve.
     print()
     ok = result.summary()
