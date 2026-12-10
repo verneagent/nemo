@@ -471,6 +471,13 @@ class CodexCodingAgent(CodingAgent):
     self._model = model
     self._session_id = resume
     self._cum_usage = _read_codex_cumulative(resume) if resume else {}
+    # A fork's directives ride the FIRST turn of a thread (Codex has no
+    # system-prompt field, and later turns inherit them via thread context).
+    # `/clear` in a branch starts a NEW thread (resume=""), which inherits
+    # nothing — re-arm them, or the fresh thread never learns it runs in an
+    # isolated workspace and must never touch the project.
+    if self._read_only and not resume:
+      self._fork_note_pending = True
 
   def supports_fork(self) -> bool:
     return True

@@ -2968,6 +2968,30 @@ def run_fork_tests(chat_id: str, result: "E2EResult", agent: str = "claude",
         result.fail("T109 branch clear", "the MAIN session was cleared")
       else:
         result.ok("T109 branch clear", "branch reset, main session untouched")
+      # The branch must still run turns afterwards — on Codex a clear starts
+      # a NEW thread, so this is the proof that nothing was left pointing at
+      # the discarded one.
+      m_after = log.mark()
+      ts_after = str(int(time.time() * 1000))
+      _inject_local_webhook(relay_url, vtok, {
+        "chat_id": chat_id, "message_type": "text",
+        "content": json.dumps({"text": "Reply with the word AFTER only."}),
+        "create_time": ts_after, "message_id": f"fork_after_{ts_after}",
+        "thread_id": thread_id})
+      if log.wait_for_since(
+          r"fork turn start: thread=" + re.escape(thread_id),
+          m_after, timeout=60):
+        chunk = log.read_since(m_after)
+        if "fork turn failed" in chunk:
+          result.fail("T109 branch usable after clear",
+                      "the turn after /clear failed")
+          log.dump_tail(20, "T109 after")
+        else:
+          result.ok("T109 branch usable after clear", "next turn ran")
+      else:
+        result.fail("T109 branch usable after clear",
+                    "no turn started after the clear")
+        log.dump_tail(30, "T109 after")
     else:
       result.fail("T109 branch clear",
                   "no 'fork cleared' — /clear not routed to the branch")

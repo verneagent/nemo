@@ -788,3 +788,22 @@ def test_control_codex_fork_without_a_workspace_stays_read_only(tmp_path):
   assert cmd[cmd.index("--cwd") + 1] == str(tmp_path / "proj")
   assert cmd[cmd.index("--sandbox") + 1] == "read-only"
   assert "--add-dir" not in cmd
+
+
+def test_a_cleared_codex_fork_gets_its_isolation_directive_again():
+  """A fork's directives ride the FIRST turn of a Codex thread. `/clear` in a
+  branch resets with resume="" — a brand-new thread that inherits nothing —
+  so reset must re-arm them, or the fresh thread never learns it runs in an
+  isolated workspace and must never touch the project."""
+  agent = CodexCodingAgent({}, "oc_1", _DummyDB(), _DummyChannel(),
+                           read_only=True)
+  first = agent._prepare_prompt("hi")
+  assert "FORK MODE — read-only branch" in first
+  # Later turns of the SAME thread carry the directive via thread context,
+  # so it is (correctly) not re-injected.
+  agent._session_id = "sess-1"
+  assert "FORK MODE" not in agent._prepare_prompt("next")
+
+  asyncio.run(agent.reset("/proj", "m", resume=""))
+  again = agent._prepare_prompt("after clear")
+  assert "FORK MODE — read-only branch" in again
