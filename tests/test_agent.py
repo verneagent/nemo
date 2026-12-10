@@ -947,6 +947,7 @@ def test_commands_inside_a_branch_thread_act_on_the_branch(tmp_path):
       self.noticed = []
       self.routed = []
       self.interrupted = []
+      self.cleared = []
 
     def get(self, thread_id):
       return object() if thread_id == "omt_live" else None
@@ -974,6 +975,12 @@ def test_commands_inside_a_branch_thread_act_on_the_branch(tmp_path):
     async def close(self, _thread_id):
       return False
 
+    async def clear(self, thread_id):
+      # `/clear` in a branch is the BRANCH's clear: routed here, never the
+      # main session's __clear__.
+      self.cleared.append(thread_id)
+      return True
+
     async def shutdown(self):
       pass
 
@@ -989,12 +996,16 @@ def test_commands_inside_a_branch_thread_act_on_the_branch(tmp_path):
                     thread_id="omt_live", msg_type="text",
                     text="/esc try the other file", create_time="2"),
     IncomingMessage(event_type="im.message.receive_v1", chat_id="oc_test",
+                    sender_id="ou_user", message_id="om_clear",
+                    thread_id="omt_live", msg_type="text",
+                    text="/clear", create_time="3"),
+    IncomingMessage(event_type="im.message.receive_v1", chat_id="oc_test",
                     sender_id="ou_user", message_id="om_c",
                     thread_id="omt_live", msg_type="text",
-                    text="now run the tests", create_time="3"),
+                    text="now run the tests", create_time="4"),
     IncomingMessage(event_type="im.message.receive_v1", chat_id="oc_test",
                     sender_id="ou_user", message_id="om_exit", msg_type="text",
-                    text="/exit", create_time="4"),
+                    text="/exit", create_time="5"),
   ]
 
   class _BranchChannel(_QueuedChannel):
@@ -1030,6 +1041,8 @@ def test_commands_inside_a_branch_thread_act_on_the_branch(tmp_path):
   assert spy.interrupted == ["omt_live"]
   assert spy.routed == [("omt_live", "try the other file"),
                         ("omt_live", "now run the tests")]
+  # `/clear` acts on the branch, not on the main daemon session.
+  assert spy.cleared == ["omt_live"]
 
 
 def test_close_in_a_dead_branch_thread_says_it_already_ended(tmp_path):

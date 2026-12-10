@@ -728,7 +728,7 @@ _MAIN_ONLY_COMMANDS = frozenset({
   # undo/undoclear/undo-clear all address the MAIN SDK session id; compact is
   # the main conversation's context compaction. Left out, they reach the
   # branch model as prose and get answered instead of refused.
-  "model", "agent", "effort", "clear", "undo", "undoclear", "undo-clear",
+  "model", "agent", "effort", "undo", "undoclear", "undo-clear",
   "compact", "cd", "queue", "btw",
   "ping", "cost", "usage", "tokens", "version", "pid", "restart", "upgrade",
   "mention", "name", "norm", "guest", "diag", "session", "exit", "dissolve",
@@ -738,8 +738,9 @@ _MAIN_ONLY_COMMANDS = frozenset({
 })
 
 # Commands a branch thread accepts (everything else in _MAIN_ONLY_COMMANDS is
-# refused there; see fork_thread_command).
-_BRANCH_ALLOWED = frozenset({"esc", "help"})
+# refused there; see fork_thread_command). /clear is not main-only: the branch
+# handles it as "forget THIS branch's conversation", never the main session.
+_BRANCH_ALLOWED = frozenset({"esc", "help", "clear"})
 
 
 def branch_usage(cmd: str) -> str:
@@ -765,20 +766,22 @@ FORK_THREAD_HELP = (
   "| Command | Effect |\n"
   "|---|---|\n"
   "| `/fork close` (`/consult close`) | End this branch — its work is committed and the branch is reported |\n"
+  "| `/clear` | Forget THIS branch's conversation (same workspace, same branch; the main chat is untouched) |\n"
   "| `/esc` | Stop the running turn |\n"
   "| `/help` | This help |\n\n"
   "Anything else is a normal prompt to this branch — except main-chat "
-  "commands (`/model`, `/agent`, `/restart`, `/clear`, `/session`, …), which "
-  "are refused here; send those in the main chat. The main `/help` marks "
-  "every command with ✅/❌ for branch use.")
+  "commands (`/model`, `/agent`, `/restart`, `/session`, …), which are "
+  "refused here; send those in the main chat. The main `/help` marks every "
+  "command with ✅/❌ for branch use.")
 
 
 def fork_thread_command(text: str) -> tuple[str, str] | None:
   """Classify a slash command typed inside a branch thread.
 
   Returns ``("close", "")``, ``("esc", follow_up_text)``, ``("help", "")``,
-  ``("refuse", command_name)``, or None when this is not a recognised
-  command (unknown slash text goes to the model as a prompt, as before).
+  ``("clear", "")``, ``("refuse", command_name)``, or None when this is not
+  a recognised command (unknown slash text goes to the model as a prompt,
+  as before).
   """
   m = re.match(r"^/([A-Za-z][A-Za-z-]*)(?:\s+(.*))?$", text.strip(), re.DOTALL)
   if not m:
@@ -791,6 +794,8 @@ def fork_thread_command(text: str) -> tuple[str, str] | None:
     return ("esc", rest)
   if name == "help":
     return ("help", "")
+  if name == "clear":
+    return ("clear", "")
   if name in _MAIN_ONLY_COMMANDS:
     return ("refuse", name)
   return None
@@ -801,7 +806,8 @@ def fork_refusal(name: str) -> str:
   return (
     f"`/{name}` is a main-chat command — it doesn't apply inside a branch "
     "thread. Send it in the main chat. Here you can use `/fork close`, "
-    "`/esc` (stop this turn) or `/help`.")
+    "`/clear` (forget this branch's conversation), `/esc` (stop this turn) "
+    "or `/help`.")
 
 
 def close_outside_branch_text(thread_id: str) -> str:

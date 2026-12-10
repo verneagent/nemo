@@ -2638,7 +2638,8 @@ async def main_loop(
   def _route_fork_message(msg: IncomingMessage) -> bool:
     """If `msg` lands in a live fork's sub-thread, act on it there and return
     True (concurrent with the main conversation). `/fork close` closes it;
-    `/esc` stops its running turn; `/help` lists what works here; every other
+    `/esc` stops its running turn; `/clear` resets THIS branch's conversation
+    (never the main session); `/help` lists what works here; every other
     MAIN-chat command is refused with a pointer to the main chat — it would
     otherwise be sent to the branch model as prose. Branch messages never
     enter main-chat history and bypass the @mention requirement (being in the
@@ -2668,6 +2669,11 @@ async def main_loop(
         elif action == "help":
           _spawn_fork(
             fork_mgr.notice(msg.thread_id, commands.FORK_THREAD_HELP))
+        elif action == "clear":
+          # `clear` here means "forget THIS branch" — never the main session.
+          # The manager waits for a running turn to finish instead of
+          # interrupting it, so this must not block the main loop.
+          _spawn_fork(fork_mgr.clear(msg.thread_id))
         else:  # refuse
           _spawn_fork(
             fork_mgr.notice(msg.thread_id, commands.fork_refusal(arg)))

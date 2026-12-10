@@ -2949,6 +2949,30 @@ def run_fork_tests(chat_id: str, result: "E2EResult", agent: str = "claude",
     else:
       result.ok("T106 project untouched", "project has no probe file")
 
+    # T109: /clear inside the thread resets the BRANCH, never the main
+    # session. Proves the overlap: the daemon has a main `_sdk_session_id`
+    # too, and a branch clear must not go through the main __clear__ path
+    # (whose marker line is "Session cleared card sent").
+    print("  [T109] /clear resets this branch, not the main session...")
+    m_clr = log.mark()
+    ts_clr = str(int(time.time() * 1000))
+    _inject_local_webhook(relay_url, vtok, {
+      "chat_id": chat_id, "message_type": "text",
+      "content": json.dumps({"text": "/clear"}),
+      "create_time": ts_clr, "message_id": f"fork_clear_{ts_clr}",
+      "thread_id": thread_id})
+    if log.wait_for_since(
+        r"fork cleared: thread=" + re.escape(thread_id), m_clr, timeout=60):
+      cleared = log.read_since(m_clr)
+      if "Session cleared card sent" in cleared:
+        result.fail("T109 branch clear", "the MAIN session was cleared")
+      else:
+        result.ok("T109 branch clear", "branch reset, main session untouched")
+    else:
+      result.fail("T109 branch clear",
+                  "no 'fork cleared' — /clear not routed to the branch")
+      log.dump_tail(30, "T109")
+
     # T105: fork-scoped Stop button — a fork_stop:<thread_id> card action
     # routes to ForkManager.interrupt for THIS fork (relay card-action path).
     print("  [T105] fork-scoped stop routes to interrupt...")

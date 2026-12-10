@@ -98,6 +98,10 @@ class ForkSession:
   prompt0: str              # the opening prompt (for the root card)
   fork_id: str = ""
   workspace: "fork_workspace.ForkWorkspace | None" = None
+  # What the branch agent was started with — `/clear` reconnects it with the
+  # same project/model and no session id (a blank transcript).
+  project_dir: str = ""
+  model: str = ""
   # True for /fork (writable worktree), False for /consult (read-only).
   writable: bool = True
   lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -364,7 +368,8 @@ class ForkManager:
     sess = ForkSession(
       agent=fork_agent, root_msg_id=root_id, thread_id=thread_id,
       chat_id=self._chat_id, prompt0=prompt, fork_id=fork_id,
-      workspace=workspace, writable=writable)
+      workspace=workspace, writable=writable,
+      project_dir=project_dir, model=model)
     self._forks[thread_id] = sess
     # Full ids (not truncated): correlating the Lark-assigned thread_id across
     # the open → follow-up → close round-trip needs the exact value.
@@ -460,6 +465,45 @@ class ForkManager:
       await sess.agent.interrupt()
     except Exception as e:
       log.warning("fork interrupt failed: %s", e)
+    return True
+
+  async def clear(self, thread_id: str) -> bool:
+    """Forget this branch's conversation, keeping its workspace and branch.
+
+    `/clear` in the main chat drops the MAIN SDK session. In a branch the
+    only sensible meaning is "reset THIS branch", so it reconnects that
+    branch's own agent with no session id: a blank transcript, the same
+    worktree, the same branch (files on disk are independent of the
+    transcript). Turns are serialized by ``sess.lock``, so a clear typed
+    while a turn runs waits for it to finish — the main chat defers
+    `/clear` the same way — instead of ripping the client out from under an
+    in-flight answer.
+    """
+    sess = self._forks.get(thread_id)
+    if sess is None:
+      return False
+    if sess.lock.locked():
+      # Say it landed after the turn, so it doesn't look ignored for minutes.
+      await self.notice(
+        thread_id,
+        "🧹 Clearing this branch's context once the current turn finishes…")
+    async with sess.lock:
+      # close() pops the session BEFORE waiting for this lock, so a branch
+      # closed while we queued is gone — never reset a stopped agent, and
+      # never reconnect a client its owner has already torn down.
+      if self._forks.get(thread_id) is not sess:
+        return False
+      try:
+        await sess.agent.reset(sess.project_dir, sess.model, resume="")
+      except Exception as e:
+        log.warning("fork clear failed: thread=%s: %s", thread_id, e)
+        await self.notice(thread_id, f"⚠️ Could not clear this branch: {e}")
+        return False
+    log.info("fork cleared: thread=%s", thread_id)
+    await self.notice(
+      thread_id,
+      "🧹 Branch context cleared — same workspace and branch, fresh "
+      "conversation. The main chat is untouched.")
     return True
 
   def _spawn_turn(self, sess: ForkSession, prompt: str) -> None:

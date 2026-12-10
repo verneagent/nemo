@@ -197,10 +197,12 @@ def test_fork_thread_command_classification():
   assert fork_thread_command("/esc now try the other file") == (
     "esc", "now try the other file")
   assert fork_thread_command("/help") == ("help", "")
-  # Main-chat commands are refused by name...
+  # `/clear` is honoured here — it resets THIS branch, not the main session.
+  assert fork_thread_command("/clear") == ("clear", "")
+  # Other main-chat commands are refused by name...
   assert fork_thread_command("/model claude-opus-4-6") == ("refuse", "model")
   assert fork_thread_command("/restart") == ("refuse", "restart")
-  assert fork_thread_command("/clear") == ("refuse", "clear")
+  assert fork_thread_command("/compact") == ("refuse", "compact")
   # ...including opening a branch from a branch.
   assert fork_thread_command("/fork fix it") == ("refuse", "fork")
   # Plain prose and unknown slash text are prompts, not commands.
@@ -212,7 +214,7 @@ def test_fork_refusal_names_what_does_work():
   from nemo.commands import fork_refusal
   msg = fork_refusal("model")
   assert "`/model`" in msg and "main chat" in msg
-  assert "/fork close" in msg and "/esc" in msg
+  assert "/fork close" in msg and "/esc" in msg and "/clear" in msg
 
 
 def test_close_outside_a_branch_never_claims_the_branch_already_ended():
@@ -649,6 +651,7 @@ def test_help_marks_which_commands_a_branch_thread_accepts():
   cells = _help_branch_cells(resp)
   assert cells["esc"] == "✅"
   assert cells["help"] == "✅"
+  assert cells["clear"] == "✅"
   assert cells["model"] == "❌"
   assert cells["session"] == "❌"
   assert cells["fork"] == "✅ `/fork close`"
@@ -668,7 +671,7 @@ def test_help_branch_cells_agree_with_the_branch_router():
       assert fork_thread_command(f"/{name}") == ("refuse", name)
       continue
     routed = fork_thread_command(f"/{name}")
-    if routed is None or routed[0] in ("esc", "help"):
+    if routed is None or routed[0] in ("esc", "help", "clear"):
       assert cell == "✅", f"{name} is accepted but marked {cell}"
     else:
       assert routed == ("refuse", name), name
@@ -1041,7 +1044,11 @@ def test_usage_forwards_for_claude_cli_else_static():
 def test_every_session_affecting_main_command_is_refused_in_a_branch():
   """`/compact`, `/undo` and `/undoclear` act on the MAIN session id; left
   out of the refusal list they reach the branch model as prose and get
-  answered with no effect (the failure the list exists to prevent)."""
+  answered with no effect (the failure the list exists to prevent).
+  `/clear` is the deliberate exception: the branch implements it against its
+  OWN session (see test_fork_thread_command_classification), so it must not
+  be refused — but it must never fall through to plain prose either."""
   from nemo.commands import fork_thread_command
-  for name in ("compact", "undo", "undoclear", "undo-clear", "clear"):
+  for name in ("compact", "undo", "undoclear", "undo-clear"):
     assert fork_thread_command(f"/{name}") == ("refuse", name)
+  assert fork_thread_command("/clear") == ("clear", "")

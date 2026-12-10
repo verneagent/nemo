@@ -19,6 +19,7 @@ class _FakeForkAgent:
     self.turns = []
     self.stopped = False
     self.reply_anchor = None
+    self.resets = []
 
   async def bind_reply_anchor(self, anchor_msg_id):
     self.reply_anchor = anchor_msg_id
@@ -34,6 +35,9 @@ class _FakeForkAgent:
       on_event(DoneEvent(cost=0.0, usage={}, session_id="fsid"))
     await asyncio.to_thread(_emit)
     return 0.0, {}
+
+  async def reset(self, project_dir, model, resume=""):
+    self.resets.append((project_dir, model, resume))
 
   async def stop(self):
     self.stopped = True
@@ -643,3 +647,148 @@ def test_an_interrupt_pinned_to_an_ended_turn_never_kills_the_follow_up(
   assert dropped is False, "a pinned interrupt for an ended turn must be dropped"
   assert stopped is True
   assert interrupts == 1, "only the unpinned stop reached the agent"
+
+
+def test_clear_forgets_this_branch_only(tmp_path):
+  """`/clear` in a branch resets THAT branch's conversation: its agent
+  reconnects with no session id, while the branch itself (workspace, branch,
+  main chat) is untouched."""
+  async def _run():
+    ch = _ThreadChannel()
+    main = _FakeMainAgent()
+    mgr = _mgr(ch, [], tmp_path)
+    proj = _proj(tmp_path)
+    await mgr.open(main_agent=main, anchor_msg_id="om_f", parent_sid="p",
+                   project_dir=proj, model="m", prompt="go")
+    await asyncio.gather(*list(mgr._tasks))
+    agent = main.fork_agents[0]
+
+    assert await mgr.clear("omt_1") is True
+    assert agent.resets == [(proj, "m", "")]
+    # Still a live branch, and still remembers where it runs.
+    sess = mgr.get("omt_1")
+    assert sess is not None and sess.project_dir == proj and sess.model == "m"
+    # An unknown thread is a no-op, not an error.
+    assert await mgr.clear("omt_nope") is False
+
+    text = " ".join(str(c) for _a, c in ch.thread_cards)
+    assert "Branch context cleared" in text
+  asyncio.run(_run())
+
+
+def test_clear_waits_for_the_running_turn_instead_of_killing_it(tmp_path):
+  """The main chat DEFERS `/clear` until the turn ends; a branch does the
+  same by waiting on its per-branch lock. Resetting mid-turn would rip the
+  client out from under an in-flight answer."""
+  async def _run():
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class _Blocking:
+      def __init__(self):
+        self.resets = []
+        self.interrupted = False
+
+      async def run_turn(self, prompt, on_event):
+        def e1():
+          on_event(ProgressEvent(kind="tool", summary="Read foo.py", first=True))
+        await asyncio.to_thread(e1)
+        started.set()
+        await release.wait()
+
+        def e2():
+          on_event(DoneEvent(cost=0.0, usage={}, session_id="fsid"))
+        await asyncio.to_thread(e2)
+        return 0.0, {}
+
+      async def bind_reply_anchor(self, _anchor):
+        pass
+
+      async def interrupt(self):
+        self.interrupted = True
+        release.set()
+
+      async def stop(self):
+        pass
+
+      async def reset(self, project_dir, model, resume=""):
+        self.resets.append((project_dir, model, resume))
+
+    agent = _Blocking()
+
+    class _Main:
+      def supports_fork(self):
+        return True
+
+      async def fork(self, *_a, **_kw):
+        return agent
+
+    mgr = _mgr(_ThreadChannel(), [], tmp_path)
+    proj = _proj(tmp_path)
+    await mgr.open(main_agent=_Main(), anchor_msg_id="om_f", parent_sid="p",
+                   project_dir=proj, model="m", prompt="go")
+    await asyncio.wait_for(started.wait(), 3)
+
+    task = asyncio.create_task(mgr.clear("omt_1"))
+    await asyncio.sleep(0.05)
+    assert agent.resets == [], "clear reset the agent mid-turn"
+    assert agent.interrupted is False, "clear interrupted the running turn"
+
+    release.set()
+    assert await asyncio.wait_for(task, 3) is True
+    assert agent.resets == [(proj, "m", "")]
+    await asyncio.gather(*list(mgr._tasks))
+  asyncio.run(_run())
+
+
+def test_clear_on_a_branch_closed_while_it_waited_is_a_no_op(tmp_path):
+  """close() pops the session before taking the lock, so a clear queued
+  behind a turn must notice the branch is gone instead of reconnecting a
+  client its owner already stopped."""
+  async def _run():
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class _Blocking:
+      def __init__(self):
+        self.resets = []
+        self.stopped = False
+
+      async def run_turn(self, prompt, on_event):
+        started.set()
+        await release.wait()
+        return 0.0, {}
+
+      async def bind_reply_anchor(self, _anchor):
+        pass
+
+      async def interrupt(self):
+        release.set()
+
+      async def stop(self):
+        self.stopped = True
+
+      async def reset(self, project_dir, model, resume=""):
+        self.resets.append((project_dir, model, resume))
+
+    agent = _Blocking()
+
+    class _Main:
+      def supports_fork(self):
+        return True
+
+      async def fork(self, *_a, **_kw):
+        return agent
+
+    mgr = _mgr(_ThreadChannel(), [], tmp_path)
+    await mgr.open(main_agent=_Main(), anchor_msg_id="om_f", parent_sid="p",
+                   project_dir=_proj(tmp_path), model="m", prompt="go")
+    await asyncio.wait_for(started.wait(), 3)
+
+    task = asyncio.create_task(mgr.clear("omt_1"))
+    await asyncio.sleep(0.05)          # clear is queued behind the turn
+    assert await mgr.close("omt_1") is True
+    release.set()
+    assert await asyncio.wait_for(task, 3) is False
+    assert agent.resets == [], "clear reset an agent its branch had closed"
+  asyncio.run(_run())
