@@ -1812,12 +1812,106 @@ def test_prompt_teaches_the_chart_title_shape():
 
 
 def test_prompt_explains_pie_inner_radius():
-  """innerRadius is a 0-1 fraction of the radius, and omitting it gives a
-  solid pie. A model that guesses a pixel or percentage value, or that adds
-  a hole unconditionally, ships a wide ring the user reads as a broken pie."""
+  """The hint must state the pairing rule: a donut needs BOTH radii, and a
+  lone innerRadius renders as nothing. The old wording ("0-1 fraction …
+  0.6 wide ring") produced exactly the broken spec — the model obeyed it
+  and shipped innerRadius:0.6 alone (2026-12-10, oc_623b670a…)."""
   from nemo.cards import CARD_RENDERING_HINT
-  assert "0-1 fraction" in CARD_RENDERING_HINT
+  assert "BOTH radii" in CARD_RENDERING_HINT
+  assert '"outerRadius":0.9' in CARD_RENDERING_HINT
+  assert "lone innerRadius" in CARD_RENDERING_HINT
   assert "SOLID pie" in CARD_RENDERING_HINT
+
+
+def test_pie_inner_radius_alone_gets_an_outer_radius():
+  """A lone innerRadius is degenerate in VChart: its default outer radius
+  behaves like ~0.6, so innerRadius >= 0.6 makes the hole the same size as
+  the pie — a zero-thickness ring that renders as NOTHING on every VChart
+  version Lark bundles (1.6.9/1.8.3/1.10.1/1.12.3, measured). The renderer
+  pairs it with Lark's documented doughnut outer radius."""
+  md = (
+    "```chart\n"
+    '{"type":"pie","data":{"values":[{"k":"a","v":1}]},'
+    '"categoryField":"k","valueField":"v","innerRadius":0.6}\n'
+    "```"
+  )
+  spec = rich_elements(md)[0]["chart_spec"]
+  assert spec["innerRadius"] == 0.6
+  assert spec["outerRadius"] == 0.9
+
+
+def test_control_lone_inner_radius_without_normalization_stays_degenerate():
+  """Permanent control: without _normalize_pie_radii the spec ships a lone
+  innerRadius — the exact shape that renders as nothing."""
+  md = (
+    "```chart\n"
+    '{"type":"pie","data":{"values":[{"k":"a","v":1}]},'
+    '"categoryField":"k","valueField":"v","innerRadius":0.6}\n'
+    "```"
+  )
+  with mock.patch(
+    "nemo.cards._normalize_pie_radii", side_effect=lambda spec: spec,
+  ):
+    spec = rich_elements(md)[0]["chart_spec"]
+  assert "outerRadius" not in spec
+
+
+def test_percentage_string_inner_radius_becomes_a_decimal():
+  """VChart multiplies the layout radius by the raw value; a string is NaN
+  geometry and fails silently. "60%" and "60" both mean 0.6."""
+  for written, expected in (('"60%"', 0.6), ('"60"', 0.6), ('"0.6"', 0.6)):
+    md = (
+      "```chart\n"
+      '{"type":"pie","data":{"values":[{"k":"a","v":1}]},'
+      '"categoryField":"k","valueField":"v","innerRadius":'
+      + written + "}\n"
+      "```"
+    )
+    spec = rich_elements(md)[0]["chart_spec"]
+    assert spec["innerRadius"] == expected, written
+    assert spec["outerRadius"] == 0.9
+
+
+def test_inner_radius_ge_outer_radius_is_clamped():
+  """inner >= outer is the same zero-thickness-ring failure as a lone
+  innerRadius; the renderer clamps the hole below the pie."""
+  md = (
+    "```chart\n"
+    '{"type":"pie","data":{"values":[{"k":"a","v":1}]},'
+    '"categoryField":"k","valueField":"v",'
+    '"innerRadius":0.95,"outerRadius":0.9}\n'
+    "```"
+  )
+  spec = rich_elements(md)[0]["chart_spec"]
+  assert spec["innerRadius"] < spec["outerRadius"]
+
+
+def test_pie_with_both_valid_radii_passes_through():
+  """Lark's documented doughnut shape must survive untouched."""
+  md = (
+    "```chart\n"
+    '{"type":"pie","data":{"values":[{"k":"a","v":1}]},'
+    '"categoryField":"k","valueField":"v",'
+    '"innerRadius":0.3,"outerRadius":0.9}\n'
+    "```"
+  )
+  spec = rich_elements(md)[0]["chart_spec"]
+  assert spec["innerRadius"] == 0.3
+  assert spec["outerRadius"] == 0.9
+
+
+def test_solid_pie_gets_no_injected_outer_radius():
+  """No innerRadius → nothing to pair; injecting an outer would silently
+  shrink a pie the model never asked to change."""
+  md = (
+    "```chart\n"
+    '{"type":"pie","data":{"values":[{"k":"a","v":1}]},'
+    '"categoryField":"k","valueField":"v"}\n'
+    "```"
+  )
+  spec = rich_elements(md)[0]["chart_spec"]
+  assert "outerRadius" not in spec
+  assert "innerRadius" not in spec
 
 
 def test_wrapped_chart_spec_honours_aspect_ratio():

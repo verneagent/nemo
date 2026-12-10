@@ -108,9 +108,11 @@ CARD_RENDERING_HINT = (
   "linearProgress, circularProgress, wordCloud. line/area/bar/scatter read "
   "xField + yField; pie/funnel/radar/progress read categoryField + "
   "valueField; wordCloud reads nameField + valueField. Pie is for "
-  "proportions of a whole: innerRadius is a 0-1 fraction of the radius "
-  "(0.25 small hole, 0.6 wide ring; omit it for a SOLID pie), and slices "
-  "need short names since labels sit outside. A horizontal bar adds "
+  "proportions of a whole: a DONUT needs BOTH radii as 0-1 decimals — "
+  '"outerRadius":0.9 plus "innerRadius" (0.3 small hole, 0.6 wide ring). '
+  "A lone innerRadius is degenerate against VChart's ~0.6 default outer "
+  "and renders as NOTHING. Omit both for a SOLID pie; slices need short "
+  "names since labels sit outside. A horizontal bar adds "
   '"direction":"horizontal". A chart title is "title":{"text":"…"} — an '
   "object; a bare string title fails the chart. Optional wrapper "
   '{"chart_spec":{...},"aspect_ratio":"4:3"}. At most 5 charts per reply.\n'
@@ -732,6 +734,69 @@ def _normalize_chart_title(spec: JsonObject) -> JsonObject:
   return fixed
 
 
+# VChart's default outer radius behaves like ~0.6 of an explicit 1.0 (a pie
+# with no outerRadius measured 197px across where outerRadius:1.0 measured
+# 329px, identically on VChart 1.6.9 / 1.8.3 / 1.10.1 / 1.12.3 — the
+# versions Lark bundles per client). A lone innerRadius >= ~0.6 therefore
+# makes the hole at least as large as the pie: a zero-thickness ring that
+# renders as NOTHING, with no error anywhere (2026-12-10, oc_623b670a…: the
+# model followed this hint's own "0.6 wide ring" example and shipped
+# innerRadius:0.6 alone). Lark's documented doughnut example pairs the radii
+# (outerRadius 0.9 + innerRadius 0.3), so the renderer enforces that pair.
+_PIE_DEFAULT_OUTER_RADIUS = 0.9
+
+
+def _normalize_pie_radii(spec: JsonObject) -> JsonObject:
+  """Pair a pie's innerRadius with an explicit outerRadius, VChart-style.
+
+  Percentage strings ("60%") become decimals: VChart multiplies the layout
+  radius by the raw spec value, and string * number is NaN geometry — it
+  fails silently like every other radius mistake. An innerRadius at or above
+  the outer radius is clamped below it (the same degenerate-ring failure).
+  """
+  if spec.get("type") != "pie":
+    return spec
+  inner = spec.get("innerRadius")
+  if not inner:  # absent or 0 — a solid pie is already correct
+    return spec
+  fixed = dict(spec)
+  if isinstance(inner, str):
+    try:
+      value = float(inner.strip().rstrip("%"))
+    except ValueError:
+      logger.warning("pie innerRadius %r is not numeric; dropped", inner)
+      del fixed["innerRadius"]
+      return fixed
+    if value > 1:  # "60" and "60%" both mean 60 percent
+      value /= 100
+    fixed["innerRadius"] = value
+    logger.warning("pie innerRadius was %r; rewrote to decimal %r",
+                   inner, value)
+    if value <= 0:
+      del fixed["innerRadius"]
+      return fixed
+  else:
+    value = inner
+  outer = fixed.get("outerRadius")
+  if outer is None:
+    fixed["outerRadius"] = _PIE_DEFAULT_OUTER_RADIUS
+    logger.warning(
+      "pie innerRadius=%r without outerRadius; injected %r (a lone "
+      "innerRadius is degenerate: VChart's default outer is ~0.6 and the "
+      "hole swallows the pie)", value, _PIE_DEFAULT_OUTER_RADIUS)
+    outer = _PIE_DEFAULT_OUTER_RADIUS
+  if not isinstance(outer, (int, float)) or outer <= 0:
+    logger.warning("pie outerRadius %r is not a positive number; "
+                   "replaced with %r", outer, _PIE_DEFAULT_OUTER_RADIUS)
+    fixed["outerRadius"] = _PIE_DEFAULT_OUTER_RADIUS
+    outer = _PIE_DEFAULT_OUTER_RADIUS
+  if value >= fixed["outerRadius"]:
+    fixed["innerRadius"] = round(fixed["outerRadius"] * 0.7, 2)
+    logger.warning("pie innerRadius %r >= outerRadius %r; clamped to %r",
+                   value, fixed["outerRadius"], fixed["innerRadius"])
+  return fixed
+
+
 def _chart_element(payload: str) -> JsonObject | None:
   """Build a Card V2 `chart` element from a ```chart payload, or None.
 
@@ -785,8 +850,9 @@ def _chart_element(payload: str) -> JsonObject | None:
     logger.warning("chart block not rendered: spec has no 'data'")
     return None
 
-  spec = _normalize_chart_title(
-    _normalize_chart_fields(_normalize_bar_axes(spec)))
+  spec = _normalize_pie_radii(
+    _normalize_chart_title(
+      _normalize_chart_fields(_normalize_bar_axes(spec))))
   element["chart_spec"] = spec
   return element
 

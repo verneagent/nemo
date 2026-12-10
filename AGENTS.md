@@ -131,6 +131,19 @@ Lark-connected coding agent daemon. Repo focus:
   edit, so a repaired card keeps `elements:null` in the API even though the
   client renders it fine. `cards._normalize_chart_title` rewrites the string
   (drops a blank one) and `CARD_RENDERING_HINT` states the object form.
+- **A lone pie `innerRadius` is degenerate and the prompt itself taught it.**
+  VChart's default outer radius behaves like ~0.6 of an explicit `outerRadius: 1.0`
+  (measured: 197px vs 329px rendered radius), so `"innerRadius": 0.6` ALONE puts
+  the hole exactly where the edge is — a zero-thickness ring that fails to render
+  (and percentage strings like `"60%"` produce NaN geometry — also silent).
+  Reproduced locally across every VChart version Lark bundles (1.6.9 / 1.8.3 /
+  1.10.1 / 1.12.3, pixel-measured, 2026-12-10, oc_623b670a…: the model obeyed
+  the hint's own "0.6 wide ring" example and the user got a tiny/no hole).
+  `cards._normalize_pie_radii` therefore pairs the radii: a lone numeric or
+  percentage-string `innerRadius` gets `outerRadius: 0.9` injected (Lark's
+  documented donut value), and `inner >= outer` is clamped to 0.7×outer.
+  `CARD_RENDERING_HINT` now states the pairing rule (BOTH radii as 0-1 decimals).
+  Pinned by `test_control_lone_inner_radius_without_normalization_stays_degenerate`.
 - **Panel tints are theme-aware custom colours, never Lark's enum colours.**
   Lark's `background_style` enum values are saturated (a `green` panel put
   black body text on a mid-tone green, unreadable — 2026-12-06). `cards.py`
