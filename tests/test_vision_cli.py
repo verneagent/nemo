@@ -1,16 +1,22 @@
 """Tests for nemo.vision_cli content-block selection and response parsing."""
 
+import http.client
+import io
 import json
 import os
+import time
+import urllib.error
+import urllib.request
 from unittest import mock
 
 import pytest
 
+from nemo import http_retry, vision_cli
 from nemo.agent_factory import MediaVision, model_media_vision
 from nemo.presets import Preset
 from nemo.vision_cli import (
   _DEFAULT_BASE_URL, _DEFAULT_MODEL, _media_block, _extract_content,
-  helper_available, load_config, standing_hint,
+  describe, helper_available, load_config, standing_hint,
 )
 
 
@@ -186,3 +192,94 @@ def test_standing_hint_no_helper_empty():
   """No vision helper configured → no note (don't advertise a dead tool)."""
   with mock.patch("nemo.vision_cli.helper_available", return_value=False):
     assert standing_hint(model_sees_images=False) == ""
+
+
+# ---------------------------------------------------------------------------
+# transport — the endpoint call is the one most likely to be cut, because the
+# body is a base64 image/video (megabytes) and the upload stays open long
+# enough for the egress path to drop it. Before http_retry this was a bare
+# urlopen whose IncompleteRead escaped as a traceback.
+# ---------------------------------------------------------------------------
+
+_VISION_BODY = json.dumps({"choices": [{"message": {"content": "a person typing"}}]})
+
+
+class _VisionResponse:
+  def __init__(self, body: bytes) -> None:
+    self._body = body
+
+  def read(self) -> bytes:
+    return self._body
+
+  def __enter__(self) -> _VisionResponse:
+    return self
+
+  def __exit__(self, *exc: object) -> bool:
+    return False
+
+
+def _describe_setup(monkeypatch, outcomes: list[object]) -> list[object]:
+  """Hermetic ``describe()``: fake config, fake endpoint, scripted outcomes."""
+  monkeypatch.setattr(
+    vision_cli, "load_config",
+    lambda *args, **kwargs: ("https://x.test/v1", "sk-test", "m1"))
+  monkeypatch.setattr(time, "sleep", lambda _s: None)
+  calls: list[object] = []
+
+  def fake_urlopen(req: object, timeout: object = None) -> object:
+    calls.append(req)
+    outcome = outcomes[min(len(calls) - 1, len(outcomes) - 1)]
+    if isinstance(outcome, BaseException):
+      raise outcome
+    return outcome
+
+  monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+  return calls
+
+
+def test_a_cut_response_is_retried_and_the_description_survives(monkeypatch, tmp_path):
+  calls = _describe_setup(monkeypatch, [
+    http.client.IncompleteRead(b"x" * 801, 14940),
+    _VisionResponse(_VISION_BODY.encode()),
+  ])
+  shot = _write(tmp_path, "shot.png")
+  assert describe(shot, "what is this?") == "a person typing"
+  assert len(calls) == 2
+
+
+def test_control_without_the_retry_the_cut_takes_the_description_with_it(
+    monkeypatch, tmp_path):
+  """Patch the retry budget out: the same cut must fail the call again."""
+  monkeypatch.setattr(http_retry, "RETRY_ATTEMPTS", 1)
+  calls = _describe_setup(
+    monkeypatch, [http.client.IncompleteRead(b"x" * 801, 14940)])
+  with pytest.raises(SystemExit, match="连接被中断"):
+    describe(_write(tmp_path, "shot.png"), "what is this?")
+  assert len(calls) == 1
+
+
+def test_a_cut_upload_is_retried(monkeypatch, tmp_path):
+  """The reset can land while sending, wrapped by urllib."""
+  calls = _describe_setup(monkeypatch, [
+    urllib.error.URLError(ConnectionResetError(104, "Connection reset by peer")),
+    _VisionResponse(_VISION_BODY.encode()),
+  ])
+  assert describe(_write(tmp_path, "shot.png"), "q") == "a person typing"
+  assert len(calls) == 2
+
+
+def test_an_http_error_exits_readably_and_is_not_retried(monkeypatch, tmp_path):
+  calls = _describe_setup(monkeypatch, [urllib.error.HTTPError(
+    "https://x.test/v1/chat/completions", 401, "Unauthorized", {},
+    io.BytesIO(b'{"error":{"message":"invalid key"}}'))])
+  with pytest.raises(SystemExit) as caught:
+    describe(_write(tmp_path, "shot.png"), "q")
+  assert "HTTP 401" in str(caught.value)
+  assert "invalid key" in str(caught.value)
+  assert len(calls) == 1
+
+
+def test_a_non_json_body_exits_instead_of_tracing_back(monkeypatch, tmp_path):
+  _describe_setup(monkeypatch, [_VisionResponse(b"<html>502</html>")])
+  with pytest.raises(SystemExit, match="不是合法 JSON"):
+    describe(_write(tmp_path, "shot.png"), "q")

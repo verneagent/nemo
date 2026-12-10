@@ -31,8 +31,8 @@ import os
 import re
 import sys
 import urllib.error
-import urllib.request
 
+from . import http_retry
 from .types import JsonObject, JsonValue
 
 _CONFIG_PATH = "~/.nemo/vision.json"
@@ -138,8 +138,55 @@ def standing_hint(model_sees_images: bool, path: str = _CONFIG_PATH) -> str:
     "or describe its contents from surrounding context.")
 
 
+def _log_retry(attempt: int, exc: BaseException) -> None:
+  """Announce a retry on stderr — stdout is the description the agent reads."""
+  print(
+    f"[nemo-vision] 连接中断（{str(exc)[:80]}），"
+    f"重试 {attempt + 1}/{http_retry.RETRY_ATTEMPTS}",
+    file=sys.stderr)
+
+
+def _transport_message(exc: http_retry.TransportError) -> str:
+  """One line saying why the endpoint call gave up."""
+  cause = exc.cause
+  note = f"（已重试 {exc.attempts - 1} 次）" if exc.attempts > 1 else ""
+  if isinstance(cause, urllib.error.HTTPError):
+    return f"HTTP {cause.code}: {http_retry.error_body(cause, limit=500)}{note}"
+  if isinstance(cause, urllib.error.URLError):
+    return f"请求失败: {cause.reason}{note}"
+  return f"连接被中断: {cause}{note}"
+
+
+def _post(url: str, data: bytes, headers: dict[str, str]) -> str:
+  """POST the media payload, retrying a connection the network cut short.
+
+  This call is the one most likely to be cut: the body is a base64 image or
+  video (megabytes), so the upload stays open long enough for the egress path
+  to drop it. ``http_retry`` owns the rule; what used to happen here was a
+  bare ``urlopen`` whose ``IncompleteRead`` escaped as a traceback.
+  """
+  try:
+    return http_retry.request(
+      url, data=data, headers=headers, method="POST", timeout=_TIMEOUT_S,
+      on_retry=_log_retry)
+  except http_retry.TransportError as exc:
+    raise SystemExit(f"nemo-vision: {_transport_message(exc)}") from exc.cause
+
+
+def _parse_body(text: str) -> JsonValue:
+  try:
+    return json.loads(text)
+  except json.JSONDecodeError as exc:
+    raise SystemExit(
+      f"nemo-vision: 端点返回的不是合法 JSON（{exc.msg}）：{text[:200]!r}") from exc
+
+
 def describe(path: str, question: str) -> str:
-  """Send the media + question to the endpoint and return its text answer."""
+  """Send the media + question to the endpoint and return its text answer.
+
+  Every failure leaves as ``SystemExit`` with a readable message — this CLI's
+  caller is an agent reading stderr, not a Python traceback.
+  """
   base, key, model = load_config()
   if not key:
     raise SystemExit(
@@ -152,18 +199,15 @@ def describe(path: str, question: str) -> str:
       "content": [_media_block(path), {"type": "text", "text": question}],
     }],
   }
-  req = urllib.request.Request(
+  body_text = _post(
     f"{base}/chat/completions",
-    data=json.dumps(payload).encode(),
-    headers={
+    json.dumps(payload).encode(),
+    {
       "Authorization": f"Bearer {key}",
       "Content-Type": "application/json",
     },
-    method="POST",
   )
-  with urllib.request.urlopen(req, timeout=_TIMEOUT_S) as resp:
-    body: JsonValue = json.loads(resp.read().decode())
-  return _extract_content(body)
+  return _extract_content(_parse_body(body_text))
 
 
 def _extract_content(body: JsonValue) -> str:
@@ -189,13 +233,9 @@ def main() -> None:
   if not os.path.isfile(path):
     raise SystemExit(f"nemo-vision: file not found: {path}")
   question = " ".join(args[1:]).strip() or _DEFAULT_QUESTION
-  try:
-    print(describe(path, question))
-  except urllib.error.HTTPError as exc:
-    detail = exc.read().decode(errors="replace")[:500]
-    raise SystemExit(f"nemo-vision: HTTP {exc.code}: {detail}")
-  except urllib.error.URLError as exc:
-    raise SystemExit(f"nemo-vision: request failed: {exc.reason}")
+  # describe() already exits with a readable message for every failure mode:
+  # missing key, unsupported extension, HTTP error, cut connection, bad JSON.
+  print(describe(path, question))
 
 
 if __name__ == "__main__":

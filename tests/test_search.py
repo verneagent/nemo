@@ -14,8 +14,11 @@ import json
 import socket
 import time
 import urllib.error
+import urllib.request
 
 import pytest
+
+from nemo import http_retry
 
 from nemo import search as search_mod
 from nemo.search import (
@@ -159,7 +162,7 @@ def _install_urlopen(monkeypatch, outcomes: list[object]) -> list[object]:
       raise outcome
     return outcome
 
-  monkeypatch.setattr(search_mod.urllib.request, "urlopen", fake_urlopen)
+  monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
   return calls
 
 
@@ -199,7 +202,7 @@ def test_control_without_the_retry_the_truncation_is_still_fatal(monkeypatch):
   became a SearchError — which is the OLD behaviour: the user still loses the
   query to a connection that the next attempt would have finished.
   """
-  monkeypatch.setattr(search_mod, "_RETRY_ATTEMPTS", 1)
+  monkeypatch.setattr(http_retry, "RETRY_ATTEMPTS", 1)
   calls = _brave_search(monkeypatch, [http.client.IncompleteRead(b"x" * 801, 14940)])
   with pytest.raises(SearchError, match="被中断"):
     search("q", 5)
