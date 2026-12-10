@@ -73,20 +73,28 @@ CARD_COLORS = frozenset({
 # disappears into (2026-12-06, first live demo — "纯绿色" + black text).
 # Each tint is declared for BOTH themes via config.style.color, so the panel
 # stays a light wash in light mode and a dark wash in dark mode.
+#
+# The wash must still be a VISIBLE wash. The first palette was so pale
+# (green was rgba(232,246,232)) that on a phone it read as a white block with
+# no background at all — the user reported a card whose panel had 「白色背景…
+# 或是没有背景」(2026-12-10). A tint is therefore bounded on BOTH sides: light
+# enough for black body text (luminance >= 0.85) and far enough from the card's
+# own background that the block is visible. tests/test_cards.py pins both
+# bounds, so a future "make it softer" edit cannot silently erase the panel.
 PANEL_TINTS: dict[str, tuple[str, str]] = {
-  "blue": ("rgba(232,241,254,1)", "rgba(26,38,58,1)"),
-  "wathet": ("rgba(232,246,254,1)", "rgba(22,40,52,1)"),
-  "turquoise": ("rgba(228,247,246,1)", "rgba(18,44,44,1)"),
-  "green": ("rgba(232,246,232,1)", "rgba(24,42,28,1)"),
-  "yellow": ("rgba(255,249,224,1)", "rgba(48,42,18,1)"),
-  "orange": ("rgba(255,240,228,1)", "rgba(52,34,20,1)"),
-  "red": ("rgba(254,233,233,1)", "rgba(54,24,24,1)"),
-  "carmine": ("rgba(254,232,240,1)", "rgba(54,20,34,1)"),
-  "violet": ("rgba(244,234,254,1)", "rgba(38,26,54,1)"),
-  "purple": ("rgba(240,234,254,1)", "rgba(34,26,54,1)"),
-  "indigo": ("rgba(234,238,254,1)", "rgba(26,30,58,1)"),
-  "grey": ("rgba(245,246,247,1)", "rgba(38,39,41,1)"),
-  "neutral": ("rgba(245,246,247,1)", "rgba(38,39,41,1)"),
+  "blue": ("rgba(211,227,253,1)", "rgba(28,42,64,1)"),
+  "wathet": ("rgba(207,237,251,1)", "rgba(24,44,58,1)"),
+  "turquoise": ("rgba(210,240,238,1)", "rgba(18,52,50,1)"),
+  "green": ("rgba(215,239,218,1)", "rgba(22,60,30,1)"),
+  "yellow": ("rgba(253,240,200,1)", "rgba(56,50,20,1)"),
+  "orange": ("rgba(253,224,204,1)", "rgba(60,40,24,1)"),
+  "red": ("rgba(251,213,213,1)", "rgba(62,28,28,1)"),
+  "carmine": ("rgba(251,211,227,1)", "rgba(60,24,40,1)"),
+  "violet": ("rgba(230,212,253,1)", "rgba(44,32,62,1)"),
+  "purple": ("rgba(223,213,253,1)", "rgba(40,30,62,1)"),
+  "indigo": ("rgba(216,223,253,1)", "rgba(30,36,64,1)"),
+  "grey": ("rgba(224,227,232,1)", "rgba(48,50,52,1)"),
+  "neutral": ("rgba(224,227,232,1)", "rgba(48,50,52,1)"),
 }
 _PANEL_STYLE_NAMES = frozenset(f"nemo_bg_{name}" for name in PANEL_TINTS)
 # Containers may nest five deep in Lark; two is plenty and keeps a malformed

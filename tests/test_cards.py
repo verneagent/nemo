@@ -2239,13 +2239,63 @@ def test_panel_with_an_unknown_colour_falls_back(caplog):
 
 # --- panel tint contrast: light in light mode, dark in dark mode -----------
 
-def _rgba_luminance(value: str) -> float:
-  """Rough relative luminance of an rgba() string (0 = black, 1 = white)."""
+def _rgba_rgb(value: str) -> tuple[int, int, int]:
   import re
   m = re.fullmatch(r"rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*[\d.]+)?\)", value)
   assert m, f"not an rgba colour: {value}"
-  r, g, b = (int(m.group(i)) / 255 for i in (1, 2, 3))
+  return int(m.group(1)), int(m.group(2)), int(m.group(3))
+
+
+def _rgba_luminance(value: str) -> float:
+  """Rough relative luminance of an rgba() string (0 = black, 1 = white)."""
+  r, g, b = (c / 255 for c in _rgba_rgb(value))
   return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def _colour_distance(a: tuple[int, int, int], b: tuple[int, int, int]) -> float:
+  return sum((x - y) ** 2 for x, y in zip(a, b)) ** 0.5
+
+
+# A card body is white in light mode and roughly #1f1f1f in dark mode. A
+# panel tint closer than this to the body colour reads as "no background".
+LIGHT_BODY = (255, 255, 255)
+DARK_BODY = (31, 31, 31)
+MIN_LIGHT_TINT_DISTANCE = 45.0
+MIN_DARK_TINT_DISTANCE = 30.0
+
+
+def test_every_panel_tint_is_visible_against_the_card_body():
+  """The 2026-12-06 palette was so pale (green = rgb(232,246,232), distance
+  34 from white) that the user saw the panel as a white block with no
+  background (2026-12-10, 「白色背景…或是没有背景」). Softness has a floor:
+  every tint must actually separate from the card's body colour."""
+  from nemo.cards import PANEL_TINTS
+  for name, (light, dark) in PANEL_TINTS.items():
+    light_d = _colour_distance(_rgba_rgb(light), LIGHT_BODY)
+    dark_d = _colour_distance(_rgba_rgb(dark), DARK_BODY)
+    assert light_d >= MIN_LIGHT_TINT_DISTANCE, (
+      f"{name} light tint is indistinguishable from a white card ({light_d:.1f})")
+    assert dark_d >= MIN_DARK_TINT_DISTANCE, (
+      f"{name} dark tint is indistinguishable from a dark card ({dark_d:.1f})")
+
+
+def test_control_the_old_pale_palette_fails_the_visibility_bound(monkeypatch):
+  """Permanent control: the pre-fix tints pass the luminance check but are
+  invisible washes — the very bug this bound exists for."""
+  pale = {
+    "green": ("rgba(232,246,232,1)", "rgba(24,42,28,1)"),
+    "blue": ("rgba(232,241,254,1)", "rgba(26,38,58,1)"),
+    "grey": ("rgba(245,246,247,1)", "rgba(38,39,41,1)"),
+  }
+  from nemo.cards import PANEL_TINTS
+  real = dict(PANEL_TINTS)
+  monkeypatch.setattr("nemo.cards.PANEL_TINTS", pale)
+  for name, (light, _dark) in pale.items():
+    assert _rgba_luminance(light) >= 0.85          # the old test passed
+    assert _colour_distance(_rgba_rgb(light), LIGHT_BODY) < MIN_LIGHT_TINT_DISTANCE
+  monkeypatch.undo()
+  for name, (light, _dark) in real.items():
+    assert _colour_distance(_rgba_rgb(light), LIGHT_BODY) >= MIN_LIGHT_TINT_DISTANCE
 
 
 def test_every_panel_tint_is_light_in_light_mode_and_dark_in_dark_mode():

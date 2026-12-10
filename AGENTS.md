@@ -162,7 +162,15 @@ Lark-connected coding agent daemon. Repo focus:
   exactly the tints the card uses; both card builders that can contain rich
   blocks (`build_turn_card`, `_markdown_card`) must pass `_card_config(elements)`
   rather than a fixed config, or the token renders with no background at all.
-  `PANEL_TINTS` is the single source of truth for the values.
+  `PANEL_TINTS` is the single source of truth for the values. **The wash has
+  a floor as well as a ceiling.** The first palette was so pale (green =
+  `rgb(232,246,232)`, distance 34 from a white card body) that on a phone the
+  panel read as a white block with no background (2026-12-10, 「白色背景…
+  或是没有背景」). A live A/B confirmed the mechanism itself was fine
+  (custom tokens render on both create and PATCH); only the values were
+  invisible. `test_every_panel_tint_is_visible_against_the_card_body` bounds
+  every tint at ≥ 45 from white (light mode) and ≥ 30 from `#1f1f1f` (dark
+  mode), so "make it softer" cannot silently erase the panel again.
 - **Lark's silent limits are enforced by the renderer, not just the prompt.**
   A card that breaks one of them is accepted with `code=0` and renders
   empty/wrong, so `cards.py` guards each at build time: >4 tables in one
