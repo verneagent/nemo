@@ -1740,6 +1740,77 @@ def test_prompt_teaches_the_pie_field_pair():
   assert "valueField" in CARD_RENDERING_HINT
 
 
+def test_string_chart_title_is_rewritten_to_the_object_form():
+  """A VChart title is an object; a bare string fails the chart component
+  and Lark renders the WHOLE card body empty (2026-12-10, oc_623b670a…).
+  """
+  md = (
+    "```chart\n"
+    '{"type":"bar","data":{"values":[{"name":"a","mau":1}]},'
+    '"xField":"mau","yField":"name","direction":"horizontal",'
+    '"title":"月活（亿）"}\n'
+    "```"
+  )
+  spec = rich_elements(md)[0]["chart_spec"]
+  assert spec["title"] == {"text": "月活（亿）"}
+
+
+def test_control_string_chart_title_without_normalization_ships_a_bare_string():
+  """Permanent control: the rewrite comes from _normalize_chart_title().
+
+  Without it the spec keeps the bare string — the exact shape a live A/B
+  on Lark proved renders the card body empty (get_message elements:null)
+  while the object form renders.
+  """
+  md = (
+    "```chart\n"
+    '{"type":"bar","data":{"values":[{"name":"a","mau":1}]},'
+    '"xField":"mau","yField":"name","title":"月活（亿）"}\n'
+    "```"
+  )
+  with mock.patch(
+    "nemo.cards._normalize_chart_title", side_effect=lambda spec: spec,
+  ):
+    spec = rich_elements(md)[0]["chart_spec"]
+  assert spec["title"] == "月活（亿）"
+
+
+def test_object_and_list_chart_titles_pass_through_untouched():
+  md_obj = (
+    "```chart\n"
+    '{"type":"bar","data":{"values":[{"n":1,"v":2}]},'
+    '"xField":"n","yField":"v","title":{"text":"t"}}\n'
+    "```"
+  )
+  md_list = (
+    "```chart\n"
+    '{"type":"bar","data":{"values":[{"n":1,"v":2}]},'
+    '"xField":"n","yField":"v","title":[{"text":"t1"},{"text":"t2"}]}\n'
+    "```"
+  )
+  assert rich_elements(md_obj)[0]["chart_spec"]["title"] == {"text": "t"}
+  assert rich_elements(md_list)[0]["chart_spec"]["title"] == [
+    {"text": "t1"}, {"text": "t2"}]
+
+
+def test_blank_chart_title_is_dropped():
+  md = (
+    "```chart\n"
+    '{"type":"bar","data":{"values":[{"n":1,"v":2}]},'
+    '"xField":"n","yField":"v","title":"   "}\n'
+    "```"
+  )
+  spec = rich_elements(md)[0]["chart_spec"]
+  assert "title" not in spec
+
+
+def test_prompt_teaches_the_chart_title_shape():
+  """The hint must show the object form: a model that writes a bare string
+  title gets an empty card, not an error."""
+  from nemo.cards import CARD_RENDERING_HINT
+  assert '"title":{"text":"' in CARD_RENDERING_HINT
+
+
 def test_prompt_explains_pie_inner_radius():
   """innerRadius is a 0-1 fraction of the radius, and omitting it gives a
   solid pie. A model that guesses a pixel or percentage value, or that adds

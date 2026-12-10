@@ -111,7 +111,8 @@ CARD_RENDERING_HINT = (
   "proportions of a whole: innerRadius is a 0-1 fraction of the radius "
   "(0.25 small hole, 0.6 wide ring; omit it for a SOLID pie), and slices "
   "need short names since labels sit outside. A horizontal bar adds "
-  '"direction":"horizontal". Optional wrapper '
+  '"direction":"horizontal". A chart title is "title":{"text":"…"} — an '
+  "object; a bare string title fails the chart. Optional wrapper "
   '{"chart_spec":{...},"aspect_ratio":"4:3"}. At most 5 charts per reply.\n'
   "Two more fences render as containers:\n"
   "```panel blue\n"
@@ -705,6 +706,32 @@ def _normalize_chart_fields(spec: JsonObject) -> JsonObject:
   return fixed
 
 
+def _normalize_chart_title(spec: JsonObject) -> JsonObject:
+  """Rewrite a bare-string chart title to the object form VChart requires.
+
+  A VChart spec's ``title`` is an object (``{"text": "..."}``); a plain
+  string is not a valid spec. This does NOT fail loudly anywhere: Lark
+  accepts the card with code=0, the chart component fails to load, and the
+  whole card body renders EMPTY — the answer is simply gone (2026-12-10,
+  oc_623b670a…: two consecutive market-share answers arrived as blank
+  cards; a live A/B on a temp chat proved string title → empty body while
+  object title → renders). Translate the string so the model's intent
+  survives; a blank string carries no title, so drop it.
+  """
+  title = spec.get("title")
+  if not isinstance(title, str):
+    return spec
+  fixed = dict(spec)
+  if not title.strip():
+    del fixed["title"]
+    logger.warning("chart title was blank; dropped")
+    return fixed
+  fixed["title"] = {"text": title}
+  logger.warning(
+    "chart title was a bare string; rewrote to %r", fixed["title"])
+  return fixed
+
+
 def _chart_element(payload: str) -> JsonObject | None:
   """Build a Card V2 `chart` element from a ```chart payload, or None.
 
@@ -758,7 +785,8 @@ def _chart_element(payload: str) -> JsonObject | None:
     logger.warning("chart block not rendered: spec has no 'data'")
     return None
 
-  spec = _normalize_chart_fields(_normalize_bar_axes(spec))
+  spec = _normalize_chart_title(
+    _normalize_chart_fields(_normalize_bar_axes(spec)))
   element["chart_spec"] = spec
   return element
 
