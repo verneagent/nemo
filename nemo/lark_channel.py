@@ -741,6 +741,10 @@ class LarkChannel(Channel):
       message_id = await self.send_card(chat_id, _strip_element_ids(card))
       return CardRef(message_id=message_id)
     self._register_cardkit_entity(message_id, entity, card)
+    # Canary evidence: a successful entity send is otherwise silent, so a
+    # rollout run cannot tell this transport from the legacy one in the log.
+    log.info("turn card sent via CardKit entity (message=%s card=%s)",
+             message_id, entity.card_id)
     return CardRef(message_id=message_id, card_id=entity.card_id)
 
   async def update_turn_card(
@@ -795,6 +799,12 @@ class LarkChannel(Channel):
     if err is None:
       self._edge_park = (0.0, "")
       self._register_cardkit_entity(ref.message_id, entity, card)
+      if log.isEnabledFor(logging.DEBUG):
+        log.debug(
+          "cardkit update applied (message=%s kind=%s status=%s append=%d)",
+          ref.message_id, plan.get("kind"),
+          "yes" if plan.get("status") is not None else "no",
+          len(plan.get("append") or []))
       return ref
     if self._is_edge_403(err):
       if not force:
