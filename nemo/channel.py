@@ -224,6 +224,28 @@ class Channel(ABC):
       message_id = await self.update_progress_card(ref.message_id, card)
     return CardRef(message_id=message_id)
 
+  async def stream_turn_answer(self, ref: CardRef, text: str) -> CardRef:
+    """Type the final answer onto the turn card before the Done PUT.
+
+    Stage B (CARDKIT_PLAN.md §4): only an entity card can animate — the
+    platform types out the delta of an element content update while
+    ``streaming_mode`` is on. The default is a no-op (legacy cards simply
+    show the Done body), and the entity implementation must ALWAYS leave
+    streaming off: a card interaction, the Done PUT and anything the
+    platform does with an open stream assume the closed state (§3.3
+    invariant 4).
+    """
+    return ref
+
+  async def stop_turn_answer_stream(self, ref: CardRef | None) -> None:
+    """Close an active answer stream; safe to call at any time, never raises.
+
+    Called on every card interaction while a turn is running so a click is
+    never swallowed by an open stream (§3.3 invariant 4). Default: nothing
+    to close.
+    """
+    return None
+
   @abstractmethod
   async def send_text(self, chat_id: str, text: str) -> str:
     """Send a plain text message. Returns message_id."""

@@ -144,6 +144,16 @@ class _FakeChannel:
     return CardRef(
       message_id=await self.update_progress_card(ref.message_id, card))
 
+  # Stage B contract (Channel defaults): a legacy fake has nothing to
+  # animate and no stream to close. Spelled out because this fake is not a
+  # Channel subclass — without them the Done path raises AttributeError and
+  # the test hangs waiting for a card that never lands.
+  async def stream_turn_answer(self, ref, _text):
+    return ref
+
+  async def stop_turn_answer_stream(self, _ref):
+    return None
+
   async def send_text(self, _chat_id, _text):
     return "om_text"
 
@@ -6364,6 +6374,18 @@ class _TransportTurnChannel(_QueuedChannel):
     self._done_rendered = False
     self.sent_turn_cards: list[tuple[CardRef, dict]] = []
     self.turn_updates: list[tuple[CardRef, dict, bool]] = []
+    self.events: list[str] = []
+    self.streamed: list[str] = []
+    self.stops = 0
+
+  async def stream_turn_answer(self, ref, text):
+    self.events.append("stream")
+    self.streamed.append(text)
+    return ref
+
+  async def stop_turn_answer_stream(self, _ref):
+    self.events.append("stop-stream")
+    self.stops += 1
 
   def cardkit_entity_ready(self, _chat_id=""):
     return self._entity_ready
@@ -6385,6 +6407,7 @@ class _TransportTurnChannel(_QueuedChannel):
   async def update_turn_card(self, ref, card, *, force=False):
     self.turn_updates.append((ref, card, force))
     if card.get("header", {}).get("template") == "green":
+      self.events.append("done")
       self._done_rendered = True
     return ref
 
@@ -6463,3 +6486,31 @@ def test_cardkit_and_legacy_render_the_same_final_card(tmp_path):
     tmp_path, _TransportTurnChannel(entity_ready=True))
 
   assert _final_card(legacy) == _final_card(entity)
+
+
+def test_entity_turn_streams_the_final_answer_before_the_done_put(tmp_path):
+  """Stage B wiring: the answer is typed onto the entity card BEFORE the Done
+  PUT, so the user sees it land and the PUT then replaces the card."""
+  channel = _run_transport_turn(
+    tmp_path, _TransportTurnChannel(entity_ready=True))
+
+  assert channel.streamed == ["Final answer"]
+  assert channel.events.index("stream") < channel.events.index("done")
+
+
+def test_a_card_action_closes_an_open_answer_stream_first(tmp_path):
+  """§3.3 invariant 4: any card interaction must close streaming before it is
+  handled, or the platform keeps animating while the click is processed."""
+  class _StopChannel(_TransportTurnChannel):
+    def __init__(self):
+      super().__init__(entity_ready=True)
+      self._messages.insert(1, IncomingMessage(
+        event_type="card.action.trigger", chat_id="oc_test",
+        operator_id="ou_user",
+        message_id="om_stop", action_value={"action": "stop"},
+        create_time="1.5",
+      ))
+
+  channel = _run_transport_turn(tmp_path, _StopChannel())
+  assert channel.stops >= 1
+  assert channel.events[0] == "stop-stream"

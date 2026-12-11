@@ -17,7 +17,7 @@ from nemo.cards import (
   _collapsible_thinking, _render_tool_lines,
   build_entity_working_card, entity_status_content, entity_step_element,
   entity_step_id, entity_timeline_children,
-  STATUS_ELEMENT_ID, TIMELINE_ELEMENT_ID,
+  ANSWER_ELEMENT_ID, STATUS_ELEMENT_ID, TIMELINE_ELEMENT_ID,
   LARK_CARD_BYTE_LIMIT, TIMELINE_CHAR_BUDGET, MAX_CHARTS_PER_CARD,
   MAX_CARD_ELEMENTS,
   card_content_bytes, is_card_oversized, timeline_overflows,
@@ -2801,11 +2801,13 @@ def test_build_entity_working_card_structure():
   assert card["header"]["title"]["content"] == _elapsed_title(25)
   elements = card["body"]["elements"]
   assert [el.get("element_id") or el["tag"] for el in elements] == [
-    STATUS_ELEMENT_ID, TIMELINE_ELEMENT_ID, "column_set"]
+    STATUS_ELEMENT_ID, ANSWER_ELEMENT_ID, TIMELINE_ELEMENT_ID, "column_set"]
   assert elements[0]["content"] == "`Bash`"
+  # Stage B target: blank placeholder until the final answer is streamed.
+  assert elements[1]["content"] == " "
   # Empty steps → an empty timeline (verified acceptable at create, spike3).
-  assert elements[1]["elements"] == []
-  assert elements[1]["header"]["title"]["content"] == "Thinking"
+  assert elements[2]["elements"] == []
+  assert elements[2]["header"]["title"]["content"] == "Thinking"
   assert card["config"]["update_multi"] is True
 
 

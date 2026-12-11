@@ -1862,6 +1862,10 @@ def _working_elements(
 
 STATUS_ELEMENT_ID = "status"
 TIMELINE_ELEMENT_ID = "timeline"
+#: The answer body. Empty (" " blank placeholder) while working; Stage B
+#: streams the final text into it. A whole PUT (Done) replaces the card, so
+#: the element only lives on the working-phase render.
+ANSWER_ELEMENT_ID = "answer"
 
 
 def entity_step_id(index: int) -> str:
@@ -1994,6 +1998,14 @@ def build_entity_working_card(
       compact_notice=compact_notice,
       current_tool=current_tool,
     ),
+  }, {
+    # Stage B target. Kept blank while working (the verified " " blank
+    # placeholder — Lark rejects a markdown element with empty content) and
+    # streamed once the final answer is known, right before the Done PUT
+    # replaces the card.
+    "tag": "markdown",
+    "element_id": ANSWER_ELEMENT_ID,
+    "content": " ",
   }]
   if answered_questions:
     elements.append(_answered_questions_element(answered_questions))

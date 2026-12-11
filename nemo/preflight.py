@@ -193,6 +193,17 @@ def cardkit_ready(chat_id: str = "") -> bool:
   return cardkit_enabled(chat_id) and _cached_capability == "ok"
 
 
+def cardkit_stream_enabled(chat_id: str = "") -> bool:
+  """Whether Stage B's typewriter answer is enabled for this chat.
+
+  Requires the entity transport (streaming_mode lives on the entity) and the
+  independent ``NEMO_CARDKIT_STREAM=0`` kill switch (CARDKIT_PLAN.md §5.1).
+  """
+  if os.environ.get("NEMO_CARDKIT_STREAM", "1").strip() == "0":
+    return False
+  return cardkit_ready(chat_id)
+
+
 def cardkit_capability() -> tuple[CardKitCapability | None, str]:
   """The cached startup-probe outcome (capability, detail) — for logs/tests.
 

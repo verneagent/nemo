@@ -13,7 +13,7 @@ from typing import Callable
 log = logging.getLogger(__name__)
 
 from . import preflight
-from .cards import STATUS_ELEMENT_ID, TIMELINE_ELEMENT_ID
+from .cards import ANSWER_ELEMENT_ID, STATUS_ELEMENT_ID, TIMELINE_ELEMENT_ID
 from .channel import CardRef, Channel, IncomingMessage
 from .config import load_credentials, load_relay_config
 from .lark import api as lark_api
@@ -798,6 +798,10 @@ class LarkChannel(Channel):
         card, "entity degraded", stale_message_id=ref.message_id)
     if err is None:
       self._edge_park = (0.0, "")
+      if plan.get("kind") == "whole":
+        # Q1 (§2.5): a whole PUT resets streaming_mode platform-side, so the
+        # local stream marker must not claim otherwise.
+        self._cardkit_streaming.discard(entity.card_id)
       self._register_cardkit_entity(ref.message_id, entity, card)
       if log.isEnabledFor(logging.DEBUG):
         log.debug(
@@ -825,6 +829,117 @@ class LarkChannel(Channel):
     return await self._cardkit_recover(
       card, f"Lark rejected the entity update (HTTP {err.code})",
       stale_message_id=ref.message_id)
+
+  @property
+  def _cardkit_streaming(self) -> set[str]:
+    """Card ids whose entity currently has ``streaming_mode`` ON.
+
+    Lazily created for the same reason as ``_cardkit_entities`` (tests build
+    channels with ``__new__``). The set is bookkeeping for the interaction
+    hook — the platform is the source of truth, and a whole PUT silently
+    clears its side (Q1), so entries are dropped on every PUT.
+    """
+    streaming = self.__dict__.get("_cardkit_streaming_ids")
+    if not isinstance(streaming, set):
+      streaming = set()
+      self.__dict__["_cardkit_streaming_ids"] = streaming
+    return streaming
+
+  async def stream_turn_answer(self, ref: CardRef, text: str) -> CardRef:
+    """Stage B: type the final answer onto the entity card (CARDKIT_PLAN.md §4).
+
+    Sequence (the ONLY order Lark accepts): streaming ON → content update →
+    streaming OFF. ``update_content`` answers 300309 without streaming on,
+    and 300309 would degrade the entity under ``CardEntity``'s business-error
+    policy — so OFF is attempted even when the update failed, and every
+    failure degrades to "just let Done replace the card", never to a raised
+    turn error. The Done PUT follows immediately and carries the same text.
+    """
+    if not ref.card_id:
+      return ref  # legacy card: nothing animatable
+    if not preflight.cardkit_stream_enabled(self.chat_id):
+      return ref
+    entry = self._cardkit_entities.get(ref.message_id)
+    if entry is None:
+      log.warning("answer stream skipped: entity card %s is unknown to this "
+                  "process (Done will replace it)", ref.message_id)
+      return ref
+    if not text.strip():
+      return ref
+    entity, stored = entry
+    try:
+      self._cardkit_stream_answer_ops(entity, text)
+    except urllib.error.HTTPError as e:
+      if e.code not in (401, 403):
+        log.warning("answer stream failed (HTTP %s) — Done still follows", e.code)
+        return ref
+      # Auth rejection: no op was applied. Refresh the token and retry once.
+      lark_auth.invalidate()
+      entity.refresh_token(self.token)
+      try:
+        self._cardkit_stream_answer_ops(entity, text)
+      except Exception as retry_err:  # noqa: BLE001 - reported, never fatal
+        log.warning("answer stream failed after token refresh (%s: %s) — "
+                    "Done still follows", type(retry_err).__name__, retry_err)
+        return ref
+    except Exception as e:  # noqa: BLE001 - Stage B must never fail the turn
+      log.warning("answer stream failed (%s: %s) — Done still follows",
+                  type(e).__name__, e)
+      return ref
+    self._cardkit_set_answer_snapshot(stored, text)
+    return ref
+
+  def _cardkit_stream_answer_ops(self, entity: CardEntity, text: str) -> None:
+    """The ON → update → OFF sequence; OFF is attempted on every path."""
+    entity.set_settings({"config": {"streaming_mode": True}})
+    self._cardkit_streaming.add(entity.card_id)
+    try:
+      entity.update_content(ANSWER_ELEMENT_ID, text)
+    finally:
+      try:
+        entity.set_settings({"config": {"streaming_mode": False}})
+      except Exception as e:  # noqa: BLE001 - must not block the Done PUT
+        log.warning("answer stream: failed to turn streaming off (%s: %s)",
+                    type(e).__name__, e)
+      finally:
+        self._cardkit_streaming.discard(entity.card_id)
+
+  async def stop_turn_answer_stream(self, ref: CardRef | None) -> None:
+    """Close an active answer stream on a card interaction (§3.3 invariant 4).
+
+    Best-effort and never raises: the interaction (Stop, picker) must be
+    handled even if Lark is unreachable. ``streaming_mode`` off is idempotent,
+    and a whole PUT/Done clears it platform-side anyway.
+    """
+    if ref is None or not ref.card_id:
+      return
+    entity = self._cardkit_entities.get(ref.message_id, (None, None))[0]
+    if entity is None:
+      return
+    if entity.card_id not in self._cardkit_streaming:
+      return
+    try:
+      entity.set_settings({"config": {"streaming_mode": False}})
+    except Exception as e:  # noqa: BLE001 - a click must never be swallowed
+      log.warning("answer stream: stop failed (%s: %s)", type(e).__name__, e)
+    finally:
+      self._cardkit_streaming.discard(entity.card_id)
+
+  @staticmethod
+  def _cardkit_set_answer_snapshot(card: JsonObject, text: str) -> None:
+    """Record the streamed text in the local render snapshot.
+
+    A later diff must not believe the answer is still blank; whole PUTs
+    replace the card anyway, but keeping the snapshot truthful costs nothing.
+    """
+    body = card.get("body")
+    elements = body.get("elements") if isinstance(body, dict) else None
+    if not isinstance(elements, list):
+      return
+    for el in elements:
+      if isinstance(el, dict) and el.get("element_id") == ANSWER_ELEMENT_ID:
+        el["content"] = text
+        return
 
   def _cardkit_run_ops(self, entity: CardEntity, plan: JsonObject) -> None:
     """Execute a plan's ops (synchronous — the CardKit API is urllib-based).
@@ -921,7 +1036,9 @@ class LarkChannel(Channel):
     if stale_message_id:
       # The old card will never be written again; drop its writer so no
       # stale ref can reach it (a later update then replaces it again).
-      self._cardkit_entities.pop(stale_message_id, None)
+      stale = self._cardkit_entities.pop(stale_message_id, None)
+      if stale is not None:
+        self._cardkit_streaming.discard(stale[0].card_id)
     if self.cardkit_entity_ready(self.chat_id):
       try:
         entity = CardEntity.create(self.token, card)

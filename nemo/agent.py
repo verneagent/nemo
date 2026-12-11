@@ -4229,6 +4229,14 @@ async def main_loop(
           # body, but keeping answer steps here preserves the working-phase
           # grouping inside the collapsible Thinking panel.
           thinking = list(_turn_steps[_turn_active_start:])
+          # Stage B (CARDKIT_PLAN.md §4): type the final answer onto the
+          # entity card before the Done PUT replaces it. A legacy card (and
+          # any channel without the entity transport) is a no-op, so the
+          # agent stays channel-agnostic. The channel always leaves streaming
+          # OFF — the Done PUT below requires it (Q1).
+          if _turn_card_ref is not None and final_text:
+            _adopt_turn_card(_await_channel(
+              channel.stream_turn_answer(_turn_card_ref, final_text)))
           if _turn_card_ref is not None:
             prev_id = _turn_card_id
             _adopt_turn_card(_update_done_card_with_fallback(
@@ -4632,6 +4640,11 @@ async def main_loop(
             continue
           # Handle Stop button card action (check authorization)
           if msg.event_type == "card.action.trigger":
+            # §3.3 invariant 4: an open answer stream must be closed before
+            # the interaction is handled, or the platform keeps animating the
+            # old update while the user's Stop/picker click is processed.
+            # Never raises (best-effort, see Channel.stop_turn_answer_stream).
+            await channel.stop_turn_answer_stream(_turn_card_ref)
             action = msg.action_value.get("action", "")
             if action == "shell_abort":
               job_id = str(msg.action_value.get("job_id", ""))
