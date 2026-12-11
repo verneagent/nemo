@@ -9,6 +9,8 @@ set it via mock.patch.dict, which overlays on top of this sanitized env.
 """
 
 import os
+import urllib.parse
+import urllib.request
 
 import pytest
 
@@ -38,3 +40,33 @@ def _hermetic_env(monkeypatch):
   # single source of truth for the variable names.
   for key in fork_workspace._GIT_ENV_LEAKS:
     monkeypatch.delenv(key, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_network(monkeypatch):
+  """Fail a UNIT test that reaches the real network instead of patching it.
+
+  A LarkChannel test that exercises the token-retry path and forgets to patch
+  ``lark_auth.get_token`` used to escape the suite and POST to Lark's real
+  token endpoint; the only symptom was a confusing
+  ``RuntimeError: Token error: {'code': 10003 ...}`` (2026-12-11, Stage A2b1).
+  Silent real traffic makes tests slow, flaky and dependent on credentials.
+
+  The guard sits on the single network boundary (``urllib.request.urlopen``)
+  and passes loopback through (tests spawn local HTTP servers). A test that
+  needs a canned response patches ``urllib.request.urlopen`` or the caller
+  itself, which overrides this fixture for the duration of that patch.
+  """
+  real_urlopen = urllib.request.urlopen
+
+  def guarded(url, *args, **kwargs):
+    full = url.full_url if isinstance(url, urllib.request.Request) else str(url)
+    parsed = urllib.parse.urlsplit(full)
+    loopback = ("127.0.0.1", "localhost", "::1")
+    if parsed.scheme not in ("http", "https") or parsed.hostname in loopback:
+      return real_urlopen(url, *args, **kwargs)
+    raise AssertionError(
+      f"unit test attempted a real network call to {full!r}; patch the "
+      "caller (e.g. nemo.lark.auth.get_token) or urllib.request.urlopen")
+
+  monkeypatch.setattr(urllib.request, "urlopen", guarded)

@@ -5,6 +5,8 @@ import json
 import urllib.error
 from unittest import mock
 
+import pytest
+
 from nemo.agent_factory import MediaVision
 from nemo.channel import IncomingMessage
 from nemo.lark import card_doc
@@ -1559,3 +1561,17 @@ def test_control_without_the_strip_the_legacy_fallback_leaks_element_ids():
     asyncio.run(ch.send_turn_card(ch.chat_id, card))
 
   assert "element_id" in json.dumps(mock_send.call_args[0][2])
+
+
+def test_a_forgotten_get_token_patch_fails_instead_of_reaching_lark():
+  """The hermetic-network guard (tests/conftest.py) in action.
+
+  These tests exercise the token-RETRY path, and a missing ``get_token``
+  patch once escaped the suite to Lark's real token endpoint (symptom: a
+  confusing ``RuntimeError: Token error: {'code': 10003 ...}``). The guard
+  turns that into a self-explanatory failure before any HTTP happens."""
+  from nemo.lark import auth
+
+  auth.invalidate()
+  with pytest.raises(AssertionError, match="real network call"):
+    auth.get_token("cli_not_real", "secret")
