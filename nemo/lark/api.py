@@ -7,6 +7,7 @@ import logging
 import os
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 log = logging.getLogger(__name__)
@@ -179,9 +180,24 @@ def get_chat_info(token: str, chat_id: str) -> JsonObject:
   return data.get("data", {})
 
 
-def get_message(token: str, message_id: str) -> JsonObject:
-  """Fetch a message by ID. Returns the message item dict."""
+#: ``card_msg_content_type`` value that asks Lark for the card JSON that was
+#: actually sent, instead of its lossy rendering (title + image placeholders).
+CARD_MSG_USER_CONTENT = "user_card_content"
+
+
+def get_message(token: str, message_id: str, *,
+                card_msg_content_type: str | None = None) -> JsonObject:
+  """Fetch a message by ID. Returns the message item dict.
+
+  Interactive cards are lossy by default: Lark returns the *received-message*
+  shape (a title plus image placeholders), so the body text a bot sent is
+  unrecoverable. Passing ``card_msg_content_type="user_card_content"``
+  returns the original card JSON instead (1.0 vs 2.0 told apart by the
+  ``schema`` field). The parameter only affects card messages.
+  """
   url = f"{BASE_URL}/im/v1/messages/{message_id}"
+  if card_msg_content_type:
+    url += f"?card_msg_content_type={urllib.parse.quote(card_msg_content_type)}"
   data = _request(url, token)
   if data.get("code") != 0:
     return {}

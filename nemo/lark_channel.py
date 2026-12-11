@@ -133,9 +133,11 @@ def _to_incoming(
         f"image — NEVER guess or describe its contents from context.)")
 
   # Enrich: fetch reply parent context.
-  # Prefer the parent_lookup callback (nemo's own DB) first — Lark's
-  # get_message API loses interactive card body content, so quoting a bot
-  # card would otherwise yield just "[interactive]".
+  # Prefer the parent_lookup callback (nemo's own DB) first — it is cheap and
+  # returns the answer text nemo actually sent. Lark's own copy of a card is
+  # only reachable with card_msg_content_type=user_card_content; without it
+  # the API returns the lossy received-message shape and quoting a bot card
+  # would yield just "[interactive]".
   if event.parent_id:
     parent_text = ""
     if parent_lookup is not None:
@@ -145,7 +147,10 @@ def _to_incoming(
         log.warning("parent_lookup failed: %s", e)
     if not parent_text and token:
       try:
-        parent = lark_api.get_message(token, event.parent_id)
+        parent = lark_api.get_message(
+          token, event.parent_id,
+          card_msg_content_type=lark_api.CARD_MSG_USER_CONTENT,
+        )
         parent_text = _extract_message_text(parent)
       except Exception as e:
         log.warning("Failed to fetch parent message: %s", e)
@@ -175,12 +180,16 @@ def _to_incoming(
   # incoming text is empty or a bare placeholder. The relay may deliver
   # '[interactive message]' (older relay without an interactive branch) and
   # the direct event path may deliver '' — both lose the card content.
-  # get_message always returns the card in simplified form, so we can
-  # re-extract the title/text here regardless of what the relay forwarded.
+  # Ask for the ORIGINAL card JSON: the default shape is the lossy
+  # received-message rendering (title + image placeholders), which drops the
+  # body text nemo (or another bot) actually sent.
   if msg_type == "interactive" and event.message_id and token and (
       text.strip() in ("", "[interactive message]", "[interactive]")):
     try:
-      msg = lark_api.get_message(token, event.message_id)
+      msg = lark_api.get_message(
+        token, event.message_id,
+        card_msg_content_type=lark_api.CARD_MSG_USER_CONTENT,
+      )
       text = _extract_message_text(msg) or text
       log.info("Recovered card text via get_message: %s", text[:40])
     except Exception as e:
