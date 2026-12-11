@@ -1,0 +1,451 @@
+# CardKit 组件级 API + 流式文本 — 实施计划
+
+状态：草案，等待 Phase 0 验证
+范围：`nemo` 主对话的 turn 卡片
+最后更新：2026-12-11
+
+---
+
+## 0. 结论摘要
+
+- **目标**：把 turn 卡片从“每次 progress 都重建整卡并 PATCH”迁移到 CardKit 的组件级增量更新，
+  并在此基础上提供答案的流式（打字机）呈现。
+- **最大收益**：解决 2026-11-15 edge-403 事故的根因——整卡 PATCH 的 payload 与频率压力。
+- **不是重写**：legacy PATCH 路径永久保留，作为每张卡创建时即可选定的传输方式。
+- **安全策略**：拆成三个可独立回滚的阶段（A 传输 / B 假流式 / C 真流式），
+  先做风险最低、收益最大的 Stage A。
+- **前置门槛**：Phase 0 必须先验证 4 个假设，其中 3 个不验证就不能写实现
+  （见 §2.4）。
+
+---
+
+## 1. 背景
+
+### 1.1 现状链路
+
+```
+turn event (ProgressEvent)
+  → agent.py::_update_working()
+  → cards.build_turn_card("working", ...)      # 从头构建整张卡
+  → channel.update_progress_card(message_id, card)
+  → lark_api.update_card()                     # PATCH /im/v1/messages/:id
+```
+
+关键代码位置：
+
+| 位置 | 作用 |
+| --- | --- |
+| `nemo/cards.py:1647` `build_turn_card()` | 按 phase 构建完整卡片 JSON |
+| `nemo/cards.py:1593` `_working_elements()` | working 卡的元素布局（状态行、时间线、Stop） |
+| `nemo/agent.py:3861` `_update_working()` | 每次事件重绘整卡 |
+| `nemo/agent.py:72` `PROGRESS_PATCH_MIN_INTERVAL=1.0s` | progress 刷新节流 |
+| `nemo/agent.py:63` `TURN_CARD_ROLLOVER_BYTE_LIMIT=22000` | 整卡超过 22KB 时切 part |
+| `nemo/lark_channel.py:39` `EDGE_403_COOLDOWN=15s` | edge 403 后暂停 progress 刷新 |
+| `nemo/lark_channel.py:548` `update_card()` | PATCH，失败时发替换卡 |
+| `nemo/lark_channel.py:561` `update_progress_card()` | progress 专用：edge 403 时丢弃而非换卡 |
+| `nemo/lark/api.py:104` `update_card()` | PATCH 实现，含 230099 去 schema 兜底 |
+
+### 1.2 三个真实痛点
+
+**P1 — 整卡重绘导致的 edge-403 风险**
+
+每个 progress event 都重建并 PATCH 整张卡。工具密集的回合会产生每秒多次 PATCH；
+2026-11-15 的 `oc_9d7ad8e2…` 事故中，volc-dcdn 对卡片编辑封锁了一分钟，
+期间一只回合被拆成了五张 “Working…” 卡。事故后加入了 1 秒节流，
+但这是用**减少信息新鲜度**换稳定性，且并未消除单次 payload 最大可达 ~22KB 的事实。
+
+**P2 — 回答没有流式**
+
+`AnswerEvent` 只在整个回答完成时发出（`claude_turn.py:592/1156/1413`、
+`opencode_agent.py:256`、`codex_agent.py:415`），Working 卡在整个生成期间只有工具时间线。
+用户无法看到回答正在生成，这与 CLI 体验差距最大。
+
+**P3 — 长回合的卡片膨胀**
+
+时间线随回合增长，整卡最终撞上 22KB rollover 阈值，回合被切成多张卡，
+破坏“一回合一张卡”的模型。组件化后时间线用 `append` 增量添加，
+不再每次重发；但 30KB / 200 组件的卡片上限仍然存在，rollover 不能删除。
+
+### 1.3 非目标
+
+- 不迁移 Monitor 卡、fork/consult 卡、AskUserQuestion 独立卡（首期只做主 turn 卡）。
+- 不把 CardKit 作为唯一路径；legacy PATCH 永久保留。
+- 不解决 30KB / 200 组件上限。
+- 不解决初次发送卡片时的 edge 403。
+- 不改变 relay：CardKit 是出站 API，relay 无需改动。
+
+---
+
+## 2. API 事实（已从官方文档核实）
+
+来源：
+- https://open.feishu.cn/document/cardkit-v1/streaming-updates-openapi-overview
+- https://open.feishu.cn/document/cardkit-v1/card/create
+- https://open.feishu.cn/document/cardkit-v1/card/update
+- https://open.feishu.cn/document/cardkit-v1/card/settings
+- https://open.feishu.cn/document/cardkit-v1/card-element/content
+- https://open.feishu.cn/document/cardkit-v1/card-element/create
+- https://open.feishu.cn/document/cardkit-v1/card-element/patch
+- https://open.feishu.cn/document/cardkit-v1/feishu-card-resource-overview
+
+### 2.1 端点
+
+| 操作 | 方法与路径 | 关键请求字段 |
+| --- | --- | --- |
+| 创建卡片实体 | `POST /open-apis/cardkit/v1/cards` | `type="card_json"`, `data="<卡 JSON 字符串>"` |
+| 发送实体 | `POST /open-apis/im/v1/messages?receive_id_type=chat_id` | `msg_type="interactive"`, `content={"type":"card","data":{"card_id":…}}` |
+| 全量更新实体 | `PUT /open-apis/cardkit/v1/cards/:card_id` | `card`, `sequence`, `uuid` |
+| 更新卡片配置 | `PATCH /open-apis/cardkit/v1/cards/:card_id/settings` | `settings="<JSON 字符串>"`, `sequence`, `uuid` |
+| 流式更新文本 | `PUT /open-apis/cardkit/v1/cards/:card_id/elements/:element_id/content` | `content`（1–100000 字符）, `sequence`, `uuid` |
+| 新增组件 | `POST /open-apis/cardkit/v1/cards/:card_id/elements` | `type=append/insert_after/insert_before`, `target_element_id`, `elements`, `sequence`, `uuid` |
+| 更新组件属性 | `PATCH /open-apis/cardkit/v1/cards/:card_id/elements/:element_id` | 组件 patch, `sequence`, `uuid` |
+| 删除组件 | `DELETE /open-apis/cardkit/v1/cards/:card_id/elements/:element_id` | `sequence`, `uuid` |
+| 批量更新 | `POST /open-apis/cardkit/v1/cards/:card_id/batch_update` | 多个元素操作，单次提交 |
+
+可用的 `append` 目标包括容器类组件（`collapsible_panel` 等），
+因此时间线可以在面板内部追加。
+
+### 2.2 限制
+
+| 限制 | 值 | 影响 |
+| --- | --- | --- |
+| 单卡操作频率 | 10 次/秒 | 流式推送与 progress 更新共享此配额 |
+| 接口频率 | 1000 次/分钟、50 次/秒 | 全局 |
+| `sequence` | int32，1–2147483647，**严格递增** | 错序报 `300317` |
+| 卡片实体有效期 | 14 天 | 过期报 `200750` |
+| 流式模式自动关闭 | 开启后 10 分钟 | 长回答需自管时限 |
+| 卡片体积 | < 30KB | 与 PATCH 相同，未改善 |
+| 卡片结构 | 仅 JSON 2.0 | 230099 去 schema 兜底路径不能建实体 |
+| 客户端 | ≥ 7.20 | 低版本显示升级提示 |
+| 权限 | `cardkit:card:write` | 需开发者后台手动授权 |
+| 发送限制 | 实体只能发送一次，且必须由创建应用发送 | 每次换卡都要重新创建 |
+
+### 2.3 流式模式语义（重要）
+
+- 流式文本接口接收**全量累计文本**，平台自行计算前缀增量并做打字机渲染。
+  新旧文本前缀不一致时全量直接上屏，无打字机效果。
+- **流式模式开启期间，卡片交互回调无法更新卡片。**
+  回调本身仍会到达、业务逻辑仍可执行；不能做的是“在回调响应里返回新卡”
+  以及“收到回调后立即调更新接口”。必须先 `streaming_mode=false`。
+- 流式期间卡片不可转发；消息预览显示 `[生成中...]` 或自定义摘要。
+- 文档称流式模式下调用卡片/组件接口不触发 QPS 限制；
+  单卡 10 次/秒的建议上限是否同时豁免，Phase 0 实测确认。
+
+### 2.4 仍未验证的假设（Phase 0 Gate）
+
+以下 4 项必须在写实现前实测，结果直接决定架构：
+
+| # | 假设 | 不成立时的对策 |
+| --- | --- | --- |
+| G1 | 实体消息仍可用 `PATCH /im/v1/messages/:id` 更新 | 回退链改为：同 uuid 重试 → 整卡 PUT → 发新卡 |
+| G2 | thread reply 接受卡片实体（topic 群 / `/fork`） | 这两类场景固定走 legacy |
+| G3 | `include_partial_messages` 的流与 `ResultLedger` / steer drain / idle drainer 兼容 | Stage C 暂缓，只保留 Stage B |
+| G4 | 本 tenant 的 `cardkit:card:write` 已授权，且流式 QPS 豁免符合文档 | 自动降级为 legacy，并在启动日志中写明 |
+
+---
+
+## 3. 架构设计
+
+### 3.1 核心原则：一张卡，一条路
+
+**传输方式在卡片创建时选定，之后终身不混用。**
+
+- legacy 卡：`message_id` + `PATCH`
+- entity 卡：`card_id` + CardKit 操作
+
+禁止在同一张卡上交替使用两种传输，除非 G1 证明安全。理由是：
+Lark 侧的卡片状态是唯一真相，混用会让本地对“卡上现在有什么”的假设与平台不一致；
+一旦不一致，任何增量更新都可能覆盖或丢失内容。
+
+### 3.2 数据结构
+
+```python
+@dataclass(frozen=True)
+class CardRef:
+  """A card handle. ``card_id`` empty means a legacy message-backed card."""
+  message_id: str
+  card_id: str = ""
+  sequence: int = 0        # only meaningful for entity cards
+
+
+class CardEntity:
+  """Owns the sequence counter and idempotency keys for one card entity.
+
+  Thread-safe: ``turn_ctx.redraw`` may be called from tool-handler threads.
+  """
+  def __init__(self, token: str, card_id: str) -> None: ...
+
+  def next_sequence(self) -> int:
+    """Strictly increasing, thread-safe. Consumed at send time."""
+
+  def update_whole(self, card: JsonObject) -> None: ...
+  def update_content(self, element_id: str, content: str) -> None: ...
+  def add_elements(
+    self, *, mode: str, target: str, elements: list[JsonObject],
+  ) -> None: ...
+  def patch_element(self, element_id: str, patch: JsonObject) -> None: ...
+  def set_settings(self, settings: JsonObject) -> None: ...
+```
+
+重试语义：
+
+- 每个逻辑操作生成一个 `uuid`；**重试复用同一 uuid 和同一 sequence**。
+  若首次实际已生效，重试是幂等 no-op；若未生效，重试补上。
+- `sequence` 在发送前分配。收到 `300317` 说明有另一个写者或状态已损坏：
+  不盲目递增重试，记录日志并把该卡降级为“发新卡”。
+- 收到 `200750`（实体过期）同样降级为发新卡。
+
+### 3.3 不变量（实现时必须由测试钉住）
+
+1. **单写者**：一张 entity 卡的 `sequence` 只能由该卡唯一的 `CardEntity` 实例推进。
+2. **单调递增**：任何 CardKit 调用的 sequence 都大于此前所有调用。
+3. **传输终身制**：`CardRef` 创建后不允许在 legacy / entity 之间切换。
+4. **流式状态机**：`off → on(首个文本块) → off(任何卡片交互 / Done / 结构更新之前)`。
+5. **最终卡片不丢**：任何传输失败都必须落到“发新卡”，不能静默丢弃 Done/Error。
+6. **现有的不变量继续有效**：edge 403 不得触发替换卡；最终卡永不丢弃；
+   `stop_task` 单调用点等既有约束不受影响。
+
+### 3.4 回退链
+
+```
+组件更新
+  → 失败（重试同 uuid 一次）
+  → 整卡 PUT /cards/:card_id
+  → 失败（200750 / 300317 / 网络）
+  → 创建新实体 + 发送新卡（沿用 _replace_card 的 message_id 重定向契约）
+  → 若 CardKit 整体不可用
+  → legacy PATCH 整卡
+```
+
+注意：回退到 legacy 只允许发生在**新卡**上，不允许对已有 entity 卡 PATCH（除非 G1 通过）。
+
+### 3.5 元素 ID 规划
+
+`element_id` 需在卡片内全局唯一，且 `target_element_id` 的校验长度为 1–20 字符。
+
+| element_id | 组件 | 更新方式 |
+| --- | --- | --- |
+| `status` | markdown，state/rate-limit/compact 提示位 | `PATCH` 属性或 `content` |
+| `timeline` | collapsible_panel | `append` 子元素 |
+| `step_N` | 时间线条目 | 创建后不再改 |
+| `answer` | markdown，答案正文 | `content`（流式） |
+| `stop` | button | 属性更新（state） |
+
+ID 由 turn 级别的分配器产生，不能依赖 `build_turn_card()` 每次重新计算；
+否则同一元素在两次构建中会拿到不同 ID，增量更新就会找错目标。
+
+### 3.6 流式事件
+
+```python
+@dataclass
+class TextDeltaEvent:
+  """Accumulated visible text for the CURRENT assistant message.
+
+  CardKit streams full content and computes the prefix delta itself, so the
+  event carries the accumulated string, not a delta. ``query_seq`` identifies
+  the assistant message / steered query this text belongs to; the consumer
+  resets its accumulator when it changes.
+  """
+  text: str
+  query_seq: int = 0
+```
+
+- `AnswerEvent` 仍是 Done 卡正文的唯一权威来源。
+- `TextDeltaEvent` 只用于显示，绝不参与“这一回合回答了什么”的判定。
+
+---
+
+## 4. 分阶段实施
+
+### Phase 0 — 验证 Gate（S）
+
+**交付物**
+
+1. 可丢弃的 spike 脚本（放 `$TMPDIR`，不进仓库）：
+   create entity → send 到临时群 → settings 开流式 → content 更新 → settings 关 →
+   用 `card_msg_content_type=user_card_content` 读回卡片。
+2. 实测记录：每步耗时、payload 大小、错误码；G1–G4 的结论。
+3. `nemo/preflight.py` 增加能力探测（只在 CardKit 开启时执行）：
+   `cardkit:card:write` 缺失时返回明确错误，由启动逻辑降级而非崩溃。
+
+**出口条件**
+
+- G1–G4 全部有明确结论并写入本文档。
+- 至少一条线程回复实体卡的结论（G2）。
+- 权限缺失时 legacy 路径可正常启动。
+
+### Stage A — 传输 + 组件级更新（M–L）
+
+**不引入流式、不打开 partial messages。** 目标：每个事件的最终卡片与今天逐字节等价，
+只是网络调用从“整卡 PATCH”变为“组件增量”。
+
+**改动**
+
+| 文件 | 改动 |
+| --- | --- |
+| `nemo/lark/api.py` | 新增 CardKit 端点封装；错误码映射为类型化异常 |
+| `nemo/lark/cardkit.py`（新） | `CardEntity`：sequence/uuid/重试/降级 |
+| `nemo/channel.py` | `CardRef`；新增带默认回退的元素级方法 |
+| `nemo/lark_channel.py` | 实现 entity 路径；`update_progress_card` 增加按 `card_id` 的 edge 暂停 |
+| `nemo/cards.py` | 元素级 builder（status/step/answer/stop）；稳定 element_id |
+| `nemo/agent.py` | `_update_working` 分三类：append step / patch status / 整卡结构更新 |
+| `nemo/db.py` | `working_state` 增加可空 `card_id` 列（幂等迁移） |
+
+**行为规则**
+
+- 新 step：`add_elements(append, target="timeline")`。
+- 状态行变化：`patch_element("status")` 或 `update_content("status")`。
+- AskUserQuestion / 按钮结构变化：整卡更新（频率低）。
+- 节流：元素级阈值从 1s 降到可配置（默认 250ms），
+  通过 `NEMO_CARDKIT_MIN_INTERVAL` 控制；Done/notice 仍 `force=True`。
+- rollover：判定逻辑不变，仍按累计卡大小计算。
+- Done/Error/Stopped：一次整卡 `PUT`；若实体不可用，发新卡。
+
+**测试**
+
+- `tests/test_cardkit.py`
+  - URL / body / sequence 严格递增
+  - 重试复用 uuid + sequence
+  - `200750` / `300317` 映射到类型化异常并触发降级
+  - 并发两次 `next_sequence()` 不重复
+- `tests/test_agent.py`
+  - 一回合只产生一个 message_id
+  - 结构变化走整卡，普通 step 走 append
+- **等价性测试**（关键）
+  - `test_cardkit_and_legacy_render_the_same_final_card`：
+    同一事件序列分别驱动两条传输，最终卡片 dict 完全相等。
+- **永久对照**
+  - `test_control_mixing_transports_on_one_card_is_rejected`
+  - `test_control_without_the_fallback_a_failed_element_update_drops_the_card`
+
+**出口条件**
+
+- 真实群里跑 48 小时，edge 403 发生率为 0。
+- 每回合 CardKit 调用数与字节数低于 legacy（日志统计）。
+- 等价性测试与全部既有回归绿。
+
+### Stage B — 假流式 / 打字机（M）
+
+**不碰 SDK、不碰 turn 事件。** 在推送最终 `AnswerEvent` 时：
+
+1. `set_settings({"config":{"streaming_mode":true}})`。
+2. `update_content("answer", full_text)` 一次。
+3. `set_settings({"config":{"streaming_mode":false}})`。
+4. 推送最终 Done 卡（整卡 PUT）。
+
+平台会按前缀增量把全文以打字机效果上屏。该阶段独立开关 `NEMO_CARDKIT_STREAM=0`。
+
+**风险与规则**
+
+- 任何卡片交互到达时，先关流式再处理（见 §3.3 不变量 4）。
+- 关闭流式失败时，仍然执行最终整卡更新；日志记录，不阻塞 Done。
+- 流式卡片在关闭前不可转发——Done 前必须关闭。
+
+**出口条件**
+
+- 临时群目视确认打字机效果。
+- Stop 点击在流式中仍然即时生效（测一个显式用例）。
+
+### Stage C — 真流式 / token 级（L，依赖适配器）
+
+**改动**
+
+- `turn.py`：`TextDeltaEvent`（累计文本 + query_seq）。
+- `claude_agent.py:1930` `_build_options()`：`include_partial_messages=True`
+  （`claude_agent_sdk` 已确认支持该字段）。
+- `claude_turn.py`：在 SDK loop 的消息分发处识别 `StreamEvent`，
+  把 `content_block_delta.text_delta` 映射为事件；不修改 `ResultLedger` 的计数逻辑。
+- `agent.py`：首个 delta → 开流式；按“≥120ms 且新增 ≥40 字符”推送；
+  `query_seq` 变化时清空累加器。
+- `codex_agent.py` / `opencode_agent.py`：sidecar 能提供增量就接，不能则不产生事件，
+  自动退化为 Stage B 的效果。
+
+**必须先证明**
+
+- G3：partial 流不影响 `ResultLedger`、steer 边界、idle drainer。
+  以测试而非推理证明。
+- steer 后第二段回答的 delta 不会拼进第一段（`query_seq` 用例）。
+
+**开关**：`NEMO_STREAM_ANSWER=0` 独立关闭。
+
+### Phase 4 — 持久化与恢复（S）
+
+- `working_state` 增加 `card_id`；`TurnCardCtx` 增加 `card_id` / `streaming`。
+- 重启后 working 卡本就放弃；`card_id` 缺失直接走 legacy，不是错误。
+- 只为后续 Monitor/后台卡片的实体化预留，不在本期实现。
+
+### Phase 5 — 验证与观测（M）
+
+- `scripts/e2e_test.py --cardkit`：真实 Lark 跑一回合；
+  用 Tier 1 的 `card_msg_content_type=user_card_content` 读回最终卡体并断言内容。
+- 指标（日志结构化输出）：
+  - 回合内 CardKit 调用次数、总字节数
+  - edge 403 次数、progress 刷新丢弃次数
+  - 首个可见回答文本的延迟
+  - 流式开启时长、是否按时关闭
+- 对照：`NEMO_CARDKIT=0` 跑同一 e2e，比较调用量与结果。
+
+---
+
+## 5. 共存与回滚
+
+### 5.1 开关
+
+| 环境变量 | 作用 | 默认 |
+| --- | --- | --- |
+| `NEMO_CARDKIT` | `0` 强制全量 legacy（含不启用流式） | `1` |
+| `NEMO_CARDKIT_STREAM` | Stage B 打字机 | `1`（Stage B 上线后） |
+| `NEMO_STREAM_ANSWER` | Stage C token 级流式 | `0`（灰度后开） |
+| `NEMO_CARDKIT_CHATS` | 允许使用 CardKit 的 chat 白名单（金丝雀） | 空 = 全部 |
+| `NEMO_CARDKIT_MIN_INTERVAL` | 元素级节流（秒） | `0.25` |
+
+### 5.2 自动降级
+
+- 启动时权限探测失败 → 整个进程 legacy，`log.warning` 写明缺 `cardkit:card:write`。
+- 单卡实体过期 / sequence 错乱 → 该卡降级为发新卡。
+- thread / fork / 模板卡 / 230099 兜底路径 → 固定 legacy。
+
+### 5.3 共存约束
+
+- 两条路径共用 `cards.py` 与事件循环，仅传输层分叉；
+  这是防止行为漂移的唯一结构性保障。
+- 数据库兼容：`card_id` 可空；旧 daemon 忽略新列。
+- **禁止**在同一张已发送的卡上混用传输方式（除非 G1 通过）。
+- 不允许“运行时悄悄从 CardKit 退回 PATCH 当前卡”；回退必须换卡。
+
+---
+
+## 6. 风险登记册
+
+| 风险 | 概率 | 影响 | 缓解 |
+| --- | --- | --- | --- |
+| 实体消息不可 PATCH，回退链设计错误 | 中 | 高 | Phase 0 G1；回退改为发新卡 |
+| thread 不支持实体卡 | 中 | 中 | G2；这两类场景固定 legacy |
+| 流式中丢弃用户交互反馈 | 中 | 高 | 状态机 + 交互入口集中关闭 + 显式用例 |
+| partial 流破坏 ResultLedger | 低 | 极高 | G3；测试证明后才开 Stage C |
+| steer 文本串段 | 中 | 中 | `query_seq` 累加器重置 |
+| `cardkit:card:write` 未授权 | 中 | 低 | 自动降级 + preflight 明确报错 |
+| 230099 兜底卡无法实体化 | 低 | 低 | 该路径固定 legacy |
+| 10 次/秒配额与流式推送冲突 | 中 | 中 | 节流参数化；Phase 0 实测 |
+| 流式 10 分钟自动关闭 | 低 | 中 | 超时前主动关闭；超时后按普通更新继续 |
+| 双写者导致 sequence 错乱 | 低 | 高 | 单 `CardEntity` + 锁 + 对照测试 |
+
+---
+
+## 7. 开放问题
+
+1. `PUT` 整卡是否会把 `streaming_mode` 重置？若会，Done 前的关闭顺序需要固定。
+2. 关闭流式时，尚未上屏的打字机队列是立即补全还是继续播放？
+3. `batch_update` 的单次操作上限与顺序保证。
+4. 实体卡在 thread reply 中的 `message_id` 与 `thread_id` 返回形态是否一致。
+5. 单卡 10 次/秒在流式模式下是否也被豁免（文档表述有歧义）。
+
+---
+
+## 8. 建议执行顺序
+
+1. Phase 0（半天内可出结论），把 G1–G4 写回本文档。
+2. Stage A 单独上线；它在不改变任何用户可见行为的前提下解决 P1，
+   失败代价仅是退回 legacy。
+3. Stage A 稳定后做 Stage B；这是一个独立的、可目视验证的体验提升。
+4. Stage C 最后做，且必须先完成 G3 的测试证明。
