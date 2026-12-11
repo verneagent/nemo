@@ -711,3 +711,179 @@ def reply_sticker(token: str, message_id: str, sticker_id: str) -> str:
   if data.get("code") == 0:
     return data["data"]["message_id"]
   raise RuntimeError(f"Failed to reply sticker: {data}")
+
+
+# ---------------------------------------------------------------------------
+# CardKit — card entity endpoints (CARDKIT_PLAN.md §2.3)
+#
+# Business errors arrive as HTTP 4xx WITH a JSON body, so ``_request``
+# returns them as a parsed dict; ``_cardkit_call`` maps the code to a typed
+# exception. A non-JSON 4xx (edge/WAF 403) still surfaces as
+# ``HTTPErrorWithBody`` from ``_request`` — callers classify edge vs Lark
+# exactly like the im endpoints.
+# ---------------------------------------------------------------------------
+
+class CardKitError(RuntimeError):
+  """A CardKit endpoint answered a non-zero business ``code``."""
+
+  def __init__(self, code: int, msg: str) -> None:
+    super().__init__(f"CardKit error {code}: {msg}")
+    self.code = code
+    self.msg = msg
+
+
+class CardKitSequenceError(CardKitError):
+  """300317 — sequence was not strictly increasing: another writer touched
+  the entity or local state is corrupted. Never blindly re-increment; the
+  card must degrade (whole PUT, then new card)."""
+
+
+class CardKitEntityExpiredError(CardKitError):
+  """200750 — the entity passed its 14-day lifetime. Degrade to a new card."""
+
+
+class CardKitEntityAbsentError(CardKitError):
+  """200740 — the card entity does not exist."""
+
+
+class CardKitUuidConflictError(CardKitError):
+  """200770 — an operation with this uuid already applied. On a RETRY this
+  means the first attempt actually succeeded: an idempotent no-op, not a
+  failure."""
+
+
+def _cardkit_error(code: object, msg: str) -> CardKitError:
+  if code == 300317:
+    return CardKitSequenceError(300317, msg)
+  if code == 200750:
+    return CardKitEntityExpiredError(200750, msg)
+  if code == 200740:
+    return CardKitEntityAbsentError(200740, msg)
+  if code == 200770:
+    return CardKitUuidConflictError(200770, msg)
+  return CardKitError(code if isinstance(code, int) else -1, msg)
+
+
+def _cardkit_call(url: str, token: str, payload: JsonObject,
+                  method: str) -> JsonObject:
+  """Call a CardKit endpoint; raise the typed error on a non-zero code."""
+  data = _request(url, token, payload, method=method)
+  code = data.get("code")
+  if code == 0:
+    return data
+  raise _cardkit_error(code, str(data.get("msg", "")))
+
+
+def cardkit_create_card(token: str, card: JsonObject) -> str:
+  """Create a card ENTITY. Returns ``card_id``.
+
+  The card must be schema 2.0 and ``update_multi`` must not be false
+  (300302). Only the creating app may send the entity (300311), and only
+  once.
+  """
+  url = f"{BASE_URL}/cardkit/v1/cards"
+  payload = {"type": "card_json", "data": json.dumps(card)}
+  data = _cardkit_call(url, token, payload, method="POST")
+  card_id = str((data.get("data") or {}).get("card_id") or "")
+  if not card_id:
+    raise CardKitError(-1, f"create returned no card_id: {data}")
+  return card_id
+
+
+def cardkit_send_entity(token: str, chat_id: str, card_id: str) -> str:
+  """Send an entity card as an interactive message. Returns ``message_id``.
+
+  Wire shape differs from ``send_card``: the content is an entity REFERENCE
+  (``{"type": "card", "data": {"card_id": …}}``), not the card JSON, so the
+  230099 schema-strip fallback does not apply here.
+  """
+  url = f"{BASE_URL}/im/v1/messages?receive_id_type=chat_id"
+  payload = {
+    "receive_id": chat_id,
+    "msg_type": "interactive",
+    "content": json.dumps({"type": "card", "data": {"card_id": card_id}}),
+  }
+  data = _request(url, token, payload)
+  if data.get("code") == 0:
+    return data["data"]["message_id"]
+  raise RuntimeError(f"Failed to send entity card: {data}")
+
+
+def cardkit_update_card(token: str, card_id: str, card: JsonObject, *,
+                        sequence: int, uuid: str) -> None:
+  """Whole-card update of an entity (PUT /cards/:card_id)."""
+  url = f"{BASE_URL}/cardkit/v1/cards/{card_id}"
+  payload = {
+    "card": {"type": "card_json", "data": json.dumps(card)},
+    "uuid": uuid,
+    "sequence": sequence,
+  }
+  _cardkit_call(url, token, payload, method="PUT")
+
+
+def cardkit_update_element_content(token: str, card_id: str, element_id: str,
+                                   content: str, *, sequence: int,
+                                   uuid: str) -> None:
+  """Full-text update of one markdown/plain_text element.
+
+  Requires ``streaming_mode`` ON for the entity (300309 otherwise); content
+  is 1–100000 chars and the element must be plain_text/markdown (300310).
+  Stage B/C only — Stage A status updates go through ``patch_element``.
+  """
+  url = (f"{BASE_URL}/cardkit/v1/cards/{card_id}"
+         f"/elements/{element_id}/content")
+  payload = {"uuid": uuid, "content": content, "sequence": sequence}
+  _cardkit_call(url, token, payload, method="PUT")
+
+
+def cardkit_add_elements(token: str, card_id: str, *, mode: str,
+                         target: str, elements: list[JsonObject],
+                         sequence: int, uuid: str) -> None:
+  """Append (or insert_before/insert_after) elements into a container.
+
+  ``elements`` is serialized as a JSON string per the API. An ``append``
+  target must be a container component (e.g. collapsible_panel); an empty
+  ``target`` appends to the end of the body.
+  """
+  url = f"{BASE_URL}/cardkit/v1/cards/{card_id}/elements"
+  payload: JsonObject = {
+    "type": mode,
+    "uuid": uuid,
+    "sequence": sequence,
+    "elements": json.dumps(elements),
+  }
+  if target:
+    payload["target_element_id"] = target
+  _cardkit_call(url, token, payload, method="POST")
+
+
+def cardkit_patch_element(token: str, card_id: str, element_id: str,
+                          patch: JsonObject, *, sequence: int,
+                          uuid: str) -> None:
+  """Update one element's attributes (PATCH /elements/:element_id).
+
+  The attributes go in ``partial_element`` as a JSON-SERIALIZED STRING
+  (spreading them at the top level fails with 99992402 field validation,
+  verified 2026-12-11). ``tag`` cannot change (300312). This endpoint does
+  NOT require streaming_mode — its error table has no 300309, which is why
+  Stage A status updates use it instead of ``update_element_content``.
+  """
+  url = f"{BASE_URL}/cardkit/v1/cards/{card_id}/elements/{element_id}"
+  payload: JsonObject = {
+    "partial_element": json.dumps(patch),
+    "uuid": uuid,
+    "sequence": sequence,
+  }
+  _cardkit_call(url, token, payload, method="PATCH")
+
+
+def cardkit_set_settings(token: str, card_id: str, settings: JsonObject, *,
+                         sequence: int, uuid: str) -> None:
+  """Update entity settings (e.g. ``{"config": {"streaming_mode": …}}``)."""
+  url = f"{BASE_URL}/cardkit/v1/cards/{card_id}/settings"
+  payload = {
+    "settings": json.dumps(settings),
+    "uuid": uuid,
+    "sequence": sequence,
+  }
+  _cardkit_call(url, token, payload, method="PATCH")

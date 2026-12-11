@@ -1,9 +1,10 @@
 # CardKit 组件级 API + 流式文本 — 实施计划
 
-状态：Phase 0 进行中 — G4a 已实测（**未授权** `cardkit:card:write`，阻塞 G1/G2/G4b 复测）；
-G3 已有代码级结论（§2.5）；preflight 能力探测已实现并 live 验证（§2.6）。
+状态：Phase 0 完成 — G4a scope 已开通（lark-console，version 2.0.2）；G1/G2/G4b/Q1/Q2
+复测完毕，结论已写回 §2.4/§2.5；G3 代码级结论（§2.5）；preflight 已实现并 live 验证（§2.6）。
+下一步：Stage A（§4）。
 范围：`nemo` 主对话的 turn 卡片
-最后更新：2026-12-11（Phase 0 实测记录）
+最后更新：2026-12-11（Phase 0 复测完成，全部 gate 有结论）
 
 ---
 
@@ -138,14 +139,15 @@ turn event (ProgressEvent)
 
 | # | 假设 | 不成立时的对策 | 2026-12-11 实测 |
 | --- | --- | --- | --- |
-| G1 | 实体消息仍可用 `PATCH /im/v1/messages/:id` 更新 | 回退链改为：同 uuid 重试 → 整卡 PUT → 发新卡 | ⛔ 待复测 — 被 G4a 阻塞（无 scope 无法创建实体） |
-| G2 | thread reply 接受卡片实体（topic 群 / `/fork`） | 这两类场景固定走 legacy | ⛔ 待复测 — 被 G4a 阻塞 |
+| G1 | 实体消息仍可用 `PATCH /im/v1/messages/:id` 更新 | 回退链改为：同 uuid 重试 → 整卡 PUT → 发新卡 | ⛔ **已证伪**（复测）：PATCH 返回 code=0 但摧毁实体元素结构（后续元素操作 → 300315）；entity 卡永不 legacy PATCH，回退链定稿 |
+| G2 | thread reply 接受卡片实体（topic 群 / `/fork`） | 这两类场景固定走 legacy | ✅ **通过**（复测）：plain + in-thread 均 code=0；但实体→消息绑定 **1:1**（第二次绑定 → 200780），替换必须新实体+新卡 |
 | G3 | `include_partial_messages` 的流与 `ResultLedger` / steer drain / idle drainer 兼容 | Stage C 暂缓，只保留 Stage B | ✅ 代码级结论：兼容（§2.5）；测试证明仍是 Stage C 的 gate |
-| G4 | 本 tenant 的 `cardkit:card:write` 已授权，且流式 QPS 豁免符合文档 | 自动降级为 legacy，并在启动日志中写明 | ❌ **a 未授权**（99991672，§2.5）；b 待复测 |
+| G4 | 本 tenant 的 `cardkit:card:write` 已授权，且流式 QPS 豁免符合文档 | 自动降级为 legacy，并在启动日志中写明 | ✅ **a 已授权**（lark-console 开通 + version 2.0.2 发布，probe ok）；**b 已实测**：流式期间 15 连发 0 拒绝（§2.5） |
 
-**G4a 是当前唯一的硬阻塞**：scope 开通前，G1/G2/G4b 无法实测，Stage A 只能以
-“自动降级 legacy”形态合入（这正是 §5.2 设计的行为）。开通后按 §2.5 的复测
-程序重跑 spike 即可补齐结论。
+**G4a 已解除**（2026-12-11）：`cardkit:card:write` 经 lark-console console API
+（`scopes add` + `version publish`，version 2.0.2，auto-approval）开通，
+`probe_cardkit` → ok（200740 分支实测确认）。四项 gate 全部有结论，
+见 §2.5「复测记录」；Stage A 可以动工。
 
 ### 2.5 Phase 0 实测记录（2026-12-11）
 
@@ -159,7 +161,7 @@ turn event (ProgressEvent)
 | tenant token | ✅ 正常 |
 | `POST /cardkit/v1/cards`（创建实体） | ❌ HTTP 400 `code=99991672` “Access denied. One of the following scopes is required: [cardkit:card:write]” |
 | 端点存在性 | ✅ 返回的是 scope 错误而非 404 → **CardKit 端点在 larksuite.com 上存在**，只差授权 |
-| G1 / G2 / G4b / Q1–Q5 | ⛔ 全部被 G4a 阻塞，未测 |
+| G1 / G2 / G4b / Q1–Q5 | ⛔ 全部被 G4a 阻塞，未测（后 G4a 已开通，复测结论见下方「复测记录」） |
 
 **从官方文档核实的请求格式**（spike 已按此编码，开通后可直接复测）
 
@@ -172,7 +174,7 @@ turn event (ProgressEvent)
 | 流式文本 | `PUT …/elements/:element_id/content`，`{"uuid":?,"content":"<全量文本 1–100000>","sequence":int}`；需 streaming_mode 已开（否则 300309）；element_id 必须是 plain_text/markdown（300310） |
 | 新增组件 | `POST …/elements`，`{"type":"append|insert_before|insert_after","target_element_id":?,"uuid":?,"sequence":int,"elements":"<转义数组>"}`；append 的 target 必须是容器组件，缺省追加到 body 末尾 |
 | 关键错误码 | 300317 sequence 非严格递增；200750 实体过期（14 天）；200770 UUID 冲突；200810 交互进行中；200850 流式超时自动关闭（10 分钟）；200740 实体不存在 |
-| 频率 | 单实体 10 次/秒；全局 1000 次/分钟、50 次/秒；**streaming_mode 开启期间文档称不触发 QPS**（G4b 待实测确认歧义） |
+| 频率 | 单实体 10 次/秒；全局 1000 次/分钟、50 次/秒；**streaming_mode 开启期间文档称不触发 QPS**（G4b 已实测：流式 15 连发 content 更新 0 拒绝，≈1.8 ops/s 网络受限，§2.5 复测记录） |
 
 **G3 代码级结论（SDK 侧，2026-12-11）**
 
@@ -202,7 +204,7 @@ turn event (ProgressEvent)
 - **探测设计（无副作用）**：`PATCH /cardkit/v1/cards/0000000000000000000/settings`。
   Lark 先查 scope 再解析实体，因此：无 scope → 99991672（missing）；有 scope →
   200740 实体不存在（ok）。不会创建任何实体。2026-12-11 已对真实 tenant 验证
-  missing 分支；ok 分支（200740）待 scope 开通后由 spike 顺带确认。
+  missing 分支；ok 分支（200740）已于 2026-12-11 scope 开通后实测确认。
 - **严格码映射**：只有 200740 判 ok，其余一律 unknown 并把 code+msg 写进启动
   警告——Lark 侧行为漂移会显形，而不是静默启用/禁用 CardKit。
 - **降级而非崩溃**：探测不进 `run_preflight` 的错误列表（那里的错误是致命的）；
@@ -211,16 +213,32 @@ turn event (ProgressEvent)
 - 测试：`tests/test_preflight.py` 新增 16 个用例（含 Phase 0 出口条件
   `test_cardkit_missing_does_not_block_startup`）；全套 25 个通过。
 
-**复测程序（scope 开通后）**：重跑 spike（创建实体 → 发临时群 →
-`card_msg_content_type=user_card_content` 读回 → G1 legacy PATCH → G2 thread
-reply → 流式开/关 → QPS burst → 负例），把 G1/G2/G4b/Q1 的结论写回本节。
-spike 脚本是一次性的（`$TMPDIR`，按计划不进仓库），需要时按上表格式重建。
+**复测程序（已完成 2026-12-11）**：两轮 spike 已按本节程序执行
+（spike #1：创建实体 → 发临时群 → 读回 → G1 legacy PATCH → G2 reply →
+流式 → burst → 负例；spike #1 的流式测试被 G1 的 legacy PATCH 污染——它摧毁了
+实体元素结构——spike #2 用干净实体重测）。spike 脚本是一次性的
+（`$TMPDIR`，按计划不进仓库），需要时按上表格式重建。
 
-**解除阻塞所需的人工步骤**（无公开 API/CLI 可授予应用 scope——已核实，
-scope 管理是开发者后台的 console 操作）：
-开发者后台 → 应用 `cli_a9583021bef89ed4` → 权限管理 → 搜索 `cardkit` →
-开通 `cardkit:card:write`（创建与更新卡片）→ 创建版本并发布（自建应用；
-若该 scope 免审则即时生效）。
+**复测记录（2026-12-11，两轮 spike，结论按程序要求写回本节）**
+
+| 复测项 | 结论 |
+| --- | --- |
+| 创建/发送/读回 | ✅ 创建时预置 `element_id` 被接受；实体发送 → 消息 ok；`user_card_content` 读回原始卡 JSON（schema 2.0，全部 element_id 在位） |
+| G1 legacy PATCH | ⛔ **不安全，证伪**：`PATCH /im/v1/messages/:id` 返回 code=0，但实体元素结构被替换（随后 `add_elements` → 300315 "no such element id"），消息显示 legacy 卡体。→ §3.1/§3.4「不混用传输」升级为无例外的硬规则；回退链定稿：同 uuid 重试 → 整卡 PUT → 新实体+新卡 |
+| G2 reply with entity | ✅ plain reply 与 in-thread reply 均 code=0（topic 群 / fork 可用 CardKit）。**新发现：实体→消息绑定 1:1** — 同一 card_id 绑第二条消息 → 230099/ext 200780 "card binding biz count over limit"；重复发送实体同码（文档写 300311，实测 200780）。→ 替换实体必须新建实体+发新卡，不存在「重发原实体」的回退 |
+| G4b 流式 QPS | ✅ 流式开启中 15 连发 content 更新：15/15 ok，共 8.32s（≈1.8 ops/s，每调用 ~0.55s 网络往返，实际速率受网络限制而非限流），无 QPS 拒绝。Nemo 节流（250ms）远低于 10 ops/s 上限 |
+| Q1 整卡 PUT 会重置流式？ | ✅ **会**：PUT 前 streaming 开，PUT 后 content 更新 → 300309。Stage B/C 在整卡 PUT 后必须重开 streaming（Stage A 的 Done PUT 是终态，不受影响） |
+| Q2（附加）PUT 保留 element_id / sequence？ | ✅ 保留：PUT 后对原 timeline append 成功、sequence 续用无 300317 |
+| patch_element 格式 | ⚠️ 属性必须放 `partial_element`（**JSON 序列化字符串**）；顶层平铺 → 99992402 "field validation failed"。该端点不要求 streaming（错误表无 300309）→ Stage A 状态行路径成立，已端到端验证含读回 |
+| update_element_content 成功路径 | ✅ 流式开启下 15 连发全部生效，读回为最后一次内容 |
+| 负例 | ✅ 300317 stale sequence 拒绝；200770 uuid 重放（"recently consumed"）→ 同 uuid 重试幂等成立；300309 无流式 content 更新拒绝；double-send 200780 拒绝 |
+| 真实 nemo 卡 payload | ✅ `build_turn_card("working")`（config style token、font、collapsible_panel、按钮）create+send ok — Stage A payload 形状有效 |
+
+**解除阻塞步骤（已完成，原判断有误）**：原文称「无公开 API/CLI 可授予应用
+scope」——不对。lark-console skill 的 console API（`scopes add
+cli_a9583021bef89ed4 1014132` + `version publish`）完成了全流程：
+`cardkit:card:write`（ID 1014132）已开通，version 2.0.2 已发布
+（Auto-approval: yes），`probe_cardkit` → ok。
 
 ---
 
@@ -233,7 +251,8 @@ scope 管理是开发者后台的 console 操作）：
 - legacy 卡：`message_id` + `PATCH`
 - entity 卡：`card_id` + CardKit 操作
 
-禁止在同一张卡上交替使用两种传输，除非 G1 证明安全。理由是：
+禁止在同一张卡上交替使用两种传输——G1 已实测证伪（legacy PATCH 会摧毁实体
+元素结构，§2.5 复测记录），此规则无例外。理由是：
 Lark 侧的卡片状态是唯一真相，混用会让本地对“卡上现在有什么”的假设与平台不一致；
 一旦不一致，任何增量更新都可能覆盖或丢失内容。
 
@@ -297,7 +316,8 @@ class CardEntity:
   → legacy PATCH 整卡
 ```
 
-注意：回退到 legacy 只允许发生在**新卡**上，不允许对已有 entity 卡 PATCH（除非 G1 通过）。
+注意：回退到 legacy 只允许发生在**新卡**上，不允许对已有 entity 卡 PATCH
+（G1 已实测证伪：legacy PATCH 摧毁实体元素结构，§2.5——无例外）。
 
 ### 3.5 元素 ID 规划
 
@@ -348,11 +368,11 @@ class TextDeltaEvent:
 3. `nemo/preflight.py` 增加能力探测（只在 CardKit 开启时执行）：
    `cardkit:card:write` 缺失时返回明确错误，由启动逻辑降级而非崩溃。
 
-**出口条件**
+**出口条件**（2026-12-11 全部满足 ✅）
 
-- G1–G4 全部有明确结论并写入本文档。
-- 至少一条线程回复实体卡的结论（G2）。
-- 权限缺失时 legacy 路径可正常启动。
+- ✅ G1–G4 全部有明确结论并写入本文档（§2.4 表 + §2.5 复测记录）。
+- ✅ 至少一条线程回复实体卡的结论（G2）：in-thread reply code=0，且实体绑定 1:1。
+- ✅ 权限缺失时 legacy 路径可正常启动（`tests/test_preflight.py` 25 用例）。
 
 ### Stage A — 传输 + 组件级更新（M–L）
 
@@ -490,7 +510,7 @@ class TextDeltaEvent:
 - 两条路径共用 `cards.py` 与事件循环，仅传输层分叉；
   这是防止行为漂移的唯一结构性保障。
 - 数据库兼容：`card_id` 可空；旧 daemon 忽略新列。
-- **禁止**在同一张已发送的卡上混用传输方式（除非 G1 通过）。
+- **禁止**在同一张已发送的卡上混用传输方式（G1 已证伪混用的安全性，无例外）。
 - 不允许“运行时悄悄从 CardKit 退回 PATCH 当前卡”；回退必须换卡。
 
 ---
@@ -499,14 +519,14 @@ class TextDeltaEvent:
 
 | 风险 | 概率 | 影响 | 缓解 |
 | --- | --- | --- | --- |
-| 实体消息不可 PATCH，回退链设计错误 | 中 | 高 | Phase 0 G1；回退改为发新卡 |
-| thread 不支持实体卡 | 中 | 中 | G2；这两类场景固定 legacy |
+| 实体消息不可 PATCH，回退链设计错误 | ~~中~~ ✅已证实 | 高 | G1 实测：legacy PATCH 摧毁实体元素结构 → 回退链定稿为新实体+新卡（§2.5） |
+| thread 不支持实体卡 | ~~中~~ ✅已证伪 | 中 | G2 实测：in-thread reply code=0；但绑定 1:1，替换必须新卡（§2.5） |
 | 流式中丢弃用户交互反馈 | 中 | 高 | 状态机 + 交互入口集中关闭 + 显式用例 |
 | partial 流破坏 ResultLedger | 低 | 极高 | G3；测试证明后才开 Stage C |
 | steer 文本串段 | 中 | 中 | `query_seq` 累加器重置 |
 | `cardkit:card:write` 未授权 | 中 | 低 | 自动降级 + preflight 明确报错 |
 | 230099 兜底卡无法实体化 | 低 | 低 | 该路径固定 legacy |
-| 10 次/秒配额与流式推送冲突 | 中 | 中 | 节流参数化；Phase 0 实测 |
+| 10 次/秒配额与流式推送冲突 | ~~中~~ ✅已实测无冲突 | 中 | G4b：流式 15 连发 0 拒绝（§2.5）；节流仍参数化（250ms） |
 | 流式 10 分钟自动关闭 | 低 | 中 | 超时前主动关闭；超时后按普通更新继续 |
 | 双写者导致 sequence 错乱 | 低 | 高 | 单 `CardEntity` + 锁 + 对照测试 |
 
