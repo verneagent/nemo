@@ -3041,10 +3041,13 @@ def run_fork_tests(chat_id: str, result: "E2EResult", agent: str = "claude",
                   f"(branch={close_branch!r} card={close_card!r})")
     else:
       from nemo.fork import encode_branch_action
+      from nemo import fork_workspace
       m_merge = log.mark()
       _inject_local_card_action(
         relay_url, vtok, chat_id,
-        encode_branch_action("fork_merge", fork_proj, close_branch),
+        encode_branch_action(
+          "fork_merge", fork_proj, close_branch,
+          fork_workspace.head_target(fork_proj)),
         card_message_id=close_card)
       if log.wait_for_since(
           r"fork merged: branch=" + re.escape(close_branch), m_merge,
@@ -3070,7 +3073,7 @@ def run_fork_tests(chat_id: str, result: "E2EResult", agent: str = "claude",
       m_drop = log.mark()
       _inject_local_card_action(
         relay_url, vtok, chat_id,
-        encode_branch_action("fork_drop", fork_proj, close_branch),
+        encode_branch_action("fork_drop", fork_proj, close_branch, ""),
         card_message_id=close_card)
       if log.wait_for_since(
           r"fork dropped: branch=" + re.escape(close_branch), m_drop,

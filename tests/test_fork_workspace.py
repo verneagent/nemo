@@ -396,10 +396,11 @@ def test_merge_branch_brings_the_fork_s_commit_into_the_current_branch(tmp_path)
   Path(ws.path, "a.txt").write_text("from the fork\n", encoding="utf-8")
   ws.commit("fork work")
   ws.cleanup()  # what close() does: branch survives, worktree released
+  home = fork_workspace.head_target(str(repo))
 
-  target = fork_workspace.merge_branch(str(repo), "nemo/fork-m1")
+  target = fork_workspace.merge_branch(str(repo), "nemo/fork-m1", home)
 
-  assert target != "HEAD", "reports the branch it merged into"
+  assert target == home, "reports the branch it merged into"
   assert _git(repo, "show", "HEAD:a.txt") == "from the fork\n"
   # The merge commit names the branch, so history explains where it came from.
   assert "nemo/fork-m1" in _git(repo, "log", "-1", "--format=%s")
@@ -408,14 +409,13 @@ def test_merge_branch_brings_the_fork_s_commit_into_the_current_branch(tmp_path)
 def test_a_merge_refuses_a_named_target_that_moved(tmp_path):
   """The card named a branch; the checkout moved before the click. Merging
   into the branch the user did not pick is silent surprise, so the guarded
-  call refuses (and nothing is touched). "HEAD" is the detached-checkout
-  case: there is no name to verify, so the historical behaviour applies."""
+  call refuses (and nothing is touched)."""
   repo = _repo(tmp_path)
   ws = fork_workspace.create(str(repo), _root(tmp_path), "m4")
   Path(ws.path, "a.txt").write_text("from the fork\n", encoding="utf-8")
   ws.commit("fork work")
   ws.cleanup()
-  home = _git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip()
+  home = fork_workspace.head_target(str(repo))
   _git(repo, "checkout", "-q", "-b", "other")
 
   try:
@@ -428,11 +428,57 @@ def test_a_merge_refuses_a_named_target_that_moved(tmp_path):
   assert _git(repo, "show", "other:a.txt") == "one\n"
   assert _git(repo, "show", "nemo/fork-m4:a.txt") == "from the fork\n"
 
-  # An unverifiable card target ("HEAD" = made on a detached checkout) keeps
-  # merging into the current checkout, exactly as before the guard existed.
-  assert fork_workspace.merge_branch(
-    str(repo), "nemo/fork-m4", "HEAD") == "other"
-  assert _git(repo, "show", "other:a.txt") == "from the fork\n"
+
+def test_a_merge_refuses_a_card_that_names_no_destination(tmp_path):
+  """A "" target means the checkout could not be read when the card was made.
+  Merging anyway would land the branch wherever the click happened to be —
+  the surprise the target rules out — so it is a refusal, not a fallback."""
+  repo = _repo(tmp_path)
+  ws = fork_workspace.create(str(repo), _root(tmp_path), "m5")
+  Path(ws.path, "a.txt").write_text("from the fork\n", encoding="utf-8")
+  ws.commit("fork work")
+  ws.cleanup()
+
+  try:
+    fork_workspace.merge_branch(str(repo), "nemo/fork-m5", "")
+  except fork_workspace.ForkWorkspaceError as e:
+    assert "does not name" in str(e)
+  else:
+    raise AssertionError("an unnamed destination must be refused")
+  assert _git(repo, "show", "nemo/fork-m5:a.txt") == "from the fork\n"
+
+
+def test_a_detached_card_is_verified_against_the_commit(tmp_path):
+  """A detached close card promises a COMMIT, not a branch name. It merges
+  only while that commit is still checked out; once HEAD moves the click is
+  refused instead of merging into the new position."""
+  repo = _repo(tmp_path)
+  ws = fork_workspace.create(str(repo), _root(tmp_path), "m6")
+  Path(ws.path, "a.txt").write_text("from the fork\n", encoding="utf-8")
+  ws.commit("fork work")
+  ws.cleanup()
+  _git(repo, "checkout", "-q", "--detach")
+  promised = fork_workspace.head_target(str(repo))
+  assert promised.startswith(fork_workspace.DETACHED_TARGET_PREFIX)
+
+  # Move the detached checkout on: the card's promise no longer holds.
+  (repo / "a.txt").write_text("moved on\n", encoding="utf-8")
+  _git(repo, "add", "-A")
+  _git(repo, "commit", "-qm", "detached moved")
+  try:
+    fork_workspace.merge_branch(str(repo), "nemo/fork-m6", promised)
+  except fork_workspace.ForkWorkspaceError as e:
+    assert "moved" in str(e)
+  else:
+    raise AssertionError("a moved detached checkout must be refused")
+  assert (repo / "a.txt").read_text() == "moved on\n"
+
+  # Back on the promised commit, the same call merges.
+  _git(repo, "checkout", "-q", promised[
+    len(fork_workspace.DETACHED_TARGET_PREFIX):])
+  target = fork_workspace.merge_branch(str(repo), "nemo/fork-m6", promised)
+  assert target.startswith("detached HEAD")
+  assert (repo / "a.txt").read_text() == "from the fork\n"
 
 
 def test_a_conflicting_merge_is_aborted_and_the_branch_survives(tmp_path):
@@ -449,7 +495,8 @@ def test_a_conflicting_merge_is_aborted_and_the_branch_survives(tmp_path):
   _git(repo, "commit", "-qm", "main edit")
 
   try:
-    fork_workspace.merge_branch(str(repo), "nemo/fork-m2")
+    fork_workspace.merge_branch(
+      str(repo), "nemo/fork-m2", fork_workspace.head_target(str(repo)))
   except fork_workspace.ForkWorkspaceError as e:
     assert "conflict" in str(e).lower() or "CONFLICT" in str(e)
   else:
@@ -482,13 +529,17 @@ def test_merge_and_drop_refuse_a_branch_that_is_not_a_fork_branch(tmp_path):
   can reach."""
   repo = _repo(tmp_path)
   _git(repo, "branch", "release")
-  for fn in (fork_workspace.drop_branch, fork_workspace.merge_branch):
+  home = fork_workspace.head_target(str(repo))
+  for name, call in (
+      ("drop_branch", lambda: fork_workspace.drop_branch(str(repo), "release")),
+      ("merge_branch",
+       lambda: fork_workspace.merge_branch(str(repo), "release", home))):
     try:
-      fn(str(repo), "release")
+      call()
     except fork_workspace.ForkWorkspaceError as e:
       assert "not a fork branch" in str(e)
     else:
-      raise AssertionError(f"{fn.__name__} must refuse a non-fork branch")
+      raise AssertionError(f"{name} must refuse a non-fork branch")
   assert _git(repo, "branch", "--list", "release").strip(), (
     "the refused branch must still exist")
 
@@ -497,13 +548,18 @@ def test_drop_and_merge_refuse_a_branch_that_no_longer_exists(tmp_path):
   """Clicking the button twice (or after a manual delete) must be reported,
   not crashed on."""
   repo = _repo(tmp_path)
-  for fn in (fork_workspace.drop_branch, fork_workspace.merge_branch):
+  home = fork_workspace.head_target(str(repo))
+  for name, call in (
+      ("drop_branch",
+       lambda: fork_workspace.drop_branch(str(repo), "nemo/fork-gone")),
+      ("merge_branch",
+       lambda: fork_workspace.merge_branch(str(repo), "nemo/fork-gone", home))):
     try:
-      fn(str(repo), "nemo/fork-gone")
+      call()
     except fork_workspace.ForkWorkspaceError as e:
       assert "no longer exists" in str(e)
     else:
-      raise AssertionError(f"{fn.__name__} must refuse a missing branch")
+      raise AssertionError(f"{name} must refuse a missing branch")
 
 
 # -- containment + lifecycle details ----------------------------------------
@@ -864,8 +920,9 @@ def test_a_timed_out_merge_is_aborted_and_reported(tmp_path, monkeypatch):
     return real_run(cmd, *args, **kwargs)
 
   monkeypatch.setattr(fork_workspace, "_run", merge_times_out)
+  home = fork_workspace.head_target(str(repo))
   try:
-    fork_workspace.merge_branch(str(repo), ws.branch)
+    fork_workspace.merge_branch(str(repo), ws.branch, home)
   except fork_workspace.ForkWorkspaceError as e:
     assert "did not finish" in str(e)
   else:

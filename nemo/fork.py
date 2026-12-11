@@ -62,19 +62,21 @@ def _new_fork_id() -> str:
 # session is gone — possibly after a daemon restart. So the action must carry
 # everything needed to act: project + branch, base64'd into one token.
 _BRANCH_ACTIONS = ("fork_merge", "fork_drop")
+_BRANCH_ACTION_PREFIXES = tuple(f"{kind}:" for kind in _BRANCH_ACTIONS)
 
 
 def encode_branch_action(
-  kind: str, project: str, branch: str, target: str = "",
+  kind: str, project: str, branch: str, target: str,
 ) -> str:
   """``fork_merge:<token>`` / ``fork_drop:<token>`` for a close-card button.
 
-  ``target`` is the branch the merge was promised to land in. Encoding it
-  makes the promise checkable at click time; a 2-field token (old cards, the
-  e2e's hand-built action) still decodes, with an empty target.
+  The payload is always three lines — project, branch, target — where
+  ``target`` is what the merge was promised to land in (a branch name,
+  ``@detached:<commit>``, or "" for a drop). Every token names its format,
+  so a token from an older build simply fails to decode instead of being
+  executed with the verification silently skipped.
   """
-  fields = [project, branch] + ([target] if target else [])
-  raw = "\n".join(fields).encode("utf-8")
+  raw = "\n".join([project, branch, target]).encode("utf-8")
   token = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
   return f"{kind}:{token}"
 
@@ -82,8 +84,10 @@ def encode_branch_action(
 def decode_branch_action(action: str) -> tuple[str, str, str, str] | None:
   """Inverse of ``encode_branch_action``; None for anything else.
 
-  Returns ``(kind, project, branch, target)``; ``target`` is "" when the
-  token predates it.
+  Exactly three lines are required. A two-line token was written by an older
+  build, does not carry a verifiable destination, and is REJECTED — merging
+  into whatever is checked out at click time is the surprise this token
+  format exists to prevent.
   """
   kind, _, token = action.partition(":")
   if kind not in _BRANCH_ACTIONS or not token:
@@ -95,11 +99,13 @@ def decode_branch_action(action: str) -> tuple[str, str, str, str] | None:
     log.warning("fork: undecodable branch action %r: %s", action[:80], e)
     return None
   parts = raw.split("\n")
-  if len(parts) not in (2, 3) or not all(parts):
+  if len(parts) != 3 or not parts[0] or not parts[1]:
+    if len(parts) == 2:
+      log.warning(
+        "fork: ignoring a branch action from an older build (no target): %r",
+        action[:80])
     return None
-  project, branch = parts[0], parts[1]
-  target = parts[2] if len(parts) == 3 else ""
-  return kind, project, branch, target
+  return kind, parts[0], parts[1], parts[2]
 
 
 def merge_button_label(target: str) -> str:
@@ -107,14 +113,12 @@ def merge_button_label(target: str) -> str:
 
   "当前分支" was read as "the fork's own branch", and the two answers differ:
   this merges the fork's branch INTO whatever the project has checked out.
-  A detached checkout has no branch name to promise: say so, rather than
-  naming a direction the user cannot check. An empty target (a card from
-  before the destination was encoded, or a git failure) says the target is
-  unknown instead of implying one.
+  A detached checkout has no branch name to promise: name its state instead,
+  rather than a direction the user cannot check.
   """
   if not target:
     return "合并（目标未指定）"
-  if target == "HEAD":
+  if target.startswith(fork_workspace.DETACHED_TARGET_PREFIX):
     return "合并到游离 HEAD"
   return f"合并到 {target}"
 
@@ -629,12 +633,12 @@ class ForkManager:
         files, kept, committed = await asyncio.to_thread(
           self._finalise_workspace, ws, sess)
         if ws.branch and not kept:
-          # Resolve A's checkout NOW so the card can name it. "HEAD" means
-          # detached: there is no branch name to promise, and the label says
-          # so (the token then carries no verifiable target — see
-          # merge_branch).
+          # Resolve A's checkout NOW so the card can name it. A detached
+          # checkout answers `@detached:<commit>`, which is verified against
+          # that commit at click time; "" means it could not be read, and the
+          # card then offers no merge button at all.
           target = await asyncio.to_thread(
-            fork_workspace.head_branch, ws.project)
+            fork_workspace.head_target, ws.project)
         note = self._close_card_text(ws, files, kept, committed, target)
       except Exception as e:
         log.warning("fork: workspace finalise failed: %s", e)
@@ -653,14 +657,17 @@ class ForkManager:
         # The branch survived and nothing is left on disk, so the work exists
         # only as a branch — offer the two things a user actually wants to do
         # with it. Merging is manual by design; this button IS that manual
-        # decision, never an automatic one.
-        merge = encode_branch_action(
-          "fork_merge", ws.project, ws.branch, target)
-        drop = encode_branch_action("fork_drop", ws.project, ws.branch)
-        buttons = [
-          (merge_button_label(target), merge, "primary"),
-          ("丢弃分支", drop, "danger"),
-        ]
+        # decision, never an automatic one. Without a verifiable destination
+        # (git could not read the checkout) there is no Merge button: a click
+        # that merged into whatever happened to be checked out is exactly the
+        # surprise the target exists to rule out.
+        drop = encode_branch_action("fork_drop", ws.project, ws.branch, "")
+        buttons = [("丢弃分支", drop, "danger")]
+        if target:
+          merge = encode_branch_action(
+            "fork_merge", ws.project, ws.branch, target)
+          buttons.insert(
+            0, (merge_button_label(target), merge, "primary"))
       card = cards.build_card(
         title, body=note, color="grey", buttons=buttons,
         chat_id=sess.chat_id)
@@ -689,6 +696,23 @@ class ForkManager:
     """
     decoded = decode_branch_action(action)
     if decoded is None:
+      if action.startswith(_BRANCH_ACTION_PREFIXES) and card_msg_id:
+        # Our button, but not a token this build accepts (a card posted by an
+        # older build carries no destination). Say so instead of doing
+        # nothing — the branch is fine either way.
+        try:
+          await self._ch.send_card_in_thread(
+            card_msg_id,
+            cards.build_card(
+              "⚠️ Fork button expired", color="grey",
+              body=(
+                "This button was posted by an older Nemo version and no "
+                "longer works. The branch and its work are untouched — close "
+                "the fork again for a card this build can act on."),
+              chat_id=self._chat_id))
+        except Exception as e:
+          log.warning("fork: expired-button notice failed: %s", e)
+        return True
       return False
     kind, project, branch, target = decoded
     log.info("fork branch action: %s branch=%s into=%s project=%s",
@@ -723,9 +747,9 @@ class ForkManager:
       title, color = "⚠️ Fork action failed", "orange"
       if kind == "fork_merge":
         manual = (
-          f"git checkout {target} && git merge --no-ff {branch}"
-          if target and target != "HEAD"
-          else f"git merge --no-ff {branch}")
+          f"git merge --no-ff {branch}" if not target
+          or target.startswith(fork_workspace.DETACHED_TARGET_PREFIX)
+          else f"git checkout {target} && git merge --no-ff {branch}")
         text = (
           f"Could not merge `{branch}`: {e}\n\n"
           "Nothing was changed — the merge was aborted and the branch still "
@@ -746,14 +770,18 @@ class ForkManager:
       else:
         # A FAILED action must not remove its own retry: put the buttons back
         # and re-key the note, so resolving the conflict and clicking Merge
-        # again works instead of dead-ending on a frozen card.
+        # again works instead of dead-ending on a frozen card. With no
+        # verifiable target there is no retry Merge button (it could only
+        # refuse again) — only Discard.
         buttons = [
-          (merge_button_label(target),
-           encode_branch_action("fork_merge", project, branch, target),
-           "primary"),
           ("丢弃分支",
-           encode_branch_action("fork_drop", project, branch), "danger"),
+           encode_branch_action("fork_drop", project, branch, ""), "danger"),
         ]
+        if target:
+          buttons.insert(0, (
+            merge_button_label(target),
+            encode_branch_action("fork_merge", project, branch, target),
+            "primary"))
         self._close_notes[card_msg_id] = frozen
         card = cards.build_card(title, body=f"{frozen}\n\n{text}",
                                 color=color, buttons=buttons,
@@ -816,15 +844,18 @@ class ForkManager:
       if len(files) > _CLOSE_CARD_MAX_FILES else "")
     # Name the destination explicitly: "当前分支" was read as the FORK's
     # branch, and the two answers are opposite directions of the merge.
-    if target == "HEAD":
+    if target.startswith(fork_workspace.DETACHED_TARGET_PREFIX):
       merge_line = (
-        f"Merge into the detached HEAD: `git merge --no-ff {ws.branch}`")
+        f"Merge into the detached checkout: `git merge --no-ff {ws.branch}`")
     elif target:
       merge_line = (
         f"Merge into `{target}`: `git checkout {target} && git merge --no-ff "
         f"{ws.branch}`")
     else:
-      merge_line = f"Merge into whatever is checked out: `git merge {ws.branch}`"
+      merge_line = (
+        "The project's checkout could not be read when the fork closed, so "
+        "there is no Merge button; merge by hand with "
+        f"`git merge --no-ff {ws.branch}`.")
     return (
       f"Fork closed — {len(files)} file(s) changed. Changes are on branch "
       f"`{ws.branch}`; nothing was merged into the main workspace.\n\n"

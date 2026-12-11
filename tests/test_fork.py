@@ -7,6 +7,7 @@ copy of a tiny temp project), because open() builds it. End-to-end behaviour
 """
 
 import asyncio
+import base64
 import os
 import subprocess
 
@@ -488,17 +489,41 @@ def _closed_fork_with_changes(tmp_path):
 
 def test_branch_action_token_round_trips(tmp_path):
   from nemo.fork import decode_branch_action, encode_branch_action
-  action = encode_branch_action("fork_drop", "/a b/项目|repo", "nemo/fork-x")
+  action = encode_branch_action("fork_drop", "/a b/项目|repo", "nemo/fork-x", "")
   assert decode_branch_action(action) == (
     "fork_drop", "/a b/项目|repo", "nemo/fork-x", "")
   # A merge token also carries the branch the card promised to land in.
   action = encode_branch_action("fork_merge", "/p", "nemo/fork-x", "main")
   assert decode_branch_action(action) == (
     "fork_merge", "/p", "nemo/fork-x", "main")
+  # A two-line token was written by an older build: it names no destination,
+  # so it is REJECTED rather than executed unverified.
+  old = "fork_merge:" + base64.urlsafe_b64encode(
+    b"/p\nnemo/fork-x").decode("ascii").rstrip("=")
+  assert decode_branch_action(old) is None
   # Not our action / garbage → None, never an exception.
   assert decode_branch_action("model_switch:x") is None
   assert decode_branch_action("fork_merge:!!!not base64!!!") is None
   assert decode_branch_action("fork_merge:") is None
+
+
+def test_a_button_from_an_older_build_is_refused_with_a_notice(tmp_path):
+  """Two-line tokens are not supported, so an old card's click must not merge
+  unverified. It decodes to nothing: the branch is untouched, the card stays
+  live, and the user is told the button is stale instead of getting silence."""
+  ch, mgr, project, branch, card_id = _closed_fork_with_changes(tmp_path)
+  old = "fork_merge:" + base64.urlsafe_b64encode(
+    f"{project}\n{branch}".encode("utf-8")).decode("ascii").rstrip("=")
+  before = len(ch.thread_cards)
+
+  assert asyncio.run(mgr.branch_action(old, card_id)) is True
+
+  assert len(ch.thread_cards) == before + 1
+  assert "older Nemo version" in str(ch.thread_cards[-1][1])
+  assert card_id in mgr._close_notes, "the card must stay live, not freeze"
+  shown = subprocess.run(["git", "-C", project, "show", "HEAD:app.py"],
+                         capture_output=True, text=True, check=True).stdout
+  assert "changed by fork" not in shown, "an old token must not merge"
 
 
 def test_close_card_offers_merge_and_discard_for_a_kept_branch(tmp_path):
@@ -579,17 +604,16 @@ def test_the_merge_button_names_the_branch_it_merges_into(tmp_path):
   assert merge_button_label("release/2.0") == "合并到 release/2.0"
   # A detached checkout has no branch name to promise: name the detached HEAD
   # rather than an ambiguous "当前分支".
-  assert merge_button_label("HEAD") == "合并到游离 HEAD"
-  # No target at all (a card from before the destination was encoded) must
-  # say the target is unknown instead of implying one.
+  assert merge_button_label("@detached:" + "a" * 40) == "合并到游离 HEAD"
+  # No target at all (git could not read the checkout) says the target is
+  # unknown instead of implying one — there is no merge button in that case.
   assert merge_button_label("") == "合并（目标未指定）"
 
 
 def test_a_close_card_on_a_detached_checkout_names_the_detached_head(tmp_path):
   """A detached checkout has no branch name, but the label must still not
   fall back to the ambiguous "当前分支" — it says detached, and the token
-  carries "HEAD" (unverifiable, so the click merges into the checkout it
-  finds, as before the guard)."""
+  carries the COMMIT it was on, so the click verifies that commit."""
   async def _setup():
     ch = _ThreadChannel()
     main = _FakeMainAgent()
@@ -603,17 +627,19 @@ def test_a_close_card_on_a_detached_checkout_names_the_detached_head(tmp_path):
       f.write("print('changed by fork')\n")
     subprocess.run(["git", "-C", project, "checkout", "-q", "--detach"],
                    check=True)
+    sha = subprocess.run(["git", "-C", project, "rev-parse", "HEAD"],
+                         capture_output=True, text=True, check=True).stdout.strip()
     assert await mgr.close("omt_1") is True
     card_id = next(iter(mgr._close_notes))
-    return ch, mgr, project, spec.branch, card_id
+    return ch, mgr, project, spec.branch, card_id, sha
 
-  ch, mgr, project, branch, card_id = asyncio.run(_setup())
+  ch, mgr, project, branch, card_id, sha = asyncio.run(_setup())
 
   buttons = _card_buttons(ch.thread_cards[-1][1])
   assert buttons[0][0] == "合并到游离 HEAD"
   from nemo.fork import decode_branch_action
   actions = {decode_branch_action(a) for _, a in buttons}
-  assert ("fork_merge", project, branch, "HEAD") in actions
+  assert ("fork_merge", project, branch, f"@detached:{sha}") in actions
 
   # Clicking still works: the merge lands on the detached checkout.
   action = next(a for _, a in buttons if a.startswith("fork_merge:"))
@@ -672,8 +698,10 @@ def test_control_without_the_promised_target_it_merges_wherever_you_are(
   real = fork_workspace.merge_branch
 
   def _ignore_the_promise(project: str, branch: str,
-                          expected_target: str = "") -> str:
-    return real(project, branch)
+                          expected_target: str) -> str:
+    # Pretend the card promised where the checkout is NOW — i.e. no
+    # verification — which is what the guard exists to prevent.
+    return real(project, branch, fork_workspace.head_target(project))
 
   with mock.patch.object(fork_workspace, "merge_branch", _ignore_the_promise):
     assert asyncio.run(mgr.branch_action(action, card_id)) is True

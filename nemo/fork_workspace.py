@@ -167,19 +167,27 @@ class ForkWorkspace:
     return ""
 
 
-def head_branch(project: str) -> str:
-  """The branch checked out in `project` right now ("" if it cannot be read).
+DETACHED_TARGET_PREFIX = "@detached:"
 
-  For a detached HEAD git answers "HEAD"; callers that show this to a user
-  must treat that as "not a branch" rather than as a name.
+
+def head_target(project: str) -> str:
+  """What a merge would land in RIGHT NOW — the value a close card promises.
+
+  A branch name, or ``@detached:<commit>`` for a detached HEAD (":" is not
+  legal in a git ref name, so the prefix can never collide with a branch),
+  or "" when git cannot answer. Both forms are verifiable at click time.
   """
   top = _git_out(project, "rev-parse", "--show-toplevel").strip()
   if not top:
     return ""
-  return _git_out(top, "rev-parse", "--abbrev-ref", "HEAD").strip()
+  name = _git_out(top, "rev-parse", "--abbrev-ref", "HEAD").strip()
+  if name and name != "HEAD":
+    return name
+  commit = _git_out(top, "rev-parse", "HEAD").strip()
+  return f"{DETACHED_TARGET_PREFIX}{commit}" if commit else ""
 
 
-def merge_branch(project: str, branch: str, expected_target: str = "") -> str:
+def merge_branch(project: str, branch: str, expected_target: str) -> str:
   """Merge a CLOSED fork's branch into the project's current HEAD.
 
   Returns the branch that was merged into. Raises ``ForkWorkspaceError`` when
@@ -187,14 +195,14 @@ def merge_branch(project: str, branch: str, expected_target: str = "") -> str:
   ABORTED so the checkout returns to its pre-merge state, and the branch is
   left untouched (it still holds the work).
 
-  ``expected_target`` is the branch the close card NAMED as the destination.
-  The click can arrive long after that card was written (possibly after a
-  daemon restart), and the checkout may have moved meanwhile; merging into a
-  branch the user did not pick is silent, destructive surprise, so a moved
-  target is a refusal. An empty ``expected_target`` (an old card, the e2e's
-  hand-built action) keeps the historical behaviour; ``"HEAD"`` means the
-  card was made on a detached checkout — there is no branch name to verify,
-  so it behaves the same way.
+  ``expected_target`` is the destination the close card NAMED (see
+  ``head_target``), and it is REQUIRED: the click can arrive long after that
+  card was written (possibly after a daemon restart), and the checkout may
+  have moved meanwhile. Merging into a checkout the user did not pick is
+  silent, destructive surprise, so a moved target is a refusal. There is no
+  unverified path: an empty target (nothing could be read when the card was
+  made) is a refusal too, and a detached checkout is verified against the
+  COMMIT it was on, not just "some HEAD".
   """
   feature = branch or ""
   top = _git_out(project, "rev-parse", "--show-toplevel").strip()
@@ -207,13 +215,27 @@ def merge_branch(project: str, branch: str, expected_target: str = "") -> str:
       f"{feature} is not a fork branch; refusing to merge it")
   if not _git_out(top, "rev-parse", "--verify", f"refs/heads/{feature}"):
     raise ForkWorkspaceError(f"branch {feature} no longer exists")
-  target = _git_out(top, "rev-parse", "--abbrev-ref", "HEAD").strip() or "HEAD"
-  if (expected_target and expected_target != "HEAD"
-      and target != expected_target):
+  if not expected_target:
     raise ForkWorkspaceError(
-      f"this card merges into `{expected_target}`, but the project is on "
-      f"`{target}` now — nothing was merged. Check out `{expected_target}` "
-      f"and click again, or merge by hand.")
+      "this card does not name where it merges into (the project's checkout "
+      "could not be read when the fork closed), so nothing was merged. "
+      f"Merge by hand with `git merge --no-ff {feature}`.")
+  if expected_target.startswith(DETACHED_TARGET_PREFIX):
+    promised = expected_target[len(DETACHED_TARGET_PREFIX):]
+    current = _git_out(top, "rev-parse", "HEAD").strip()
+    if current != promised:
+      raise ForkWorkspaceError(
+        "this card merges into the detached checkout at "
+        f"{promised[:12]}, but that checkout has moved since — nothing was "
+        "merged. Check out that commit and click again, or merge by hand.")
+    target = f"detached HEAD ({promised[:12]})"
+  else:
+    target = _git_out(top, "rev-parse", "--abbrev-ref", "HEAD").strip() or "HEAD"
+    if target != expected_target:
+      raise ForkWorkspaceError(
+        f"this card merges into `{expected_target}`, but the project is on "
+        f"`{target}` now — nothing was merged. Check out `{expected_target}` "
+        "and click again, or merge by hand.")
   # --no-ff keeps the fork's work as one identifiable merge commit instead of
   # silently fast-forwarding it into the main line.
   try:

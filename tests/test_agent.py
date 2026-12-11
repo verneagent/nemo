@@ -6225,7 +6225,8 @@ def test_fork_branch_action_click_acts_on_the_branch(tmp_path):
   from nemo.fork import encode_branch_action
 
   _SpyForkManager.instances.clear()
-  action = encode_branch_action("fork_merge", str(tmp_path), "nemo/fork-x")
+  action = encode_branch_action(
+    "fork_merge", str(tmp_path), "nemo/fork-x", "main")
   queued = _QueuedChannel("oc_test", [
     IncomingMessage(
       event_type="card.action.trigger", chat_id="oc_test",
@@ -6271,7 +6272,7 @@ def test_fork_branch_action_from_a_stranger_is_ignored(tmp_path):
   from nemo.fork import encode_branch_action
 
   _SpyForkManager.instances.clear()
-  action = encode_branch_action("fork_drop", str(tmp_path), "nemo/fork-x")
+  action = encode_branch_action("fork_drop", str(tmp_path), "nemo/fork-x", "")
   queued = _QueuedChannel("oc_test", [
     IncomingMessage(
       event_type="card.action.trigger", chat_id="oc_test",
