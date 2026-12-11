@@ -7,6 +7,16 @@ import pytest
 from nemo.__main__ import main
 
 
+@pytest.fixture(autouse=True)
+def _stub_cardkit_probe():
+  """The CardKit capability probe (CARDKIT_PLAN.md Phase 0) does real HTTP
+  at startup; unit tests driving main() must stay hermetic. The probe's own
+  behavior is covered in tests/test_preflight.py."""
+  with mock.patch("nemo.preflight.announce_cardkit_capability",
+                  return_value="off"):
+    yield
+
+
 def _fake_asyncio_run(coro):
   coro.close()
   return 0

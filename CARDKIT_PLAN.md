@@ -1,8 +1,9 @@
 # CardKit 组件级 API + 流式文本 — 实施计划
 
-状态：草案，等待 Phase 0 验证
+状态：Phase 0 进行中 — G4a 已实测（**未授权** `cardkit:card:write`，阻塞 G1/G2/G4b 复测）；
+G3 已有代码级结论（§2.5）；preflight 能力探测已实现并 live 验证（§2.6）。
 范围：`nemo` 主对话的 turn 卡片
-最后更新：2026-12-11
+最后更新：2026-12-11（Phase 0 实测记录）
 
 ---
 
@@ -135,12 +136,91 @@ turn event (ProgressEvent)
 
 以下 4 项必须在写实现前实测，结果直接决定架构：
 
-| # | 假设 | 不成立时的对策 |
-| --- | --- | --- |
-| G1 | 实体消息仍可用 `PATCH /im/v1/messages/:id` 更新 | 回退链改为：同 uuid 重试 → 整卡 PUT → 发新卡 |
-| G2 | thread reply 接受卡片实体（topic 群 / `/fork`） | 这两类场景固定走 legacy |
-| G3 | `include_partial_messages` 的流与 `ResultLedger` / steer drain / idle drainer 兼容 | Stage C 暂缓，只保留 Stage B |
-| G4 | 本 tenant 的 `cardkit:card:write` 已授权，且流式 QPS 豁免符合文档 | 自动降级为 legacy，并在启动日志中写明 |
+| # | 假设 | 不成立时的对策 | 2026-12-11 实测 |
+| --- | --- | --- | --- |
+| G1 | 实体消息仍可用 `PATCH /im/v1/messages/:id` 更新 | 回退链改为：同 uuid 重试 → 整卡 PUT → 发新卡 | ⛔ 待复测 — 被 G4a 阻塞（无 scope 无法创建实体） |
+| G2 | thread reply 接受卡片实体（topic 群 / `/fork`） | 这两类场景固定走 legacy | ⛔ 待复测 — 被 G4a 阻塞 |
+| G3 | `include_partial_messages` 的流与 `ResultLedger` / steer drain / idle drainer 兼容 | Stage C 暂缓，只保留 Stage B | ✅ 代码级结论：兼容（§2.5）；测试证明仍是 Stage C 的 gate |
+| G4 | 本 tenant 的 `cardkit:card:write` 已授权，且流式 QPS 豁免符合文档 | 自动降级为 legacy，并在启动日志中写明 | ❌ **a 未授权**（99991672，§2.5）；b 待复测 |
+
+**G4a 是当前唯一的硬阻塞**：scope 开通前，G1/G2/G4b 无法实测，Stage A 只能以
+“自动降级 legacy”形态合入（这正是 §5.2 设计的行为）。开通后按 §2.5 的复测
+程序重跑 spike 即可补齐结论。
+
+### 2.5 Phase 0 实测记录（2026-12-11）
+
+环境：tenant = `~/.nemo/default.json` 所指应用（`cli_a9583021bef89ed4`，
+**open.larksuite.com** 国际版）。spike 脚本为一次性脚本（`$TMPDIR`，不进仓库）。
+
+**实测结果**
+
+| 步骤 | 结果 |
+| --- | --- |
+| tenant token | ✅ 正常 |
+| `POST /cardkit/v1/cards`（创建实体） | ❌ HTTP 400 `code=99991672` “Access denied. One of the following scopes is required: [cardkit:card:write]” |
+| 端点存在性 | ✅ 返回的是 scope 错误而非 404 → **CardKit 端点在 larksuite.com 上存在**，只差授权 |
+| G1 / G2 / G4b / Q1–Q5 | ⛔ 全部被 G4a 阻塞，未测 |
+
+**从官方文档核实的请求格式**（spike 已按此编码，开通后可直接复测）
+
+| 操作 | 格式要点 |
+| --- | --- |
+| 创建实体 | `POST /cardkit/v1/cards`，`{"type":"card_json","data":"<转义卡片JSON>"}`；必须 schema 2.0；`update_multi` 不得为 false（300302）；响应 `data.card_id` |
+| 发送实体 | `POST /im/v1/messages?receive_id_type=chat_id`，`content` 为 `{"type":"card","data":{"card_id":…}}` 的转义串；实体只能发送一次且必须由创建应用发送（300311） |
+| 全量更新 | `PUT /cardkit/v1/cards/:card_id`，`{"card":{"type":"card_json","data":…},"uuid":?,"sequence":int}` |
+| 更新配置 | `PATCH /cardkit/v1/cards/:card_id/settings`，`{"settings":"<转义 {config,card_link}>","uuid":?,"sequence":int}` |
+| 流式文本 | `PUT …/elements/:element_id/content`，`{"uuid":?,"content":"<全量文本 1–100000>","sequence":int}`；需 streaming_mode 已开（否则 300309）；element_id 必须是 plain_text/markdown（300310） |
+| 新增组件 | `POST …/elements`，`{"type":"append|insert_before|insert_after","target_element_id":?,"uuid":?,"sequence":int,"elements":"<转义数组>"}`；append 的 target 必须是容器组件，缺省追加到 body 末尾 |
+| 关键错误码 | 300317 sequence 非严格递增；200750 实体过期（14 天）；200770 UUID 冲突；200810 交互进行中；200850 流式超时自动关闭（10 分钟）；200740 实体不存在 |
+| 频率 | 单实体 10 次/秒；全局 1000 次/分钟、50 次/秒；**streaming_mode 开启期间文档称不触发 QPS**（G4b 待实测确认歧义） |
+
+**G3 代码级结论（SDK 侧，2026-12-11）**
+
+- `claude_agent_sdk`（本机安装版）：`ClaudeAgentOptions.include_partial_messages:
+  bool = False` 存在；为 True 时 transport 给 CLI 追加 `--include-partial-messages`
+  （`subprocess_cli.py:267`）。
+- `StreamEvent` 是 `Message` union 的一等成员，走**同一条** `receive_messages()`
+  单消费者流；`event` 字段携带原始 Anthropic stream event（含
+  `content_block_delta.text_delta`）。
+- `ResultLedger` 不受影响：`ledger.consume()` 全仓库只有两个调用点
+  （`claude_turn.py:581` boundary drain、`claude_turn.py:1252` 主循环），
+  都包在 `isinstance(message, ResultMessage)` 里；StreamEvent 不触发。
+  boundary drain 与 idle drainer 同理只认 ResultMessage。
+- 当前 dispatch 链（`claude_turn.py:1094` 起）没有 StreamEvent 分支 →
+  落入通用 `else`：`log.info("turn msg: StreamEvent")` 并**刷新 progress 时钟**
+  （`last_progress_at`）。Stage C 必须：(a) 在链首加显式 StreamEvent 分支映射
+  `TextDeltaEvent`；(b) 有意识地决定 StreamEvent 是否算 progress——开着
+  partial messages 时长回答生成期间 watchdog 将一直看到“progress”（对真挂死
+  仍然有效：CLI 挂死则不再发 delta）。
+- 结论：**开启该 flag 对现有账目/边界机制安全**；但按计划要求，Stage C 仍需
+  以测试（而非本推理）证明 G3，并覆盖 steer 后 `query_seq` 重置用例。
+
+### 2.6 preflight 能力探测（Phase 0 交付物 3，已实现）
+
+- `nemo/preflight.py`：`cardkit_enabled()`（`NEMO_CARDKIT` / `NEMO_CARDKIT_CHATS`
+  门控，§5.1 语义）、`probe_cardkit()`、`announce_cardkit_capability()`。
+- **探测设计（无副作用）**：`PATCH /cardkit/v1/cards/0000000000000000000/settings`。
+  Lark 先查 scope 再解析实体，因此：无 scope → 99991672（missing）；有 scope →
+  200740 实体不存在（ok）。不会创建任何实体。2026-12-11 已对真实 tenant 验证
+  missing 分支；ok 分支（200740）待 scope 开通后由 spike 顺带确认。
+- **严格码映射**：只有 200740 判 ok，其余一律 unknown 并把 code+msg 写进启动
+  警告——Lark 侧行为漂移会显形，而不是静默启用/禁用 CardKit。
+- **降级而非崩溃**：探测不进 `run_preflight` 的错误列表（那里的错误是致命的）；
+  `__main__.py` 在 preflight 通过后调用 `announce_cardkit_capability`，非 ok 只
+  `log.warning` 并继续 legacy。`probe_cardkit` 契约“永不 raise”由测试钉住。
+- 测试：`tests/test_preflight.py` 新增 16 个用例（含 Phase 0 出口条件
+  `test_cardkit_missing_does_not_block_startup`）；全套 25 个通过。
+
+**复测程序（scope 开通后）**：重跑 spike（创建实体 → 发临时群 →
+`card_msg_content_type=user_card_content` 读回 → G1 legacy PATCH → G2 thread
+reply → 流式开/关 → QPS burst → 负例），把 G1/G2/G4b/Q1 的结论写回本节。
+spike 脚本是一次性的（`$TMPDIR`，按计划不进仓库），需要时按上表格式重建。
+
+**解除阻塞所需的人工步骤**（无公开 API/CLI 可授予应用 scope——已核实，
+scope 管理是开发者后台的 console 操作）：
+开发者后台 → 应用 `cli_a9583021bef89ed4` → 权限管理 → 搜索 `cardkit` →
+开通 `cardkit:card:write`（创建与更新卡片）→ 创建版本并发布（自建应用；
+若该 scope 免审则即时生效）。
 
 ---
 

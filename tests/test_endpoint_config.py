@@ -15,11 +15,23 @@ import asyncio
 import os
 from unittest import mock
 
+import pytest
+
 from nemo.agent_factory import build_coding_agent
 from nemo.claude_agent import ClaudeCodingAgent
 from nemo.coding_agent import EndpointConfig
 from nemo.codex_agent import CodexCodingAgent
 from nemo.opencode_agent import OpenCodeCodingAgent
+
+
+@pytest.fixture(autouse=True)
+def _stub_cardkit_probe():
+  """The CardKit capability probe (CARDKIT_PLAN.md Phase 0) does real HTTP
+  at startup; unit tests driving main() must stay hermetic. The probe's own
+  behavior is covered in tests/test_preflight.py."""
+  with mock.patch("nemo.preflight.announce_cardkit_capability",
+                  return_value="off"):
+    yield
 
 
 class _DummyDB:
