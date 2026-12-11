@@ -119,7 +119,10 @@ Lark-connected coding agent daemon. Repo focus:
   `<span text_tag='c'>…</span>`, a substitution for `<text_tag>` that cannot
   be anything else, is rewritten by `_normalize_mangled_text_tag` (a bare
   `<span>` stays verbatim and is still logged; `test_control_a_plain_span_is_
-  still_left_alone` pins the boundary). Measured leak rate was 0 over 477
+  still_left_alone` pins the boundary). Inline code spans are exempt, as in
+  the scanner: a message documenting the mangled form inside backticks keeps
+  its example verbatim (`test_a_mangled_span_inside_inline_code_is_left_
+  verbatim`). Measured leak rate was 0 over 477
   sessions / 60 days, so detection is right until data justifies a general
   converter.
 - **A bar chart's fields depend on its direction, and the wrong order

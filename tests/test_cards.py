@@ -2211,6 +2211,13 @@ def test_a_repaired_span_is_not_reported_as_foreign(caplog):
   assert "renders verbatim" not in caplog.text
 
 
+def test_a_mangled_span_inside_inline_code_is_left_verbatim():
+  """Documenting the mangled form must not have the example rewritten."""
+  text = "别写 `<span text_tag='green'>x</span>`，要写 `<text_tag color='green'>x</text_tag>`"
+  els = rich_elements(text)
+  assert els[0]["content"] == text
+
+
 def test_control_a_plain_span_is_still_left_alone(caplog):
   """The repair is limited to the `text_tag=` attribute; bare HTML stays
   verbatim, so a legitimate <span>/<b> is never silently rewritten."""

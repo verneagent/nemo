@@ -385,10 +385,27 @@ _MANGLED_TEXT_TAG_RE = re.compile(
 )
 
 
+def _mangled_text_tag_replacement(match: re.Match[str]) -> str:
+  return f"<text_tag color='{match.group(2)}'>{match.group(3)}</text_tag>"
+
+
 def _normalize_mangled_text_tag(text: str) -> str:
-  """Repair ``<span text_tag='c'>…</span>`` into a real ``<text_tag>``."""
-  return _MANGLED_TEXT_TAG_RE.sub(
-    lambda m: f"<text_tag color='{m.group(2)}'>{m.group(3)}</text_tag>", text)
+  """Repair ``<span text_tag='c'>…</span>`` into a real ``<text_tag>``.
+
+  Inline code spans are exempt, exactly as in :func:`_foreign_html_tags`: a
+  message *documenting* the mangled form inside backticks must keep showing
+  the syntax verbatim, not have its example silently rewritten.
+  """
+  parts: list[str] = []
+  last = 0
+  for span in _INLINE_CODE_SPAN_RE.finditer(text):
+    parts.append(_MANGLED_TEXT_TAG_RE.sub(
+      _mangled_text_tag_replacement, text[last:span.start()]))
+    parts.append(span.group(0))
+    last = span.end()
+  parts.append(_MANGLED_TEXT_TAG_RE.sub(
+    _mangled_text_tag_replacement, text[last:]))
+  return "".join(parts)
 
 
 def _foreign_html_tags(text: str) -> list[str]:
