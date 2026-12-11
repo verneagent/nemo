@@ -583,6 +583,31 @@ def test_forwarded_large_card_recovers_a_file_reference(
   assert (tmp_path / "oc_123" / "om_msg1.md").exists()
 
 
+def test_a_relay_delivered_large_card_becomes_a_file_reference(
+    tmp_path, monkeypatch):
+  """Relay/direct events already carry the card's text; the size policy
+  must still apply to it, not only to text fetched from Lark."""
+  monkeypatch.setattr(card_doc, "artifact_root", lambda: str(tmp_path))
+  ev = _make_event(msg_type="interactive", text="x" * 1200 + _BIG_CARD_TAIL)
+  msg = _to_incoming(ev, token=TOKEN)
+  assert "Full card text:" in msg.text
+  assert _BIG_CARD_TAIL not in msg.text
+  assert (tmp_path / "oc_123" / "om_msg1.md").exists()
+
+
+@mock.patch("nemo.lark_channel.lark_api.get_message")
+def test_a_truncated_db_quote_does_not_block_the_refetch(mock_get, tmp_path,
+                                                         monkeypatch):
+  """When the DB copy is unusable (None) Lark is asked for the original."""
+  monkeypatch.setattr(card_doc, "artifact_root", lambda: str(tmp_path))
+  mock_get.return_value = _big_card_item()
+  ev = _make_event(parent_id="om_bigcard")
+  msg = _to_incoming(ev, token=TOKEN, parent_lookup=lambda _mid: None)
+  assert "Full card text:" in msg.text
+  mock_get.assert_called_once_with(
+    TOKEN, "om_bigcard", card_msg_content_type="user_card_content")
+
+
 # ---------------------------------------------------------------------------
 # Plain text — no enrichment
 # ---------------------------------------------------------------------------

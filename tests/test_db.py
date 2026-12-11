@@ -444,3 +444,25 @@ def test_clear_monitors_forgets_a_chats_watches_but_not_anothers(tmp_path):
     assert db.take_stale_monitors("chat1") == []
     assert db.take_stale_monitors("chat2") == [("btask2", "watch deploy")]
     db.close()
+
+
+def test_a_long_sent_message_is_stored_with_a_truncation_marker(tmp_path):
+  """A DB quote must never be a silent 500-char cut of a long answer."""
+  from nemo.db import TRUNCATION_MARKER, RECORDED_TEXT_LIMIT
+
+  with mock.patch("nemo.db.DB_BASE", str(tmp_path)):
+    db = Database(str(tmp_path / "project"))
+    db.record_sent("om_long", text="x" * 5000, chat_id="c1")
+    row = db.lookup_parent_message("om_long")
+    assert row is not None
+    assert row["text"].startswith("x" * RECORDED_TEXT_LIMIT)
+    assert row["text"].endswith(TRUNCATION_MARKER)
+  db.close()
+
+
+def test_a_short_sent_message_is_stored_verbatim(tmp_path):
+  with mock.patch("nemo.db.DB_BASE", str(tmp_path)):
+    db = Database(str(tmp_path / "project"))
+    db.record_sent("om_short", text="done", chat_id="c1")
+    assert db.lookup_parent_message("om_short")["text"] == "done"
+  db.close()

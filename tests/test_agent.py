@@ -6304,3 +6304,15 @@ def test_fork_branch_action_from_a_stranger_is_ignored(tmp_path):
   assert rc == 0
   calls = [c for m in _SpyForkManager.instances for c in m.branch_actions]
   assert calls == [], calls
+
+
+def test_a_truncated_parent_row_is_not_quoted():
+  """The DB cap is visible on the row; the lookup must then defer to Lark."""
+  from nemo.db import TRUNCATION_MARKER
+  from nemo.agent import _recorded_parent_text
+
+  assert _recorded_parent_text({"text": "answer"}) == "answer"
+  assert _recorded_parent_text(
+    {"text": "answer" + TRUNCATION_MARKER}) is None
+  assert _recorded_parent_text({"text": ""}) is None
+  assert _recorded_parent_text(None) is None

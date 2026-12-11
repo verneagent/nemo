@@ -8,6 +8,23 @@ import time
 
 from .config import DB_BASE
 
+#: How much of a sent message's text is persisted. Enough to quote in a
+#: follow-up; the full text always lives in Lark (and in a card artifact).
+RECORDED_TEXT_LIMIT = 500
+#: Appended when a longer text is stored, so a quote is visibly cut rather
+#: than silently 500 chars short.
+TRUNCATION_MARKER = "\n…[truncated — re-quote the card to read the full text]"
+
+
+def truncate_recorded_text(text: str) -> str:
+  if len(text) <= RECORDED_TEXT_LIMIT:
+    return text
+  return text[:RECORDED_TEXT_LIMIT] + TRUNCATION_MARKER
+
+
+def is_truncated_text(text: str) -> bool:
+  return text.endswith(TRUNCATION_MARKER)
+
 
 def _db_path(project_dir: str) -> str:
   """Compute the DB path for a project directory."""
@@ -337,7 +354,7 @@ class Database:
     self._conn.execute(
       """INSERT INTO messages (direction, message_id, chat_id, text, sent_at)
          VALUES ('sent', ?, ?, ?, ?)""",
-      (message_id, chat_id, text, time.time()),
+      (message_id, chat_id, truncate_recorded_text(text), time.time()),
     )
     self._conn.commit()
 

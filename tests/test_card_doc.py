@@ -1,6 +1,7 @@
 """Tests for nemo.lark.card_doc — cards materialised as readable files."""
 
 import json
+from unittest import mock
 
 import pytest
 
@@ -144,6 +145,68 @@ def test_control_without_the_size_policy_a_large_card_is_inlined(root, monkeypat
   assert "TAIL-MARKER-9f3" in ref
   assert "Full card text:" not in ref
   assert not list(root.iterdir())
+
+
+def test_a_dotdot_chat_id_cannot_escape_the_artifact_root(root):
+  """`.`/`..` survive the filename character class but are still traversal."""
+  card_doc.card_reference(
+    _item(_schema2([{"tag": "markdown", "content": "x" * 1200}])),
+    chat_id="..", message_id="..")
+  import os
+  root_real = os.path.realpath(str(root))
+  assert [p.name for p in root.iterdir()] == ["unknown"]
+  for path in root.rglob("*"):
+    assert os.path.realpath(str(path)).startswith(root_real + os.sep)
+
+
+def test_text_reference_materialises_a_relay_card_body(root):
+  """The relay hands over text, not JSON — a big body still becomes a file."""
+  tail = "TAIL-RELAY-5b2"
+  ref = card_doc.text_reference(
+    "x" * 1200 + tail, chat_id="oc_1", message_id="om_relay")
+  assert "Full card text:" in ref
+  assert "Original card JSON:" not in ref
+  assert tail not in ref
+  md = root / "oc_1" / "om_relay.md"
+  assert tail in md.read_text(encoding="utf-8")
+  assert not (root / "oc_1" / "om_relay.json").exists()
+
+
+def test_a_lone_surrogate_still_falls_back_to_inlined_text(root):
+  """UnicodeEncodeError is a ValueError, not an OSError: it must not escape."""
+  body = "y" * 1200 + "\ud800"
+  ref = card_doc.card_reference(
+    _item(_schema2([{"tag": "markdown", "content": body}])),
+    chat_id="oc_1", message_id="om_surrogate")
+  assert "y" * 1200 in ref
+  assert not list((root / "oc_1").glob("*.tmp"))
+
+
+def test_an_unchanged_card_is_not_rewritten(root, monkeypatch):
+  card = _item(_schema2([{"tag": "markdown", "content": "x" * 1200}]), "om_same")
+  with mock.patch.object(card_doc, "_write_atomic",
+                         wraps=card_doc._write_atomic) as write:
+    card_doc.card_reference(card, chat_id="oc_1", message_id="om_same")
+    assert write.call_count == 2
+    card_doc.card_reference(card, chat_id="oc_1", message_id="om_same")
+    assert write.call_count == 2
+
+
+def test_old_card_artifacts_are_pruned(root, monkeypatch):
+  import os
+  monkeypatch.setattr(card_doc, "CARD_MAX_CARDS_PER_CHAT", 2)
+  for index, stamp in enumerate((1000.0, 2000.0, 3000.0)):
+    mid = f"om_old{index}"
+    card_doc.card_reference(
+      _item(_schema2([{"tag": "markdown", "content": "x" * 1200}]), mid),
+      chat_id="oc_1", message_id=mid)
+    os.utime(root / "oc_1" / f"{mid}.md", (stamp, stamp))
+  card_doc.card_reference(
+    _item(_schema2([{"tag": "markdown", "content": "x" * 1200}]), "om_new"),
+    chat_id="oc_1", message_id="om_new")
+  names = sorted(p.name for p in (root / "oc_1").iterdir())
+  assert "om_old0.md" not in names and "om_old0.json" not in names
+  assert "om_new.md" in names
 
 
 def test_a_template_card_still_yields_a_reference(root):

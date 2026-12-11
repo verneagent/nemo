@@ -30,7 +30,7 @@ from .coding_agent import CodingAgent, EndpointConfig
 from .channel import IncomingMessage, TurnCardCtx
 from .fork import ForkManager
 from .config import load_credentials
-from .db import Database
+from .db import Database, is_truncated_text
 from .lark_channel import LarkChannel
 from .types import JsonObject
 from .turn import (
@@ -330,6 +330,23 @@ def _in_turn_filtered_out(
   return not kept
 
 
+def _recorded_parent_text(row: JsonObject | None) -> str | None:
+  """Text to quote for a DB-recorded parent message; None if unusable.
+
+  A quote whose stored text hit ``RECORDED_TEXT_LIMIT`` carries
+  ``TRUNCATION_MARKER``. Returning None makes the channel fetch Lark's
+  original card (the full answer) instead of handing the model a silently
+  cut quote; a row with no text at all is equally unusable.
+  """
+  if not row:
+    return None
+  text = row.get("text")
+  if not text:
+    return None
+  text = str(text)
+  return None if is_truncated_text(text) else text
+
+
 async def _send_response(
   channel: LarkChannel, chat_id: str, text: str, db: Database,
 ) -> str | None:
@@ -344,7 +361,7 @@ async def _send_response(
       card = cards.build_markdown_card(text)
       msg_id = await channel.send_card(chat_id, card)
       log.info("Response sent transport=card chat=%s msg=%s", chat_id, msg_id)
-    db.record_sent(msg_id, text=text[:500], chat_id=chat_id)
+    db.record_sent(msg_id, text=text, chat_id=chat_id)
     _register_msg(msg_id, chat_id)
     return msg_id
   except Exception as e:
@@ -1254,7 +1271,7 @@ async def _handle_turn_error(
     else:
       err_card = cards.build_card("Error", body=f"**{display_message}**", color="red")
       msg_id = await channel.send_card(chat_id, err_card)
-      db.record_sent(msg_id, text=display_message[:500], chat_id=chat_id)
+      db.record_sent(msg_id, text=display_message, chat_id=chat_id)
   except Exception as e:
     log.warning("Failed to send error card: %s", e)
 
@@ -2346,11 +2363,7 @@ async def main_loop(
   # Let LarkChannel recover quoted-message text from our own DB when the
   # Lark API can't (e.g. interactive cards lose body content on get_message).
   def _db_parent_lookup(mid: str) -> str | None:
-    row = db.lookup_parent_message(mid)
-    if not row:
-      return None
-    text = row.get("text")
-    return str(text) if text else None
+    return _recorded_parent_text(db.lookup_parent_message(mid))
 
   channel.parent_lookup = _db_parent_lookup
 
@@ -4186,7 +4199,7 @@ async def main_loop(
               _turn_card_segments[-1].message_id = _turn_card_id
             db.clear_working(session_id)
             if final_text:
-              db.record_sent(_turn_card_id, text=final_text[:500], chat_id=chat_id)
+              db.record_sent(_turn_card_id, text=final_text, chat_id=chat_id)
           else:
             # Pure text response with no tools and no card created
             if final_text:
@@ -4864,7 +4877,7 @@ async def main_loop(
       try:
         err_card = cards.build_card("Error", body=f"```\n{str(e)[:500]}\n```", color="red")
         msg_id = await channel.send_card(chat_id, err_card)
-        db.record_sent(msg_id, text=str(e)[:500], chat_id=chat_id)
+        db.record_sent(msg_id, text=str(e), chat_id=chat_id)
       except Exception as e2:
         log.warning("Failed to send loop error card: %s", e2)
       await asyncio.sleep(5)

@@ -185,18 +185,29 @@ def _to_incoming(
   # Ask for the ORIGINAL card JSON: the default shape is the lossy
   # received-message rendering (title + image placeholders), which drops the
   # body text nemo (or another bot) actually sent.
-  if msg_type == "interactive" and event.message_id and token and (
-      text.strip() in ("", "[interactive message]", "[interactive]")):
-    try:
-      msg = lark_api.get_message(
-        token, event.message_id,
-        card_msg_content_type=lark_api.CARD_MSG_USER_CONTENT,
-      )
-      text = _message_reference(
-        msg, chat_id=event.chat_id, message_id=event.message_id) or text
-      log.info("Recovered card text via get_message: %s", text[:40])
-    except Exception as e:
-      log.warning("Failed to fetch interactive card content: %s", e)
+  if msg_type == "interactive" and event.message_id:
+    placeholder = text.strip() in ("", "[interactive message]", "[interactive]")
+    if placeholder and token:
+      try:
+        msg = lark_api.get_message(
+          token, event.message_id,
+          card_msg_content_type=lark_api.CARD_MSG_USER_CONTENT,
+        )
+        text = _message_reference(
+          msg, chat_id=event.chat_id, message_id=event.message_id) or text
+        log.info("Recovered card text via get_message: %s", text[:40])
+      except Exception as e:
+        log.warning("Failed to fetch interactive card content: %s", e)
+    elif not placeholder:
+      # The relay / direct path already extracted the card's body text. It
+      # gets the same size policy as a fetched card: a 14 KB card must become
+      # a file, not a body pasted into the prompt.
+      try:
+        text = card_doc.text_reference(
+          text, chat_id=event.chat_id, message_id=event.message_id)
+      except Exception as e:
+        log.warning("Card text reference failed (%s): %s",
+                    event.message_id, e)
 
   return IncomingMessage(
     event_type=event.event_type,
