@@ -346,6 +346,14 @@ def _get_version() -> str:
 
 
 def main():
+  # A daemon launched from inside another Claude session (an agent's Bash
+  # tool) inherits that session's ANTHROPIC_*/CLAUDE_CODE_* model routing.
+  # Drop it before preset resolution, or a stale small/haiku model slug
+  # shadows this daemon's own model and breaks WebFetch / session titles
+  # (see nemo/env_sanitize.py for the incident).
+  from .env_sanitize import scrub_inherited_session_env
+  scrub_inherited_session_env(os.environ)
+
   # Intercept subcommands before argparse
   if len(sys.argv) >= 2 and sys.argv[1] == "list":
     sys.exit(_cmd_list())
