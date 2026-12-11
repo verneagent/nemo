@@ -115,8 +115,12 @@ Lark-connected coding agent daemon. Repo focus:
   `<ul>`): `_foreign_html_tags` NAMES any tag Lark would render verbatim in
   the log — it deliberately does not rewrite them, because a whitelist
   rewrite must guess at Lark's own inline vocabulary and mangling `<at>` /
-  `<person>` is worse than showing a stray `<b>`. Measured leak rate was 0
-  over 477 sessions / 60 days, so detection is right until data justifies a
+  `<person>` is worse than showing a stray `<b>`. ONE exception is repaired:
+  `<span text_tag='c'>…</span>`, a substitution for `<text_tag>` that cannot
+  be anything else, is rewritten by `_normalize_mangled_text_tag` (a bare
+  `<span>` stays verbatim and is still logged; `test_control_a_plain_span_is_
+  still_left_alone` pins the boundary). Measured leak rate was 0 over 477
+  sessions / 60 days, so detection is right until data justifies a general
   converter.
 - **A bar chart's fields depend on its direction, and the wrong order
   renders axes with no bars.** VChart/Lark: a vertical bar takes

@@ -143,8 +143,9 @@ CARD_RENDERING_HINT = (
   "(<text_tag color='green'>已完成</text_tag>, "
   "<text_tag color='blue'>label</text_tag>) and a coloured key number "
   "(<font color='red'>失败 3 次</font>) are what make a card readable at a "
-  "glance, so reach for them for every status, result or exception. Never "
-  "let a font tag span a blank line.\n"
+  "glance, so reach for them for every status, result or exception. The "
+  "element is `text_tag`, not `span`: `<span text_tag='green'>x</span>` "
+  "leaks both tags. Never let a font tag span a blank line.\n"
   "Markdown tables need the | --- | separator row after the header; one "
   "markdown block renders at most 4 tables (we split the rest "
   "automatically)."
@@ -370,6 +371,24 @@ _FONT_TAG_RE = re.compile(r"<font\b[^>]*>|</font\s*>", re.IGNORECASE)
 _LARK_INLINE_TAGS = frozenset({"font", "text_tag", "at"})
 _HTML_TAG_SCAN_RE = re.compile(r"<\s*/?\s*([A-Za-z][A-Za-z0-9-]*)\b[^<>]*>")
 _INLINE_CODE_SPAN_RE = re.compile(r"`[^`\n]*`")
+
+# One exception to "never rewrite a foreign tag": a model that has just
+# written <font>/<text_tag> sometimes substitutes a familiar HTML element and
+# writes <span text_tag='green'>…</span> (2026-12-11). `span` means nothing to
+# Lark, so both tags ship literally. This form is unambiguous — no author
+# writes a `text_tag=` attribute on a <span> except by mistake — and unlike a
+# general HTML whitelist it cannot mangle a legitimate tag, so it is repaired
+# here instead of only warned about.
+_MANGLED_TEXT_TAG_RE = re.compile(
+  r"<span\s+text_tag\s*=\s*(['\"])([A-Za-z0-9_]+)\1\s*>(.*?)</span\s*>",
+  re.IGNORECASE,
+)
+
+
+def _normalize_mangled_text_tag(text: str) -> str:
+  """Repair ``<span text_tag='c'>…</span>`` into a real ``<text_tag>``."""
+  return _MANGLED_TEXT_TAG_RE.sub(
+    lambda m: f"<text_tag color='{m.group(2)}'>{m.group(3)}</text_tag>", text)
 
 
 def _foreign_html_tags(text: str) -> list[str]:
@@ -1034,6 +1053,7 @@ def rich_elements(text: str, *, depth: int = 0) -> list[JsonObject]:
   for kind, info, payload in _split_rich_fences(
       _normalize_html_containers(text)):
     if kind == "markdown":
+      payload = _normalize_mangled_text_tag(payload)
       foreign = _foreign_html_tags(payload)
       if foreign:
         logger.warning(

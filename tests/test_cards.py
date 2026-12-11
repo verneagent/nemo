@@ -2192,11 +2192,33 @@ def test_a_bracketless_opener_with_no_close_stays_literal(caplog):
   assert caplog.text.count("container tag left as literal text") == 1
 
 
-# --- foreign HTML detection (log only, never rewrite) ----------------------
+# --- foreign HTML detection (log only, with one narrow rewrite) -----------
 #
 # Lark renders a fixed set of inline tags; anything else shows verbatim.
 # Measured leak rate was 0 over 477 sessions / 60 days, so this only names
-# the tag in the log — a converter can be added later if the data shows up.
+# the tag in the log. The single exception is the unambiguous mangled
+# `<span text_tag='c'>…</span>` form, which is repaired.
+
+def test_a_mangled_text_tag_is_repaired():
+  """A model that substitutes span for text_tag must not leak both tags."""
+  els = rich_elements("状态 <span text_tag='green'>已完成</span>")
+  assert els[0]["content"] == "状态 <text_tag color='green'>已完成</text_tag>"
+
+
+def test_a_repaired_span_is_not_reported_as_foreign(caplog):
+  with caplog.at_level(logging.WARNING, logger="nemo.cards"):
+    rich_elements("<span text_tag='green'>已完成</span>")
+  assert "renders verbatim" not in caplog.text
+
+
+def test_control_a_plain_span_is_still_left_alone(caplog):
+  """The repair is limited to the `text_tag=` attribute; bare HTML stays
+  verbatim, so a legitimate <span>/<b> is never silently rewritten."""
+  with caplog.at_level(logging.WARNING, logger="nemo.cards"):
+    els = rich_elements("<span class='x'>y</span>")
+  assert els[0]["content"] == "<span class='x'>y</span>"
+  assert "renders verbatim: span" in caplog.text
+
 
 def test_a_foreign_html_tag_in_the_reply_is_logged(caplog):
   with caplog.at_level(logging.WARNING, logger="nemo.cards"):
