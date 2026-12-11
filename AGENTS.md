@@ -102,10 +102,11 @@ Lark-connected coding agent daemon. Repo focus:
   `<panel blue>…</panel>` — which the parser did not know and shipped as
   literal text (2026-12-09, oc_9d7ad8e2…: a 132.45 mm callout the user
   expected in a Panel). `_normalize_html_containers` now accepts the tag form
-  (multi-line, one-line, attribute forms) outside code fences via a small
-  line-stack — so nested tags nest, and a malformed or unclosed block is
-  handed back as the author's literal text plus a warning rather than
-  swallowing prose. This is INPUT tolerance at our parser boundary, not Lark
+  (multi-line, one-line, attribute forms, and a pair sharing its line with
+  prose on either side — `<panel green>…</panel>：后面还有话`, which leaked
+  the raw tag on 2026-12-11) outside code fences via a small line-stack — so
+  nested tags nest, and a malformed or unclosed block is handed back as the
+  author's literal text plus a warning rather than swallowing prose. This is INPUT tolerance at our parser boundary, not Lark
   syntax: what reaches Lark is still the same Card V2 `interactive_container`
   with its tint declared. The prompt says the fence is canonical, every
   accepted tag rewrite is logged at INFO (repeated use = prompt drift worth

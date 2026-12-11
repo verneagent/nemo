@@ -452,15 +452,23 @@ def _foreign_html_tags(text: str) -> list[str]:
 # carried only the orphan ``</fold>``). A close tag of the same kind is
 # what confirms the intent; an unclosed frame still comes back as the
 # author's literal text, so the tolerance costs nothing when no close
-# ever arrives.
+# ever arrives. Text may share the line with the tag on either side
+# (``<panel green>正文`` opens a multi-line block; ``</panel>：后面还有话``
+# closes one) — that prose is carried into / out of the block rather than
+# left glued to the tag.
 _OPEN_CONTAINER_TAG_RE = re.compile(
-  r"^[ \t]*<(panel|fold)(?:[ \t]+([^<>]*))?[ \t]*>?[ \t]*$", re.IGNORECASE)
+  r"^[ \t]*<(panel|fold)(?:[ \t]+([^<>]*))?[ \t]*>?[ \t]*(.*)$", re.IGNORECASE)
 _CLOSE_CONTAINER_TAG_RE = re.compile(
-  r"^[ \t]*</(panel|fold)[ \t]*>[ \t]*$", re.IGNORECASE)
-# The one-line form: <panel green>all clear</panel>
-_ONE_LINE_CONTAINER_TAG_RE = re.compile(
-  r"^[ \t]*<(panel|fold)(?:[ \t]+([^<>]*))?>([^<>\n]*)</\1[ \t]*>[ \t]*$",
-  re.IGNORECASE)
+  r"^[ \t]*</(panel|fold)[ \t]*>[ \t]*(.*)$", re.IGNORECASE)
+# A tag pair sharing its line with prose: ``<panel green>…</panel>：后面还有话``.
+# The line-anchored patterns above only accept a tag standing alone, so this
+# shape used to fall through as literal text — the user saw the raw
+# ``<panel green>`` on the card (2026-12-11, oc_9d7ad8e2…). The body may hold
+# inline HTML (a ``<font>`` highlight), which the old one-line pattern
+# refused, so match it loosely and split the surrounding prose into its own
+# lines before the fence.
+_INLINE_CONTAINER_TAG_RE = re.compile(
+  r"<(panel|fold)(?:[ \t]+([^<>]*?))?[ \t]*>(.*?)</\1[ \t]*>", re.IGNORECASE)
 
 
 def _fence_lang(line: str) -> str:
@@ -572,6 +580,40 @@ def _container_fence_opener(kind: str, info: str) -> str:
   return f"```{kind}" + (f" {info}" if info else "")
 
 
+def _inline_tag_segments(
+  raw: str) -> list[tuple[str, str, str, str]] | None:
+  """Split one line holding ``<panel …>…</panel>`` pairs into segments.
+
+  Each segment is ``(kind, a, b, c)``. For prose, ``kind == "text"`` and
+  ``c`` holds the text. For a pair, ``kind == "container"``, ``a`` is the
+  container kind, ``b`` its tag attributes and ``c`` its body.
+  ``None`` means "this line has no inline pair", so the caller keeps using
+  the line-anchored open/close handling.
+
+  A nested container tag or an empty body is refused: neither can be
+  rewritten faithfully, and handing the author's line back verbatim is
+  always better than emitting a broken fence.
+  """
+  matches = list(_INLINE_CONTAINER_TAG_RE.finditer(raw))
+  if not matches:
+    return None
+  segments: list[tuple[str, str, str, str]] = []
+  pos = 0
+  for m in matches:
+    kind = m.group(1).lower()
+    info = (m.group(2) or "").strip()
+    body = m.group(3).strip()
+    if not body or re.search(r"</?(?:panel|fold)\b", body, re.IGNORECASE):
+      return None
+    if m.start() > pos:
+      segments.append(("text", "", "", raw[pos:m.start()]))
+    segments.append(("container", kind, info, body))
+    pos = m.end()
+  if pos < len(raw):
+    segments.append(("text", "", "", raw[pos:]))
+  return segments
+
+
 def _rewrite_tag_blocks(chunk: str) -> str:
   """Rewrite tag-formed containers in one fence-free chunk.
 
@@ -594,25 +636,36 @@ def _rewrite_tag_blocks(chunk: str) -> str:
     sink().extend(lines)
 
   for raw in chunk.split("\n"):
-    one = _ONE_LINE_CONTAINER_TAG_RE.match(raw)
-    if one:
-      kind, info, body = (
-        one.group(1).lower(), one.group(2) or "", one.group(3).strip())
-      if not body:
-        keep_literal([raw])
-        continue
+    inline = _inline_tag_segments(raw)
+    if inline is not None:
       target = sink()
-      target.append(_container_fence_opener(kind, info))
-      target.append(body)
-      target.append("```")
+      for kind, container_kind, info, body in inline:
+        if kind == "text":
+          if body.strip():
+            # The prose around the tag keeps its own line: a fence cannot
+            # share a line with anything.
+            target.append(body.strip())
+          continue
+        target.append(_container_fence_opener(container_kind, info))
+        target.append(body)
+        target.append("```")
       continue
     opened = _OPEN_CONTAINER_TAG_RE.match(raw)
     if opened:
-      stack.append((opened.group(1).lower(), opened.group(2) or "", raw, []))
+      kind = opened.group(1).lower()
+      rest = (opened.group(3) or "").strip()
+      if re.search(r"</(?:panel|fold)\b", rest, re.IGNORECASE):
+        # A pair the inline path refused (nested / empty) — leave it alone
+        # instead of opening a frame that will never close.
+        keep_literal([raw])
+        continue
+      stack.append((kind, opened.group(2) or "", raw,
+                    [rest] if rest else []))
       continue
     closed = _CLOSE_CONTAINER_TAG_RE.match(raw)
     if closed:
       kind = closed.group(1).lower()
+      rest = (closed.group(2) or "").strip()
       if not stack or stack[-1][0] != kind:
         keep_literal([raw])
         continue
@@ -624,6 +677,9 @@ def _rewrite_tag_blocks(chunk: str) -> str:
       target.append(_container_fence_opener(block_kind, info))
       target.extend(body)
       target.append("```")
+      if rest:
+        # Prose that shared the closing tag's line follows the block.
+        target.append(rest)
       continue
     sink().append(raw)
 

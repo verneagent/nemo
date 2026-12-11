@@ -2056,6 +2056,57 @@ def test_html_container_on_one_line_is_accepted():
   assert "all clear" in el["elements"][0]["content"]
 
 
+def test_a_panel_tag_glued_to_its_prose_is_still_rendered():
+  """2026-12-11, oc_9d7ad8e2…: the model wrote
+  ``<panel green>…</panel>：后面还有话`` — a pair sharing its line with the
+  prose that follows. The line-anchored patterns only accepted a tag alone
+  on its line, so the user saw the raw ``<panel green>`` on the card."""
+  els = rich_elements(
+    "第一段。\n"
+    "<panel green>刚才那一轮就是解除了 G4a</panel>：后面还有说明。\n\n"
+    "结束。")
+  panels = [el for el in els if el["tag"] == "interactive_container"]
+  assert len(panels) == 1
+  assert panels[0]["background_style"] == "nemo_bg_green"
+  assert "解除" in panels[0]["elements"][0]["content"]
+  blob = json.dumps(els, ensure_ascii=False)
+  assert "<panel" not in blob and "</panel>" not in blob
+  # the prose that followed the closing tag survives the rewrite
+  assert any("后面还有说明" in (el.get("content") or "") for el in els)
+
+
+def test_a_multi_line_panel_may_carry_prose_on_its_tag_lines():
+  """Same alias, other shape: text after the opening tag or after the
+  closing tag, with the body spanning lines."""
+  els = rich_elements("<panel blue>第一行\n第二行\n</panel>：后续")
+  assert els[0]["tag"] == "interactive_container"
+  assert els[0]["background_style"] == "nemo_bg_blue"
+  body = els[0]["elements"][0]["content"]
+  assert "第一行" in body and "第二行" in body
+  assert els[1]["tag"] == "markdown"
+  assert "后续" in els[1]["content"]
+
+
+def test_a_malformed_inline_container_stays_literal():
+  """A nested or empty pair cannot be rewritten faithfully; the author's
+  text comes back verbatim rather than as a broken fence."""
+  for raw in ("<panel><panel>y</panel></panel>", "<panel></panel>"):
+    els = rich_elements(raw)
+    assert [el["tag"] for el in els] == ["markdown"]
+    assert raw in els[0]["content"]
+
+
+def test_control_without_inline_expansion_the_glued_panel_stays_literal(
+    monkeypatch):
+  """Permanent control: the inline expansion is what renders the pair. With
+  it patched out the exact reported shape leaks as literal text, so this
+  test can never pass on the broken behaviour."""
+  monkeypatch.setattr("nemo.cards._inline_tag_segments", lambda raw: None)
+  els = rich_elements("<panel green>解除 G4a</panel>：后面")
+  assert [el["tag"] for el in els] == ["markdown"]
+  assert "<panel green>" in els[0]["content"]
+
+
 def test_html_tags_inside_a_code_fence_are_left_alone():
   """The author is showing the tag syntax, not writing a container."""
   els = rich_elements("```html\n<panel blue>\nx\n</panel>\n```")
