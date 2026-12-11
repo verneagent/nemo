@@ -192,7 +192,9 @@ def merge_branch(project: str, branch: str, expected_target: str = "") -> str:
   daemon restart), and the checkout may have moved meanwhile; merging into a
   branch the user did not pick is silent, destructive surprise, so a moved
   target is a refusal. An empty ``expected_target`` (an old card, the e2e's
-  hand-built action) keeps the historical behaviour.
+  hand-built action) keeps the historical behaviour; ``"HEAD"`` means the
+  card was made on a detached checkout — there is no branch name to verify,
+  so it behaves the same way.
   """
   feature = branch or ""
   top = _git_out(project, "rev-parse", "--show-toplevel").strip()
@@ -206,7 +208,8 @@ def merge_branch(project: str, branch: str, expected_target: str = "") -> str:
   if not _git_out(top, "rev-parse", "--verify", f"refs/heads/{feature}"):
     raise ForkWorkspaceError(f"branch {feature} no longer exists")
   target = _git_out(top, "rev-parse", "--abbrev-ref", "HEAD").strip() or "HEAD"
-  if expected_target and target != expected_target:
+  if (expected_target and expected_target != "HEAD"
+      and target != expected_target):
     raise ForkWorkspaceError(
       f"this card merges into `{expected_target}`, but the project is on "
       f"`{target}` now — nothing was merged. Check out `{expected_target}` "

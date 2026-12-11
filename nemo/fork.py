@@ -103,16 +103,19 @@ def decode_branch_action(action: str) -> tuple[str, str, str, str] | None:
 
 
 def merge_button_label(target: str) -> str:
-  """``合并到 <branch>`` — the NAME, not "current branch".
+  """``合并到 <branch>`` — the NAME, never the ambiguous "当前分支".
 
   "当前分支" was read as "the fork's own branch", and the two answers differ:
   this merges the fork's branch INTO whatever the project has checked out.
-  A detached HEAD has no branch name to promise, so fall back to the old
-  wording (and the action then carries no target to verify — there is
-  nothing stable to verify against).
+  A detached checkout has no branch name to promise: say so, rather than
+  naming a direction the user cannot check. An empty target (a card from
+  before the destination was encoded, or a git failure) says the target is
+  unknown instead of implying one.
   """
-  if not target or target == "HEAD":
-    return "合并到当前分支"
+  if not target:
+    return "合并（目标未指定）"
+  if target == "HEAD":
+    return "合并到游离 HEAD"
   return f"合并到 {target}"
 
 
@@ -626,14 +629,12 @@ class ForkManager:
         files, kept, committed = await asyncio.to_thread(
           self._finalise_workspace, ws, sess)
         if ws.branch and not kept:
-          # Resolve A's checkout NOW so the card can name it. "" when the
-          # project is detached or git cannot answer.
+          # Resolve A's checkout NOW so the card can name it. "HEAD" means
+          # detached: there is no branch name to promise, and the label says
+          # so (the token then carries no verifiable target — see
+          # merge_branch).
           target = await asyncio.to_thread(
             fork_workspace.head_branch, ws.project)
-          if target == "HEAD":
-            # Detached: there is no branch to promise, and "HEAD" would
-            # "verify" against any other detached checkout.
-            target = ""
         note = self._close_card_text(ws, files, kept, committed, target)
       except Exception as e:
         log.warning("fork: workspace finalise failed: %s", e)
@@ -723,7 +724,8 @@ class ForkManager:
       if kind == "fork_merge":
         manual = (
           f"git checkout {target} && git merge --no-ff {branch}"
-          if target else f"git merge --no-ff {branch}")
+          if target and target != "HEAD"
+          else f"git merge --no-ff {branch}")
         text = (
           f"Could not merge `{branch}`: {e}\n\n"
           "Nothing was changed — the merge was aborted and the branch still "
@@ -814,10 +816,15 @@ class ForkManager:
       if len(files) > _CLOSE_CARD_MAX_FILES else "")
     # Name the destination explicitly: "当前分支" was read as the FORK's
     # branch, and the two answers are opposite directions of the merge.
-    merge_line = (
-      f"Merge into `{target}`: `git checkout {target} && git merge --no-ff "
-      f"{ws.branch}`" if target and target != "HEAD"
-      else f"Merge into whatever is checked out: `git merge {ws.branch}`")
+    if target == "HEAD":
+      merge_line = (
+        f"Merge into the detached HEAD: `git merge --no-ff {ws.branch}`")
+    elif target:
+      merge_line = (
+        f"Merge into `{target}`: `git checkout {target} && git merge --no-ff "
+        f"{ws.branch}`")
+    else:
+      merge_line = f"Merge into whatever is checked out: `git merge {ws.branch}`"
     return (
       f"Fork closed — {len(files)} file(s) changed. Changes are on branch "
       f"`{ws.branch}`; nothing was merged into the main workspace.\n\n"

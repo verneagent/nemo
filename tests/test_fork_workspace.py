@@ -405,6 +405,36 @@ def test_merge_branch_brings_the_fork_s_commit_into_the_current_branch(tmp_path)
   assert "nemo/fork-m1" in _git(repo, "log", "-1", "--format=%s")
 
 
+def test_a_merge_refuses_a_named_target_that_moved(tmp_path):
+  """The card named a branch; the checkout moved before the click. Merging
+  into the branch the user did not pick is silent surprise, so the guarded
+  call refuses (and nothing is touched). "HEAD" is the detached-checkout
+  case: there is no name to verify, so the historical behaviour applies."""
+  repo = _repo(tmp_path)
+  ws = fork_workspace.create(str(repo), _root(tmp_path), "m4")
+  Path(ws.path, "a.txt").write_text("from the fork\n", encoding="utf-8")
+  ws.commit("fork work")
+  ws.cleanup()
+  home = _git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip()
+  _git(repo, "checkout", "-q", "-b", "other")
+
+  try:
+    fork_workspace.merge_branch(str(repo), "nemo/fork-m4", home)
+  except fork_workspace.ForkWorkspaceError as e:
+    assert home in str(e) and "other" in str(e)
+  else:
+    raise AssertionError("a moved target must be refused")
+  # The refusal changed nothing: neither branch moved.
+  assert _git(repo, "show", "other:a.txt") == "one\n"
+  assert _git(repo, "show", "nemo/fork-m4:a.txt") == "from the fork\n"
+
+  # An unverifiable card target ("HEAD" = made on a detached checkout) keeps
+  # merging into the current checkout, exactly as before the guard existed.
+  assert fork_workspace.merge_branch(
+    str(repo), "nemo/fork-m4", "HEAD") == "other"
+  assert _git(repo, "show", "other:a.txt") == "from the fork\n"
+
+
 def test_a_conflicting_merge_is_aborted_and_the_branch_survives(tmp_path):
   """A merge that cannot be completed must not leave a half-merged checkout:
   the user's tree is restored and the fork's work stays on its branch."""

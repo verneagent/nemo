@@ -577,10 +577,52 @@ def test_the_merge_button_names_the_branch_it_merges_into(tmp_path):
   from nemo.fork import merge_button_label
   assert merge_button_label("a") == "合并到 a"
   assert merge_button_label("release/2.0") == "合并到 release/2.0"
-  # Detached HEAD has no name to promise — the fallback is honest, and the
-  # action carries no target to verify.
-  assert merge_button_label("") == "合并到当前分支"
-  assert merge_button_label("HEAD") == "合并到当前分支"
+  # A detached checkout has no branch name to promise: name the detached HEAD
+  # rather than an ambiguous "当前分支".
+  assert merge_button_label("HEAD") == "合并到游离 HEAD"
+  # No target at all (a card from before the destination was encoded) must
+  # say the target is unknown instead of implying one.
+  assert merge_button_label("") == "合并（目标未指定）"
+
+
+def test_a_close_card_on_a_detached_checkout_names_the_detached_head(tmp_path):
+  """A detached checkout has no branch name, but the label must still not
+  fall back to the ambiguous "当前分支" — it says detached, and the token
+  carries "HEAD" (unverifiable, so the click merges into the checkout it
+  finds, as before the guard)."""
+  async def _setup():
+    ch = _ThreadChannel()
+    main = _FakeMainAgent()
+    mgr = _mgr(ch, [], tmp_path)
+    project = _proj(tmp_path)
+    await mgr.open(main_agent=main, anchor_msg_id="om_d", parent_sid="p",
+                   project_dir=project, model="m", prompt="go")
+    await asyncio.gather(*list(mgr._tasks))
+    spec = main.workspaces[0]
+    with open(os.path.join(spec.path, "app.py"), "w", encoding="utf-8") as f:
+      f.write("print('changed by fork')\n")
+    subprocess.run(["git", "-C", project, "checkout", "-q", "--detach"],
+                   check=True)
+    assert await mgr.close("omt_1") is True
+    card_id = next(iter(mgr._close_notes))
+    return ch, mgr, project, spec.branch, card_id
+
+  ch, mgr, project, branch, card_id = asyncio.run(_setup())
+
+  buttons = _card_buttons(ch.thread_cards[-1][1])
+  assert buttons[0][0] == "合并到游离 HEAD"
+  from nemo.fork import decode_branch_action
+  actions = {decode_branch_action(a) for _, a in buttons}
+  assert ("fork_merge", project, branch, "HEAD") in actions
+
+  # Clicking still works: the merge lands on the detached checkout.
+  action = next(a for _, a in buttons if a.startswith("fork_merge:"))
+  assert asyncio.run(mgr.branch_action(action, card_id)) is True
+  assert "Merged" in str(ch.updates[-1][1])
+  shown = subprocess.run(
+    ["git", "-C", project, "show", "HEAD:app.py"],
+    capture_output=True, text=True, check=True).stdout
+  assert "changed by fork" in shown
 
 
 def test_a_merge_refuses_when_the_checkout_moved_since_the_card(tmp_path):
