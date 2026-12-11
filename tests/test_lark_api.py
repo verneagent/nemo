@@ -196,6 +196,28 @@ def test_get_message_error():
   assert result == {}
 
 
+def test_get_message_requests_original_card_json():
+  """user_card_content asks Lark for the JSON actually sent, not its lossy
+  received-message rendering (which keeps only the title)."""
+  data = {"code": 0, "data": {"items": [{"message_id": "om_1", "body": {}}]}}
+  with mock.patch("urllib.request.urlopen",
+                  return_value=_mock_response(data)) as m:
+    api.get_message("tok", "om_1",
+                    card_msg_content_type=api.CARD_MSG_USER_CONTENT)
+  url = m.call_args[0][0].full_url
+  assert "card_msg_content_type=user_card_content" in url
+
+
+def test_get_message_default_does_not_send_the_card_parameter():
+  """The default stays the old lossy call so non-card callers are unchanged."""
+  data = {"code": 0, "data": {"items": [{"message_id": "om_1", "body": {}}]}}
+  with mock.patch("urllib.request.urlopen",
+                  return_value=_mock_response(data)) as m:
+    api.get_message("tok", "om_1")
+  url = m.call_args[0][0].full_url
+  assert "card_msg_content_type" not in url
+
+
 # ---------------------------------------------------------------------------
 # delete_message
 # ---------------------------------------------------------------------------
