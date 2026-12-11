@@ -1227,3 +1227,335 @@ def test_send_card_plain_in_non_topic_chat():
   assert result == "om_sent"
   mock_send.assert_called_once()
   mock_reply.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Turn-card transport: the CardKit entity path (CARDKIT_PLAN.md Stage A2b1)
+# ---------------------------------------------------------------------------
+#
+# ``Channel``'s defaults ARE the legacy transport; these tests pin that
+# ``LarkChannel`` routes an ENTITY ref only through the entity writer and
+# never through the legacy PATCH (G1: a legacy PATCH on an entity message
+# destroys its element structure), and that every entity failure ends in a
+# replacement card rather than a mixed-transport write.
+
+from contextlib import nullcontext
+
+from nemo.cards import ThinkingStep, build_entity_working_card
+from nemo.channel import CardRef
+from nemo.lark.cardkit import CardKitDegradedError
+
+
+def _entity_channel(*, chat_mode: str = "group") -> LarkChannel:
+  ch = _build_topic_channel()
+  ch._chat_mode = chat_mode
+  return ch
+
+
+def _work_card(
+  *,
+  status_notice: str = "",
+  current_tool: str = "",
+  elapsed: int = 0,
+  steps: list[ThinkingStep] | None = None,
+) -> dict:
+  return build_entity_working_card(
+    steps=steps or [],
+    current_tool=current_tool,
+    status_notice=status_notice,
+    elapsed=elapsed,
+  )
+
+
+def _card_patches(send_return: str = "om_e1"):
+  """The patches that make an entity send succeed."""
+  return (
+    mock.patch("nemo.lark_channel.preflight.cardkit_ready", return_value=True),
+    mock.patch("nemo.lark_channel.lark_auth.get_token", return_value="t"),
+    mock.patch("nemo.lark_channel.lark_auth.invalidate"),
+    mock.patch("nemo.lark_channel.lark_api.cardkit_send_entity",
+               return_value=send_return),
+  )
+
+
+def _register_entity_card(ch: LarkChannel, card: dict) -> tuple[CardRef, mock.Mock]:
+  """Send ``card`` through the entity path and return its ref + entity mock."""
+  entity = mock.Mock()
+  entity.card_id = "card_1"
+  p1, p2, p3, p4 = _card_patches()
+  with p1, p2, p3, p4, \
+       mock.patch("nemo.lark_channel.CardEntity.create",
+                  return_value=entity):
+    ref = asyncio.run(ch.send_turn_card(ch.chat_id, card))
+  assert ref.card_id == "card_1"
+  return ref, entity
+
+
+def test_cardkit_entity_ready_requires_probe_and_a_non_topic_chat():
+  ch = _entity_channel()
+  with mock.patch("nemo.lark_channel.preflight.cardkit_ready",
+                  return_value=False):
+    assert ch.cardkit_entity_ready(ch.chat_id) is False
+  with mock.patch("nemo.lark_channel.preflight.cardkit_ready",
+                  return_value=True):
+    assert ch.cardkit_entity_ready(ch.chat_id) is True
+    ch._chat_mode = "topic"
+    assert ch.cardkit_entity_ready(ch.chat_id) is False
+
+
+def test_send_turn_card_returns_an_entity_ref_and_registers_the_writer():
+  ch = _entity_channel()
+  card = _work_card()
+  ref, entity = _register_entity_card(ch, card)
+  assert ref == CardRef(message_id="om_e1", card_id="card_1")
+  assert ch._cardkit_entities["om_e1"] == (entity, card)
+
+
+def test_send_turn_card_falls_back_to_legacy_when_the_entity_path_fails():
+  ch = _entity_channel()
+  card = _work_card(current_tool="Read")
+  p1, p2, p3, p4 = _card_patches()
+  with p1, p2, p3, p4, \
+       mock.patch("nemo.lark_channel.CardEntity.create",
+                  side_effect=RuntimeError("scope revoked")), \
+       mock.patch("nemo.lark_channel.lark_api.send_card",
+                  return_value="om_legacy") as mock_send:
+    ref = asyncio.run(ch.send_turn_card(ch.chat_id, card))
+
+  assert ref == CardRef(message_id="om_legacy")
+  sent = mock_send.call_args[0][2]
+  # The legacy endpoint's tolerance for CardKit fields was never verified.
+  assert "element_id" not in json.dumps(sent)
+  assert ch._cardkit_entities == {}
+
+
+def test_update_turn_card_legacy_ref_uses_the_legacy_paths():
+  ch = _entity_channel()
+  ref = CardRef(message_id="om_plain")
+  card = {"title": "x"}
+  with mock.patch.object(
+        LarkChannel, "update_progress_card",
+        new=mock.AsyncMock(return_value="om_plain")) as progress, \
+       mock.patch.object(
+        LarkChannel, "update_card",
+        new=mock.AsyncMock(return_value="om_plain")) as update:
+    asyncio.run(ch.update_turn_card(ref, card))
+    asyncio.run(ch.update_turn_card(ref, card, force=True))
+  progress.assert_called_once_with("om_plain", card)
+  update.assert_called_once_with("om_plain", card)
+
+
+def test_update_turn_card_patches_only_the_status_element():
+  ch = _entity_channel()
+  card = _work_card()
+  ref, entity = _register_entity_card(ch, card)
+  incoming = _work_card(current_tool="Read")
+  with mock.patch("nemo.lark_channel.preflight.cardkit_ready",
+                  return_value=True):
+    result = asyncio.run(ch.update_turn_card(ref, incoming))
+  assert result == ref
+  entity.patch_element.assert_called_once()
+  element_id, payload = entity.patch_element.call_args[0]
+  assert element_id == "status"
+  assert payload["content"] == "`Read`"
+  entity.add_elements.assert_not_called()
+  entity.update_whole.assert_not_called()
+  assert ch._cardkit_entities["om_e1"][1] == incoming
+
+
+def test_update_turn_card_appends_new_timeline_steps():
+  ch = _entity_channel()
+  s0 = ThinkingStep(kind="thinking", content="first")
+  card = _work_card(steps=[s0])
+  ref, entity = _register_entity_card(ch, card)
+  s1 = ThinkingStep(kind="tool", content="Read file.py")
+  incoming = _work_card(steps=[s0, s1])
+  with mock.patch("nemo.lark_channel.preflight.cardkit_ready",
+                  return_value=True):
+    asyncio.run(ch.update_turn_card(ref, incoming))
+  entity.add_elements.assert_called_once()
+  kwargs = entity.add_elements.call_args[1]
+  assert kwargs["mode"] == "append"
+  assert kwargs["target"] == "timeline"
+  assert [el["element_id"] for el in kwargs["elements"]] == ["step_1"]
+  entity.patch_element.assert_not_called()
+  entity.update_whole.assert_not_called()
+
+
+def test_update_turn_card_with_no_change_costs_no_request():
+  ch = _entity_channel()
+  card = _work_card(current_tool="Read")
+  ref, entity = _register_entity_card(ch, card)
+  with mock.patch("nemo.lark_channel.preflight.cardkit_ready",
+                  return_value=True):
+    asyncio.run(ch.update_turn_card(ref, _work_card(current_tool="Read")))
+  entity.patch_element.assert_not_called()
+  entity.add_elements.assert_not_called()
+  entity.update_whole.assert_not_called()
+
+
+def test_update_turn_card_puts_the_whole_card_on_a_structural_change():
+  ch = _entity_channel()
+  ref, entity = _register_entity_card(ch, _work_card(elapsed=1))
+  incoming = _work_card(elapsed=25)   # header crosses a threshold
+  with mock.patch("nemo.lark_channel.preflight.cardkit_ready",
+                  return_value=True):
+    asyncio.run(ch.update_turn_card(ref, incoming))
+  entity.update_whole.assert_called_once_with(incoming)
+  entity.patch_element.assert_not_called()
+  entity.add_elements.assert_not_called()
+
+
+def test_update_turn_card_unknown_entity_replaces_instead_of_patching():
+  """An entity message this process has no writer for must NEVER be routed
+  to the legacy PATCH (G1) — it is replaced by a fresh entity card."""
+  ch = _entity_channel()
+  ref = CardRef(message_id="om_unknown", card_id="card_gone")
+  card = _work_card(elapsed=30)
+  new_entity = mock.Mock()
+  new_entity.card_id = "card_new"
+  p1, p2, p3, p4 = _card_patches(send_return="om_new")
+  with p1, p2, p3, p4, \
+       mock.patch("nemo.lark_channel.CardEntity.create",
+                  return_value=new_entity), \
+       mock.patch("nemo.lark_channel.lark_api.update_card") as legacy_patch:
+    result = asyncio.run(ch.update_turn_card(ref, card))
+
+  legacy_patch.assert_not_called()
+  assert result == CardRef(message_id="om_new", card_id="card_new")
+  assert ch._cardkit_entities["om_new"] == (new_entity, card)
+
+
+def test_update_turn_card_degraded_entity_replaces_the_card():
+  ch = _entity_channel()
+  card = _work_card()
+  ref, entity = _register_entity_card(ch, card)
+  incoming = _work_card(current_tool="Bash")
+  entity.patch_element.side_effect = CardKitDegradedError("sequence conflict")
+  new_entity = mock.Mock()
+  new_entity.card_id = "card_new"
+  p1, p2, p3, p4 = _card_patches(send_return="om_new")
+  with p1, p2, p3, p4, \
+       mock.patch("nemo.lark_channel.CardEntity.create",
+                  return_value=new_entity), \
+       mock.patch("nemo.lark_channel.lark_api.update_card") as legacy_patch:
+    result = asyncio.run(ch.update_turn_card(ref, incoming))
+
+  legacy_patch.assert_not_called()
+  assert result == CardRef(message_id="om_new", card_id="card_new")
+
+
+def test_update_turn_card_edge_403_drops_a_progress_refresh():
+  ch = _entity_channel()
+  card = _work_card()
+  ref, entity = _register_entity_card(ch, card)
+  incoming = _work_card(current_tool="Read")
+  entity.patch_element.side_effect = _make_edge_403()
+  with mock.patch("nemo.lark_channel.preflight.cardkit_ready",
+                  return_value=True), \
+       mock.patch("nemo.lark_channel.lark_auth.get_token", return_value="t"), \
+       mock.patch("nemo.lark_channel.lark_auth.invalidate"), \
+       mock.patch("nemo.lark_channel.asyncio.sleep", new=_async_noop):
+    result = asyncio.run(ch.update_turn_card(ref, incoming))
+    calls = entity.patch_element.call_count
+    # Parked: a second refresh inside the cooldown makes no HTTP call at all.
+    asyncio.run(ch.update_turn_card(ref, _work_card(current_tool="Bash")))
+  assert result == ref
+  assert calls > 0
+  assert entity.patch_element.call_count == calls
+  assert ch._edge_park[1] == "om_e1"
+
+
+def test_update_turn_card_edge_403_force_replaces_a_final_card():
+  ch = _entity_channel()
+  card = _work_card()
+  ref, entity = _register_entity_card(ch, card)
+  entity.patch_element.side_effect = _make_edge_403()
+  new_entity = mock.Mock()
+  new_entity.card_id = "card_new"
+  p1, p2, p3, p4 = _card_patches(send_return="om_new")
+  with p1, p2, p3, p4, \
+       mock.patch("nemo.lark_channel.CardEntity.create",
+                  return_value=new_entity), \
+       mock.patch("nemo.lark_channel.asyncio.sleep", new=_async_noop):
+    result = asyncio.run(
+      ch.update_turn_card(ref, _work_card(current_tool="Read"), force=True))
+  assert result == CardRef(message_id="om_new", card_id="card_new")
+
+
+def test_update_turn_card_genuine_403_replaces_the_card():
+  ch = _entity_channel()
+  ref, entity = _register_entity_card(ch, _work_card())
+  entity.patch_element.side_effect = _make_edge_403(request_id="req-real")
+  new_entity = mock.Mock()
+  new_entity.card_id = "card_new"
+  p1, p2, p3, p4 = _card_patches(send_return="om_new")
+  with p1, p2, p3, p4, \
+       mock.patch("nemo.lark_channel.CardEntity.create",
+                  return_value=new_entity):
+    result = asyncio.run(ch.update_turn_card(ref, _work_card(current_tool="Read")))
+  assert result == CardRef(message_id="om_new", card_id="card_new")
+
+
+def test_update_turn_card_auth_401_refreshes_the_entity_token_and_retries():
+  ch = _entity_channel()
+  ref, entity = _register_entity_card(ch, _work_card())
+  entity.patch_element.side_effect = [
+    urllib.error.HTTPError("u", 401, "Unauthorized", None, None),
+    None,
+  ]
+  with mock.patch("nemo.lark_channel.preflight.cardkit_ready",
+                  return_value=True), \
+       mock.patch("nemo.lark_channel.lark_auth.get_token", return_value="t"), \
+       mock.patch("nemo.lark_channel.lark_auth.invalidate") as invalidate:
+    result = asyncio.run(ch.update_turn_card(ref, _work_card(current_tool="Read")))
+  assert result == ref
+  invalidate.assert_called_once()
+  entity.refresh_token.assert_called_once_with("t")
+  assert entity.patch_element.call_count == 2
+
+
+# --- permanent controls ----------------------------------------------------
+#
+# Each control runs the PRE-FIX behaviour through the same assertions, so the
+# tests above are proven to discriminate rather than merely pass.
+
+def test_control_entity_update_routed_to_the_legacy_patch_hits_the_message():
+  """Without the entity transport, an entity ref falls through to the legacy
+  PATCH of the entity message — exactly the destructive write (G1) the real
+  tests assert does not happen."""
+  ch = _entity_channel()
+
+  async def _pre_fix(self, ref, card, *, force=False):
+    return await LarkChannel.update_card(self, ref.message_id, card)
+
+  ref = CardRef(message_id="om_entity", card_id="card_1")
+  with mock.patch.object(LarkChannel, "update_turn_card", _pre_fix), \
+       mock.patch("nemo.lark_channel.lark_auth.get_token", return_value="t"), \
+       mock.patch("nemo.lark_channel.lark_auth.invalidate"), \
+       mock.patch("nemo.lark_channel.lark_api.update_card",
+                  return_value="om_entity") as legacy_patch:
+    asyncio.run(ch.update_turn_card(ref, _work_card(current_tool="Read")))
+
+  legacy_patch.assert_called_once()
+  assert legacy_patch.call_args[0][1] == "om_entity"
+
+
+def test_control_without_the_strip_the_legacy_fallback_leaks_element_ids():
+  """Without ``_strip_element_ids`` the fallback sends CardKit's element_id
+  fields to the legacy endpoint — proving the fallback test discriminates."""
+  import nemo.lark_channel as lark_channel
+
+  ch = _entity_channel()
+  card = _work_card(current_tool="Read")
+  p1, p2, p3, p4 = _card_patches()
+  with p1, p2, p3, p4, \
+       mock.patch("nemo.lark_channel.CardEntity.create",
+                  side_effect=RuntimeError("no scope")), \
+       mock.patch.object(lark_channel, "_strip_element_ids",
+                         lambda value: value), \
+       mock.patch("nemo.lark_channel.lark_api.send_card",
+                  return_value="om_legacy") as mock_send:
+    asyncio.run(ch.send_turn_card(ch.chat_id, card))
+
+  assert "element_id" in json.dumps(mock_send.call_args[0][2])

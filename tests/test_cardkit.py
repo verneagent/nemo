@@ -12,8 +12,21 @@ from unittest.mock import patch
 
 import pytest
 
+from nemo.cards import (
+    STATUS_ELEMENT_ID,
+    TIMELINE_ELEMENT_ID,
+    ThinkingStep,
+    build_entity_working_card,
+    build_turn_card,
+    entity_status_content,
+    entity_timeline_children,
+)
 from nemo.lark import api
-from nemo.lark.cardkit import CardEntity, CardKitDegradedError
+from nemo.lark.cardkit import (
+    CardEntity,
+    CardKitDegradedError,
+    plan_entity_update,
+)
 
 
 def _edge_403() -> api.HTTPErrorWithBody:
@@ -207,3 +220,142 @@ def test_each_method_calls_its_wrapper_with_the_payload():
   seqs = [m.call_args.kwargs["sequence"] for m in
           (mock_put, mock_content, mock_add, mock_patch, mock_settings)]
   assert seqs == [1, 2, 3, 4, 5]
+
+# ---------------------------------------------------------------------------
+# plan_entity_update (Stage A2b1) — the pure diff between two renders of one
+# entity card. The channel owns execution; this owns "what is the cheapest
+# op set that makes the card become the incoming render".
+# ---------------------------------------------------------------------------
+
+def _working(steps=None, **kwargs):
+  return build_entity_working_card(steps=steps, chat_id="oc_1", **kwargs)
+
+
+def _timeline(card):
+  for el in card["body"]["elements"]:
+    if el.get("element_id") == TIMELINE_ELEMENT_ID:
+      return el["elements"]
+  raise AssertionError("card has no timeline element")
+
+
+def _status(card):
+  for el in card["body"]["elements"]:
+    if el.get("element_id") == STATUS_ELEMENT_ID:
+      return el
+  raise AssertionError("card has no status element")
+
+
+def test_plan_identical_renders_are_no_ops():
+  card = _working([ThinkingStep("tool", "ls")])
+  assert plan_entity_update(card, card) == {"kind": "none"}
+
+
+def test_plan_status_change_is_a_content_patch():
+  stored = _working()
+  incoming = _working(current_tool="Bash")
+  plan = plan_entity_update(stored, incoming)
+  assert plan["kind"] == "elements"
+  assert plan["status"] == entity_status_content(current_tool="Bash")
+  assert plan["append"] is None
+
+
+def test_plan_timeline_growth_is_an_append():
+  steps = [ThinkingStep("tool", "ls"), ThinkingStep("answer", "done")]
+  stored = _working(steps[:1])
+  incoming = _working(steps)
+  plan = plan_entity_update(stored, incoming)
+  assert plan["kind"] == "elements"
+  assert plan["status"] is None
+  # The appended suffix is exactly the children beyond the stored prefix —
+  # including the hr divider that precedes a non-first answer step.
+  assert plan["append"] == entity_timeline_children(steps)[1:]
+  assert plan["append"][0] == {"tag": "hr"}
+
+
+def test_plan_status_and_append_in_one_refresh():
+  steps = [ThinkingStep("tool", "ls"), ThinkingStep("answer", "done")]
+  stored = _working(steps[:1])
+  incoming = _working(steps, current_tool="Read")
+  plan = plan_entity_update(stored, incoming)
+  assert plan["kind"] == "elements"
+  assert plan["status"] == "`Read`"
+  assert plan["append"] == entity_timeline_children(steps)[1:]
+
+
+def test_plan_header_threshold_change_is_a_whole_put():
+  # The working title is threshold-based ("Working..." → "Working hard..."
+  # at 20s), so a header change is rare but structural: whole PUT.
+  stored = _working(elapsed=10)
+  incoming = _working(elapsed=25)
+  assert stored["header"] != incoming["header"]
+  assert plan_entity_update(stored, incoming) == {
+      "kind": "whole", "card": incoming}
+
+
+def test_plan_body_element_appearance_is_a_whole_put():
+  # A pending question appearing inserts a body element between status and
+  # timeline — not expressible as an append: whole PUT.
+  stored = _working()
+  incoming = _working()
+  incoming["body"]["elements"].insert(
+      1, {"tag": "markdown", "content": "❓ pick one"})
+  assert plan_entity_update(stored, incoming)["kind"] == "whole"
+
+
+def test_plan_timeline_rewrite_is_a_whole_put():
+  # Same child count, different content: the stored children are NOT a
+  # positional prefix of the incoming ones — appends cannot express this.
+  stored = _working([ThinkingStep("tool", "ls")])
+  incoming = _working([ThinkingStep("tool", "pwd")])
+  assert plan_entity_update(stored, incoming)["kind"] == "whole"
+
+
+def test_plan_timeline_shrink_is_a_whole_put():
+  stored = _working([ThinkingStep("tool", "ls"), ThinkingStep("tool", "pwd")])
+  incoming = _working([ThinkingStep("tool", "ls")])
+  assert plan_entity_update(stored, incoming)["kind"] == "whole"
+
+
+def test_plan_timeline_attr_change_is_a_whole_put():
+  stored = _working()
+  incoming = _working()
+  for el in incoming["body"]["elements"]:
+    if el.get("element_id") == TIMELINE_ELEMENT_ID:
+      el["expanded"] = True
+  assert plan_entity_update(stored, incoming)["kind"] == "whole"
+
+
+def test_plan_status_attribute_change_is_a_whole_put():
+  # A content-only PATCH is the expressible subset; any other attribute
+  # change on the status element goes through the whole PUT.
+  stored = _working()
+  incoming = _working()
+  for el in incoming["body"]["elements"]:
+    if el.get("element_id") == STATUS_ELEMENT_ID:
+      el["text_size"] = "notation"
+  assert plan_entity_update(stored, incoming)["kind"] == "whole"
+
+
+def test_plan_config_change_is_a_whole_put():
+  stored = _working()
+  incoming = _working()
+  incoming["config"] = dict(incoming["config"], update_multi=False)
+  assert plan_entity_update(stored, incoming)["kind"] == "whole"
+
+
+def test_plan_non_body_card_is_a_whole_put():
+  stored = _working()
+  broken = dict(stored)
+  broken["body"] = {"direction": "vertical"}  # no elements list
+  assert plan_entity_update(stored, broken)["kind"] == "whole"
+
+
+def test_plan_done_card_over_working_card_is_a_whole_put():
+  """The FINAL card always arrives as a whole PUT of the canonical
+  build_turn_card("done") render — byte-identical to what the legacy
+  transport PATCHes, no matter how the working phase was rendered."""
+  steps = [ThinkingStep("tool", "ls")]
+  stored = _working(steps)
+  done = build_turn_card("done", body="**Answer**", steps=steps,
+                         chat_id="oc_1")
+  assert plan_entity_update(stored, done) == {"kind": "whole", "card": done}

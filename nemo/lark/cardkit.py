@@ -35,6 +35,7 @@ import uuid as uuidlib
 from collections.abc import Callable
 from typing import NoReturn
 
+from ..cards import STATUS_ELEMENT_ID, TIMELINE_ELEMENT_ID
 from ..types import JsonObject
 from . import api
 
@@ -212,3 +213,138 @@ class CardEntity:
                 self._card_id, reason, cause)
     raise CardKitDegradedError(
         f"entity {self._card_id} degraded: {reason}") from cause
+
+
+# ---------------------------------------------------------------------------
+# Update planning (CARDKIT_PLAN.md Stage A)
+# ---------------------------------------------------------------------------
+#
+# The channel re-renders the WHOLE working card on every event, but the
+# entity transport should pay only for the cheapest change that expresses
+# the new state. ``plan_entity_update`` diffs two renders and returns the
+# op set; the channel owns execution (sequence/uuid/retry live in
+# ``CardEntity``). The diff is deliberately conservative: anything it
+# cannot express as a status patch or an append becomes a whole-card PUT,
+# which is always correct (Phase 0 Q2: a PUT preserves element_ids and the
+# sequence keeps running).
+
+def _body_element_list(card: JsonObject) -> list[JsonObject] | None:
+  """The body's element list, or None when the card is not body-shaped."""
+  body = card.get("body")
+  if not isinstance(body, dict):
+    return None
+  elements = body.get("elements")
+  if not isinstance(elements, list):
+    return None
+  result: list[JsonObject] = []
+  for el in elements:
+    if not isinstance(el, dict):
+      return None
+    result.append(el)
+  return result
+
+
+def _attributes_without(element: JsonObject, *keys: str) -> JsonObject:
+  return {k: v for k, v in element.items() if k not in keys}
+
+
+def plan_entity_update(stored: JsonObject, incoming: JsonObject) -> JsonObject:
+  """Diff two renders of one entity card into the cheapest safe op set.
+
+  Returns one of:
+
+  - ``{"kind": "none"}`` — identical renders; zero ops, zero sequences.
+  - ``{"kind": "elements", "status": str | None, "append": list | None}``
+    — at least one element-level op. ``status`` (when not None) is the new
+    content for the ``status`` markdown element (one PATCH); ``append``
+    (when not None) are the timeline children to APPEND (one POST). The
+    timeline is append-only by construction (cards.py entity builders), so
+    a positional prefix match is exact — no fuzzy diffing.
+  - ``{"kind": "whole", "card": incoming}`` — any structural change
+    (header threshold, answered/pending questions, stop button, a rewritten
+    or reordered timeline, …). A whole PUT is always safe, so the
+    catch-all is correctness, not a shortcut.
+
+  Pure function of the two renders. Re-running a plan after a partial
+  application is safe: every op it contains was NOT applied when it failed
+  (auth and edge rejections happen before the write, and a write whose
+  response was lost is retried idempotently inside ``CardEntity`` with the
+  same uuid), so a re-run can never duplicate an append.
+  """
+  whole: JsonObject = {"kind": "whole", "card": incoming}
+  if stored == incoming:
+    return {"kind": "none"}
+  if (stored.get("schema") != incoming.get("schema")
+      or stored.get("header") != incoming.get("header")
+      or stored.get("config") != incoming.get("config")):
+    return whole
+  stored_elements = _body_element_list(stored)
+  incoming_elements = _body_element_list(incoming)
+  if stored_elements is None or incoming_elements is None:
+    return whole
+
+  def split(
+      elements: list[JsonObject],
+  ) -> tuple[JsonObject | None, JsonObject | None, list[JsonObject]]:
+    status: JsonObject | None = None
+    timeline: JsonObject | None = None
+    others: list[JsonObject] = []
+    for el in elements:
+      element_id = el.get("element_id")
+      if element_id == STATUS_ELEMENT_ID:
+        status = el
+      elif element_id == TIMELINE_ELEMENT_ID:
+        timeline = el
+      else:
+        others.append(el)
+    return status, timeline, others
+
+  s_status, s_timeline, s_others = split(stored_elements)
+  i_status, i_timeline, i_others = split(incoming_elements)
+  if (s_status is None or i_status is None
+      or s_timeline is None or i_timeline is None
+      or s_others != i_others):
+    return whole
+
+  plan: JsonObject = {"kind": "elements", "status": None, "append": None}
+  changed = False
+
+  # Status: patchable only when EVERYTHING but the content is unchanged.
+  # A content-only PATCH is the expressible subset by design (a PATCH
+  # cannot change the element's tag at all — 300312); anything else about
+  # the element goes through the whole PUT. The builders only ever vary
+  # the content today, so this guards future shapes.
+  if s_status != i_status:
+    if (_attributes_without(s_status, "content")
+        != _attributes_without(i_status, "content")):
+      return whole
+    new_content = i_status.get("content")
+    if not isinstance(new_content, str):
+      return whole
+    plan["status"] = new_content
+    changed = True
+
+  # Timeline: append-only. The stored children must be a positional prefix
+  # of the incoming ones (hr dividers carry no element_id and match by
+  # equality like everything else).
+  if s_timeline != i_timeline:
+    s_children = s_timeline.get("elements")
+    i_children = i_timeline.get("elements")
+    if (_attributes_without(s_timeline, "elements")
+        != _attributes_without(i_timeline, "elements")
+        or not isinstance(s_children, list)
+        or not isinstance(i_children, list)
+        or len(i_children) < len(s_children)
+        or i_children[:len(s_children)] != s_children):
+      return whole
+    appended = i_children[len(s_children):]
+    if appended:
+      plan["append"] = appended
+      changed = True
+
+  if not changed:
+    # The renders differ but nothing expressible changed — an unknown
+    # future field, say. A whole PUT is the safe catch-all, never a
+    # silent no-op: the card the user sees must become the incoming render.
+    return whole
+  return plan
