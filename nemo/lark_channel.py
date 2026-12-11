@@ -16,6 +16,7 @@ from .channel import Channel, IncomingMessage
 from .config import load_credentials, load_relay_config
 from .lark import api as lark_api
 from .lark import auth as lark_auth
+from .lark import card_doc
 from .lark import interactive as lark_interactive
 from .lark.events import LarkEvent, LarkEventStream
 from .relay_events import RelayEventStream
@@ -151,7 +152,8 @@ def _to_incoming(
           token, event.parent_id,
           card_msg_content_type=lark_api.CARD_MSG_USER_CONTENT,
         )
-        parent_text = _extract_message_text(parent)
+        parent_text = _message_reference(
+          parent, chat_id=event.chat_id, message_id=event.parent_id)
       except Exception as e:
         log.warning("Failed to fetch parent message: %s", e)
     if parent_text:
@@ -190,7 +192,8 @@ def _to_incoming(
         token, event.message_id,
         card_msg_content_type=lark_api.CARD_MSG_USER_CONTENT,
       )
-      text = _extract_message_text(msg) or text
+      text = _message_reference(
+        msg, chat_id=event.chat_id, message_id=event.message_id) or text
       log.info("Recovered card text via get_message: %s", text[:40])
     except Exception as e:
       log.warning("Failed to fetch interactive card content: %s", e)
@@ -216,6 +219,24 @@ def _to_incoming(
     raw=dict(event.raw),
     is_internal=event.is_internal,
   )
+
+
+def _message_reference(msg: JsonObject, *, chat_id: str,
+                       message_id: str) -> str:
+  """Text to inject for a fetched message.
+
+  Cards go through the file-backed reference so a large card is not pasted
+  into every prompt that quotes it; everything else keeps the plain
+  extraction. A card reference failure falls back to the flat text rather
+  than dropping the context.
+  """
+  if msg.get("msg_type") == "interactive":
+    try:
+      return card_doc.card_reference(
+        msg, chat_id=chat_id, message_id=message_id)
+    except Exception as e:
+      log.warning("Card reference failed (%s): %s", message_id, e)
+  return _extract_message_text(msg)
 
 
 def _extract_message_text(msg: JsonObject) -> str:

@@ -29,6 +29,8 @@ The relay embeds a stdlib-only copy in ``relay/relay.py`` (``_extract_card_text`
 so the remote relay does not need nemo installed — keep the two in sync.
 """
 
+from dataclasses import dataclass
+
 from nemo.types import JsonObject
 
 _TEXT_TAGS = frozenset({"text", "plain_text", "lark_md", "markdown", "md", "a"})
@@ -41,14 +43,54 @@ _CONTAINER_KEYS = (
 )
 
 
+@dataclass(frozen=True)
+class CardBlock:
+  """One top-level block of a card, with the text it renders to.
+
+  ``tag`` is the block's structural tag (``markdown``, ``interactive_container``,
+  ``row`` for the simplified shape, …). It is deliberately NOT given a
+  semantic label: a ``collapsible_panel`` is a box, not necessarily thinking,
+  and the renderer must not guess what content means.
+  """
+
+  tag: str
+  text: str
+
+
 def extract_interactive_text(content: JsonObject) -> str:
   """Return readable text from a card content dict (either shape)."""
-  title = _extract_title(content)
-  elements = _extract_elements(content)
-  body_text = "\n".join(p for p in _walk(elements) if p.strip())
+  title = extract_card_title(content)
+  body_text = "\n".join(b.text for b in extract_card_blocks(content))
   if title and body_text:
     return f"{title}\n{body_text}"
   return str(title) or body_text or "[interactive]"
+
+
+def extract_card_title(content: JsonObject) -> str:
+  """Card title from schema 2.0 header or the simplified ``title`` field."""
+  return _extract_title(content)
+
+
+def extract_card_blocks(content: JsonObject) -> list[CardBlock]:
+  """Split a card into its top-level blocks, preserving order and text.
+
+  The joined block texts are exactly what :func:`extract_interactive_text`
+  produces for the body, so the file rendering and the inline rendering
+  cannot drift apart.
+  """
+  blocks: list[CardBlock] = []
+  for node in _extract_elements(content):
+    text = "\n".join(p for p in _walk(node) if p.strip())
+    if not text:
+      continue
+    if isinstance(node, list):
+      tag = "row"
+    elif isinstance(node, dict):
+      tag = str(node.get("tag") or "block")
+    else:
+      tag = "block"
+    blocks.append(CardBlock(tag=tag, text=text))
+  return blocks
 
 
 def _extract_title(content: JsonObject) -> str:

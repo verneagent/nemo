@@ -7,6 +7,7 @@ from unittest import mock
 
 from nemo.agent_factory import MediaVision
 from nemo.channel import IncomingMessage
+from nemo.lark import card_doc
 from nemo.lark.events import LarkEvent, LarkEventStream
 from nemo.lark_channel import (
   EDGE_403_COOLDOWN,
@@ -536,6 +537,50 @@ def test_control_the_lossy_card_shape_carries_no_body_text():
   text = _extract_message_text(_DONE_CARD)
   assert "Done ✓" in text
   assert "make build" not in text
+
+
+# --- Large cards are referenced by path, not pasted ------------------------
+
+_BIG_CARD_TAIL = "TAIL-LARGE-CARD-77c"
+
+
+def _big_card_item() -> dict:
+  return {
+    "msg_type": "interactive",
+    "body": {"content": json.dumps({
+      "schema": "2.0",
+      "header": {"title": {"tag": "plain_text", "content": "Done ✓"}},
+      "body": {"elements": [
+        {"tag": "markdown", "content": "x" * 1200 + _BIG_CARD_TAIL},
+      ]},
+    }, ensure_ascii=False)},
+  }
+
+
+@mock.patch("nemo.lark_channel.lark_api.get_message")
+def test_reply_to_a_large_card_injects_a_file_reference(
+    mock_get, tmp_path, monkeypatch):
+  """Quoting a big bot card must point at a file, not paste 1.2 KB+ of it."""
+  monkeypatch.setattr(card_doc, "artifact_root", lambda: str(tmp_path))
+  mock_get.return_value = _big_card_item()
+  ev = _make_event(parent_id="om_bigcard")
+  msg = _to_incoming(ev, token=TOKEN)
+  assert "Full card text:" in msg.text
+  assert _BIG_CARD_TAIL not in msg.text
+  assert (tmp_path / "oc_123" / "om_bigcard.md").exists()
+
+
+@mock.patch("nemo.lark_channel.lark_api.get_message")
+def test_forwarded_large_card_recovers_a_file_reference(
+    mock_get, tmp_path, monkeypatch):
+  """The forwarded card itself is also materialised, not inlined whole."""
+  monkeypatch.setattr(card_doc, "artifact_root", lambda: str(tmp_path))
+  mock_get.return_value = _big_card_item()
+  ev = _make_event(msg_type="interactive", text="[interactive message]")
+  msg = _to_incoming(ev, token=TOKEN)
+  assert "Full card text:" in msg.text
+  assert _BIG_CARD_TAIL not in msg.text
+  assert (tmp_path / "oc_123" / "om_msg1.md").exists()
 
 
 # ---------------------------------------------------------------------------
