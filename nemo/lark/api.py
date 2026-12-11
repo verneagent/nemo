@@ -752,7 +752,29 @@ class CardKitUuidConflictError(CardKitError):
   failure."""
 
 
+class CardKitAuthError(CardKitError):
+  """99991663 / 99991668 — the tenant token expired mid-flight.
+
+  Lark answers auth failures as an HTTP 4xx with a JSON ``code`` (not an
+  HTTP 401), so this must be classified here or the transport would treat
+  it as an entity-level business error. Auth is checked BEFORE any write,
+  so nothing was applied and the entity is healthy: refresh the token and
+  retry — degrading would replace a good card over a credential blip.
+  """
+
+
+class CardKitStreamingOffError(CardKitError):
+  """300309 — ``update_element_content`` without ``streaming_mode`` ON.
+
+  An op-level precondition, not entity state: nothing was written and the
+  entity is valid. Stage B gives up on this card's animation and lets the
+  Done PUT render it normally instead of replacing the card.
+  """
+
+
 def _cardkit_error(code: object, msg: str) -> CardKitError:
+  if code in (99991663, 99991668):
+    return CardKitAuthError(99991663, msg)
   if code == 300317:
     return CardKitSequenceError(300317, msg)
   if code == 200750:
@@ -761,6 +783,8 @@ def _cardkit_error(code: object, msg: str) -> CardKitError:
     return CardKitEntityAbsentError(200740, msg)
   if code == 200770:
     return CardKitUuidConflictError(200770, msg)
+  if code == 300309:
+    return CardKitStreamingOffError(300309, msg)
   return CardKitError(code if isinstance(code, int) else -1, msg)
 
 

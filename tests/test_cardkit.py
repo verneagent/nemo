@@ -159,6 +159,36 @@ def test_an_edge_403_is_reraised_untouched_for_the_channel():
   assert not entity.degraded
 
 
+@pytest.mark.parametrize("error", [
+    api.CardKitAuthError(99991663, "token expired"),
+    api.CardKitStreamingOffError(300309, "streaming not enabled"),
+])
+def test_op_level_errors_do_not_degrade_the_entity(error):
+  """An expired token and "streaming not enabled" say nothing about the
+  ENTITY: re-raise the typed error untouched so the channel can
+  refresh-and-retry or skip the animation without replacing a good card."""
+  with patch("nemo.lark.cardkit.api.cardkit_update_card",
+             side_effect=error):
+    entity = CardEntity("tok", "card_1")
+    with pytest.raises(type(error)) as exc_info:
+      entity.update_whole({"a": 1})
+  assert exc_info.value is error
+  assert not entity.degraded
+  with patch("nemo.lark.cardkit.api.cardkit_patch_element") as mock_patch:
+    entity.patch_element("status", {"content": "x"})  # still writable
+  assert mock_patch.call_args.kwargs["sequence"] == 2
+
+
+def test_the_error_classifier_separates_entity_damage_from_op_level_errors():
+  """The channel's recovery decision is only as good as this mapping."""
+  assert isinstance(api._cardkit_error(99991663, "x"), api.CardKitAuthError)
+  assert isinstance(api._cardkit_error(99991668, "x"), api.CardKitAuthError)
+  assert isinstance(api._cardkit_error(300309, "x"),
+                    api.CardKitStreamingOffError)
+  # A generic business error still means "this entity cannot take this op".
+  assert type(api._cardkit_error(200810, "x")) is api.CardKitError
+
+
 def test_concurrent_sequence_allocation_is_unique_and_dense():
   """§3.3.1-2 under real threads: 8 writers × 50 allocations must produce
   exactly 1..400, each once — a lost or repeated update shows up as a

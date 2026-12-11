@@ -1640,19 +1640,88 @@ def test_stream_turn_answer_enables_streams_then_disables_in_that_order():
   ref, entity = _register_entity_card(ch, _work_card())
   entity.reset_mock()
   p1, p2, p3 = _stage_b_patches()
-  with p1, p2, p3:
+  with p1, p2, p3, mock.patch("nemo.lark_channel.asyncio.sleep",
+                              new=_async_noop):
     out = asyncio.run(ch.stream_turn_answer(ref, "final answer"))
 
   assert out is ref
-  assert [c[0] for c in entity.method_calls] == [
-    "set_settings", "update_content", "set_settings"]
+  names = [c[0] for c in entity.method_calls]
+  assert names[0] == "set_settings"
+  assert set(names[1:-1]) == {"update_content"}
+  assert names[-1] == "set_settings"
   assert entity.method_calls[0].args == ({"config": {"streaming_mode": True}},)
-  assert entity.method_calls[1].args == ("answer", "final answer")
-  assert entity.method_calls[2].args == ({"config": {"streaming_mode": False}},)
+  assert entity.method_calls[-1].args == (
+    {"config": {"streaming_mode": False}},)
+  # Growing prefixes: Lark animates ONLY a prefix extension, and the blank
+  # " " placeholder is nobody's prefix — one full-text update would render
+  # instantly with no typewriter at all.
+  contents = [c.args[1] for c in entity.method_calls[1:-1]]
+  assert contents == ["fina", "final an", "final answer"]
   # The local snapshot is no longer allowed to believe the answer is blank.
   assert _answer_element(
     ch._cardkit_entities["om_e1"][1])["content"] == "final answer"
   assert ch._cardkit_streaming == set()
+
+
+def test_stream_prefix_lengths_are_ascending_and_cover_the_text():
+  from nemo.lark_channel import _STREAM_MAX_STEPS, _stream_prefix_lengths
+
+  assert _stream_prefix_lengths(0) == []
+  assert _stream_prefix_lengths(1) == [1]
+  for length in (2, 7, 40, 500, 100_000):
+    ends = _stream_prefix_lengths(length)
+    assert ends == sorted(set(ends)), ends
+    assert ends[0] >= 1
+    assert ends[-1] == length
+    assert len(ends) <= _STREAM_MAX_STEPS
+
+
+def test_stream_turn_answer_paces_the_reveal_between_updates():
+  """One update per prefix, one sleep BETWEEN consecutive updates (never
+  before the first or after the last) — the backlog drains per update, so
+  the sleep is what the animation's speed actually is."""
+  from nemo.lark_channel import _stream_prefix_lengths
+
+  ch = _entity_channel()
+  ref, entity = _register_entity_card(ch, _work_card())
+  entity.reset_mock()
+  delays: list[float] = []
+
+  async def record(delay: float) -> None:
+    delays.append(delay)
+
+  text = "a fifteen char" * 5
+  p1, p2, p3 = _stage_b_patches()
+  with p1, p2, p3, \
+       mock.patch("nemo.lark_channel.asyncio.sleep", new=record), \
+       mock.patch("nemo.lark_channel._STREAM_STEP_DELAY", 0.05):
+    asyncio.run(ch.stream_turn_answer(ref, text))
+
+  updates = [c.args[1] for c in entity.method_calls
+             if c[0] == "update_content"]
+  assert len(updates) == len(_stream_prefix_lengths(len(text)))
+  assert delays == [0.05] * (len(updates) - 1)
+  assert [len(u) for u in updates] == _stream_prefix_lengths(len(text))
+  assert updates[-1] == text
+
+
+def test_control_one_full_text_update_is_the_shape_lark_cannot_animate():
+  """The defect this replaced: collapsing the reveal to a single full-text
+  update. Lark only animates a PREFIX EXTENSION, so that shape renders
+  instantly — if the chunking is ever removed, this control keeps passing
+  while the pinning test above fails, which is what makes the pin meaningful."""
+  ch = _entity_channel()
+  ref, entity = _register_entity_card(ch, _work_card())
+  entity.reset_mock()
+  p1, p2, p3 = _stage_b_patches()
+  with p1, p2, p3, \
+       mock.patch("nemo.lark_channel._stream_prefix_lengths",
+                  new=lambda n: [n]):
+    asyncio.run(ch.stream_turn_answer(ref, "final answer"))
+
+  updates = [c.args[1] for c in entity.method_calls
+             if c[0] == "update_content"]
+  assert updates == ["final answer"]  # one jump, no incremental prefix
 
 
 def test_stream_turn_answer_is_a_noop_for_a_legacy_ref():
@@ -1752,3 +1821,152 @@ def test_control_content_update_before_enabling_streaming_is_rejected():
   entity.set_settings({"config": {"streaming_mode": True}})
   entity.update_content("answer", "hello")
   assert entity.text == "hello"
+
+
+# --- Stage B: failures that must NOT replace the card ----------------------
+
+def test_update_turn_card_a_lark_token_error_refreshes_and_retries():
+  """Lark reports an expired token as a JSON-body business code
+  (99991663), not an HTTP 401 — the entity transport must classify it as an
+  auth problem and retry, never as entity damage (which would replace a
+  perfectly good card)."""
+  from nemo.lark import api as lark_api_mod
+
+  ch = _entity_channel()
+  ref, entity = _register_entity_card(ch, _work_card())
+  entity.patch_element.side_effect = [
+    lark_api_mod.CardKitAuthError(99991663, "token expired"), None]
+  with mock.patch("nemo.lark_channel.preflight.cardkit_ready",
+                  return_value=True), \
+       mock.patch("nemo.lark_channel.lark_auth.get_token", return_value="t"), \
+       mock.patch("nemo.lark_channel.lark_auth.invalidate") as invalidate:
+    result = asyncio.run(
+      ch.update_turn_card(ref, _work_card(current_tool="Read")))
+
+  assert result == ref
+  invalidate.assert_called_once()
+  entity.refresh_token.assert_called_once_with("t")
+  assert entity.patch_element.call_count == 2
+
+
+def test_stream_turn_answer_retries_after_a_lark_token_error():
+  from nemo.lark import api as lark_api_mod
+
+  ch = _entity_channel()
+  ref, entity = _register_entity_card(ch, _work_card())
+  entity.reset_mock()
+  entity.set_settings.side_effect = [
+    lark_api_mod.CardKitAuthError(99991668, "token expired"), None, None]
+  p1, p2, p3 = _stage_b_patches()
+  with p1, p2, p3, \
+       mock.patch("nemo.lark_channel.lark_auth.invalidate") as invalidate, \
+       mock.patch("nemo.lark_channel.asyncio.sleep", new=_async_noop):
+    out = asyncio.run(ch.stream_turn_answer(ref, "text"))
+
+  assert out is ref
+  invalidate.assert_called_once()
+  assert entity.refresh_token.call_count == 1
+  # The retried ON succeeded, so the whole reveal ran: every update is a
+  # prefix of the answer, the LAST one is the full text.
+  contents = [c.args[1] for c in entity.method_calls
+              if c[0] == "update_content"]
+  assert contents and all("text".startswith(c) for c in contents)
+  assert contents[-1] == "text"
+  assert entity.method_calls[-1].args == (
+    {"config": {"streaming_mode": False}},)
+  assert ch._cardkit_streaming == set()
+
+
+def test_stream_turn_answer_gives_up_on_an_edge_403_without_refreshing():
+  """An edge/WAF 403 has no X-Request-Id and is transient: it says nothing
+  about the token, so the budget must not be spent on a refresh — the
+  animation is dropped and Done lands on the same card."""
+  ch = _entity_channel()
+  ref, entity = _register_entity_card(ch, _work_card())
+  entity.reset_mock()
+  entity.update_content.side_effect = _make_edge_403()
+  p1, p2, p3 = _stage_b_patches()
+  with p1, p2, p3, \
+       mock.patch("nemo.lark_channel.lark_auth.invalidate") as invalidate:
+    assert asyncio.run(ch.stream_turn_answer(ref, "text")) == ref
+
+  invalidate.assert_not_called()
+  entity.refresh_token.assert_not_called()
+  assert entity.update_content.call_count == 1
+  assert entity.method_calls[-1].args == (
+    {"config": {"streaming_mode": False}},)
+  assert ch._cardkit_streaming == set()
+
+
+def test_stream_turn_answer_skips_an_answer_over_the_element_cap():
+  """Lark caps element content at 100000 chars; an over-cap update is a
+  business error, so the stream must not even try (the Done path already
+  has a file fallback for huge bodies)."""
+  from nemo.lark_channel import _MAX_STREAM_TEXT_CHARS
+
+  ch = _entity_channel()
+  ref, entity = _register_entity_card(ch, _work_card())
+  entity.reset_mock()
+  p1, p2, p3 = _stage_b_patches()
+  with p1, p2, p3:
+    out = asyncio.run(
+      ch.stream_turn_answer(ref, "x" * (_MAX_STREAM_TEXT_CHARS + 1)))
+
+  assert out is ref
+  assert entity.method_calls == []
+
+
+def test_stream_turn_answer_is_a_noop_for_an_entity_unknown_to_this_process():
+  ch = _entity_channel()
+  ref = CardRef(message_id="om_gone", card_id="card_gone")
+  p1, p2, p3 = _stage_b_patches()
+  with p1, p2, p3:
+    out = asyncio.run(ch.stream_turn_answer(ref, "text"))
+  assert out is ref  # logged, not raised; the Done PUT replaces it
+
+
+def test_a_streaming_off_failure_still_puts_done_on_the_same_card():
+  """300309 says the STREAMING setting was off — the entity itself is
+  healthy. Stage B gives up on the animation, and the Done PUT must land
+  on the SAME card (no replacement, no duplicate message)."""
+  from nemo.lark import api as lark_api_mod
+
+  ch = _entity_channel()
+  ref, entity = _register_entity_card(ch, _work_card())
+  entity.reset_mock()
+  entity.update_content.side_effect = lark_api_mod.CardKitStreamingOffError(
+    300309, "streaming mode not enabled")
+  p1, p2, p3 = _stage_b_patches()
+  with p1, p2, p3:
+    assert asyncio.run(ch.stream_turn_answer(ref, "answer")) == ref
+
+  done = build_turn_card("done", body="**answer**", elapsed=3,
+                         chat_id=ch.chat_id)
+  with mock.patch("nemo.lark_channel.CardEntity.create") as create:
+    result = asyncio.run(ch.update_turn_card(ref, done, force=True))
+
+  assert result == ref
+  create.assert_not_called()
+  entity.update_whole.assert_called_once_with(done)
+  assert ch._cardkit_streaming == set()
+
+
+def test_control_a_generic_business_error_on_the_done_put_replaces_the_card():
+  """Control for the classification above: the SAME Done PUT surfacing as an
+  unclassified business error IS entity damage and does replace the card —
+  proving the non-degrading classes are what avoid the duplicate message."""
+  ch = _entity_channel()
+  ref, entity = _register_entity_card(ch, _work_card())
+  entity.reset_mock()
+  entity.update_whole.side_effect = CardKitDegradedError("unclassified")
+  new_entity = mock.Mock()
+  new_entity.card_id = "card_new"
+  p1, p2, p3, p4 = _card_patches(send_return="om_new")
+  with p1, p2, p3, p4, \
+       mock.patch("nemo.lark_channel.CardEntity.create",
+                  return_value=new_entity):
+    result = asyncio.run(ch.update_turn_card(
+      ref, build_turn_card("done", body="**answer**", elapsed=3,
+                           chat_id=ch.chat_id), force=True))
+
+  assert result == CardRef(message_id="om_new", card_id="card_new")

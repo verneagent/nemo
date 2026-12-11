@@ -54,6 +54,41 @@ EDGE_403_COOLDOWN = 15.0
 # replaced with a new entity card, logged), never silently.
 _CARDKIT_REGISTRY_KEEP = 8
 
+#: Lark's cap on one element's content (update_element_content takes
+#: 1–100000 chars). An answer over this must NOT be streamed: the over-cap
+#: update is a business error, and treating it as entity damage would replace
+#: the card. The Done path already has a file fallback for huge bodies.
+_MAX_STREAM_TEXT_CHARS = 100_000
+
+#: Stage B reveal granularity. The platform only animates a PREFIX
+#: EXTENSION — "当新旧文本前缀不同时，全量文本将直接上屏输出，无打字机效果"
+#: (cardkit-v1 streaming overview) — and our answer element starts as the
+#: blank " " placeholder, which is not a prefix of any answer. So one
+#: full-text update renders instantly with NO animation; the answer must be
+#: revealed as a sequence of growing prefixes: the first seeds the element,
+#: every later one animates the added tail. Bounded so the Done PUT never
+#: waits more than ~1s (NEMO_CARDKIT_STREAM_STEP_MS is a live tuning knob).
+_STREAM_CHARS_PER_STEP = 24
+_STREAM_MAX_STEPS = 12
+_STREAM_STEP_DELAY = float(
+  os.environ.get("NEMO_CARDKIT_STREAM_STEP_MS", "90")) / 1000.0
+
+
+def _stream_prefix_lengths(length: int) -> list[int]:
+  """Ascending prefix lengths that reveal ``length`` chars (last == length)."""
+  if length <= 0:
+    return []
+  steps = min(_STREAM_MAX_STEPS,
+              max(3, -(-length // _STREAM_CHARS_PER_STEP)))
+  ends: list[int] = []
+  for i in range(1, steps + 1):
+    end = max(1, round(length * i / steps))
+    if not ends or end > ends[-1]:
+      ends.append(end)
+  if ends[-1] != length:
+    ends.append(length)
+  return ends
+
 
 def _strip_element_ids(card: JsonObject) -> JsonObject:
   """Recursively drop ``element_id`` fields — for the LEGACY send fallback.
@@ -848,10 +883,10 @@ class LarkChannel(Channel):
   async def stream_turn_answer(self, ref: CardRef, text: str) -> CardRef:
     """Stage B: type the final answer onto the entity card (CARDKIT_PLAN.md §4).
 
-    Sequence (the ONLY order Lark accepts): streaming ON → content update →
+    Sequence (the ONLY order Lark accepts): streaming ON → content updates →
     streaming OFF. ``update_content`` answers 300309 without streaming on,
     and 300309 would degrade the entity under ``CardEntity``'s business-error
-    policy — so OFF is attempted even when the update failed, and every
+    policy — so OFF is attempted even when an update failed, and every
     failure degrades to "just let Done replace the card", never to a raised
     turn error. The Done PUT follows immediately and carries the same text.
     """
@@ -866,18 +901,35 @@ class LarkChannel(Channel):
       return ref
     if not text.strip():
       return ref
+    if len(text) > _MAX_STREAM_TEXT_CHARS:
+      # Lark caps one element's content at 100000 chars; an over-cap update is
+      # a business error that would degrade the entity and split the turn.
+      # The Done path already handles oversized bodies (file fallback).
+      log.info("answer stream skipped: %d chars exceeds the %d-char element "
+               "cap — Done will render it (or fall back to a file)",
+               len(text), _MAX_STREAM_TEXT_CHARS)
+      return ref
     entity, stored = entry
     try:
-      self._cardkit_stream_answer_ops(entity, text)
-    except urllib.error.HTTPError as e:
-      if e.code not in (401, 403):
-        log.warning("answer stream failed (HTTP %s) — Done still follows", e.code)
-        return ref
+      await self._cardkit_stream_answer_ops(entity, text)
+    except (urllib.error.HTTPError, lark_api.CardKitAuthError) as e:
+      if isinstance(e, urllib.error.HTTPError):
+        if e.code not in (401, 403):
+          log.warning("answer stream failed (HTTP %s) — Done still follows",
+                      e.code)
+          return ref
+        if self._is_edge_403(e):
+          # An edge/WAF block is transient and says nothing about the token
+          # or the entity. Done follows immediately, so retrying the
+          # animation has nothing to gain — and invalidating the token here
+          # would cost the Done PUT a needless refresh.
+          log.warning("answer stream hit an edge block — Done still follows")
+          return ref
       # Auth rejection: no op was applied. Refresh the token and retry once.
       lark_auth.invalidate()
       entity.refresh_token(self.token)
       try:
-        self._cardkit_stream_answer_ops(entity, text)
+        await self._cardkit_stream_answer_ops(entity, text)
       except Exception as retry_err:  # noqa: BLE001 - reported, never fatal
         log.warning("answer stream failed after token refresh (%s: %s) — "
                     "Done still follows", type(retry_err).__name__, retry_err)
@@ -889,12 +941,24 @@ class LarkChannel(Channel):
     self._cardkit_set_answer_snapshot(stored, text)
     return ref
 
-  def _cardkit_stream_answer_ops(self, entity: CardEntity, text: str) -> None:
-    """The ON → update → OFF sequence; OFF is attempted on every path."""
+  async def _cardkit_stream_answer_ops(
+      self, entity: CardEntity, text: str) -> None:
+    """The ON → growing-prefix content updates → OFF sequence.
+
+    OFF is attempted on every path. The prefixes (not one full-text update)
+    are what actually produce the typewriter: the platform animates only a
+    prefix extension (see ``_STREAM_CHARS_PER_STEP``), and a click may close
+    the stream mid-reveal — the next update then raises 300309, which is
+    classified as non-degrading, and Done renders the card in place.
+    """
     entity.set_settings({"config": {"streaming_mode": True}})
     self._cardkit_streaming.add(entity.card_id)
     try:
-      entity.update_content(ANSWER_ELEMENT_ID, text)
+      ends = _stream_prefix_lengths(len(text))
+      for index, end in enumerate(ends):
+        entity.update_content(ANSWER_ELEMENT_ID, text[:end])
+        if index + 1 < len(ends):
+          await asyncio.sleep(_STREAM_STEP_DELAY)
     finally:
       try:
         entity.set_settings({"config": {"streaming_mode": False}})
@@ -974,10 +1038,15 @@ class LarkChannel(Channel):
   def _cardkit_run_ops_auth(
       self, entity: CardEntity, plan: JsonObject) -> None:
     """``_cardkit_run_ops`` with the ``_retry_on_auth_error`` treatment: on
-    401/403, invalidate the cached token AND adopt it into the entity, then
-    retry the plan once. The retry is safe because an auth rejection means
-    no op was applied (auth is checked before the write)."""
+    an auth rejection (HTTP 401/403, or Lark's JSON-body token codes
+    99991663/99991668, which arrive as ``CardKitAuthError``), invalidate the
+    cached token AND adopt it into the entity, then retry the plan once. The
+    retry is safe because auth is checked before the write: no op applied."""
     try:
+      self._cardkit_run_ops(entity, plan)
+    except lark_api.CardKitAuthError:
+      lark_auth.invalidate()
+      entity.refresh_token(self.token)
       self._cardkit_run_ops(entity, plan)
     except urllib.error.HTTPError as e:
       if e.code not in (401, 403):

@@ -429,17 +429,27 @@ class TextDeltaEvent:
 **不碰 SDK、不碰 turn 事件。** 在推送最终 `AnswerEvent` 时：
 
 1. `set_settings({"config":{"streaming_mode":true}})`。
-2. `update_content("answer", full_text)` 一次。
+2. 把全文**切成递增前缀序列**逐次 `update_content("answer", prefix)`，间隔
+   默认 90ms（`NEMO_CARDKIT_STREAM_STEP_MS`），最多 12 步。
 3. `set_settings({"config":{"streaming_mode":false}})`。
 4. 推送最终 Done 卡（整卡 PUT）。
 
-平台会按前缀增量把全文以打字机效果上屏。该阶段独立开关 `NEMO_CARDKIT_STREAM=0`。
+平台只对**前缀扩展**做打字机动画（"当新旧文本前缀不同时，全量文本将直接
+上屏输出，无打字机效果"）。answer 元素初始是 `" "` 占位符，不是任何回答的
+前缀，因此**一次全量更新不会产生任何动画**——必须用递增前缀（首帧落种子，
+后续每帧动画新增尾巴）。整个揭示过程 ≤ ~1s，不阻塞 Done。
+该阶段独立开关 `NEMO_CARDKIT_STREAM=0`。
 
 **风险与规则**
 
 - 任何卡片交互到达时，先关流式再处理（见 §3.3 不变量 4）。
 - 关闭流式失败时，仍然执行最终整卡更新；日志记录，不阻塞 Done。
 - 流式卡片在关闭前不可转发——Done 前必须关闭。
+- **流式阶段的失败不得换卡。** `300309`（未开流式）是操作级前置条件，
+  `99991663/99991668`（token 过期）是凭证问题，两者都不代表实体损坏：
+  前者放弃本次动画、Done 照常原地渲染；后者刷新 token 重试一次。
+  把这两类当成实体降级会让一次流式抖动多出一条重复消息。
+  另外，超过 100000 字符（单元素上限）的回答不流式——Done 已有文件回退。
 
 **出口条件**
 
@@ -495,6 +505,7 @@ class TextDeltaEvent:
 | --- | --- | --- |
 | `NEMO_CARDKIT` | `0` 强制全量 legacy（含不启用流式） | `1` |
 | `NEMO_CARDKIT_STREAM` | Stage B 打字机 | `1`（Stage B 上线后） |
+| `NEMO_CARDKIT_STREAM_STEP_MS` | Stage B 前缀帧间隔（毫秒，≤12 帧） | `90` |
 | `NEMO_STREAM_ANSWER` | Stage C token 级流式 | `0`（灰度后开） |
 | `NEMO_CARDKIT_CHATS` | 允许使用 CardKit 的 chat 白名单（金丝雀） | 空 = 全部 |
 | `NEMO_CARDKIT_MIN_INTERVAL` | 元素级节流（秒） | `0.25` |

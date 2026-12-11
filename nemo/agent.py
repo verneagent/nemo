@@ -3847,7 +3847,9 @@ async def main_loop(
               await channel.send_turn_card(chat_id, card))
             _turn_card_segments.append(_TurnCardSegment(
               message_id=_turn_card_id, start_index=_turn_active_start))
-            db.set_working(session_id, _turn_card_id)
+            db.set_working(
+              session_id, _turn_card_id,
+              card_id=_turn_card_ref.card_id)
             _register_msg(_turn_card_id, chat_id)
             channel.turn_ctx.turn_card_id = _turn_card_id
             return
@@ -3906,7 +3908,9 @@ async def main_loop(
             _await_channel(channel.send_turn_card(chat_id, card)))
           _turn_card_segments.append(_TurnCardSegment(
             message_id=_turn_card_id, start_index=_turn_active_start))
-          db.set_working(session_id, _turn_card_id)
+          db.set_working(
+            session_id, _turn_card_id,
+            card_id=_turn_card_ref.card_id)
           _register_msg(_turn_card_id, chat_id)
           channel.turn_ctx.turn_card_id = _turn_card_id
         except Exception as e:
@@ -4016,7 +4020,9 @@ async def main_loop(
               raise
             _turn_card_segments.append(_TurnCardSegment(
               message_id=_turn_card_id, start_index=_turn_active_start))
-            db.set_working(session_id, _turn_card_id)
+            db.set_working(
+              session_id, _turn_card_id,
+              card_id=_turn_card_ref.card_id)
             _register_msg(_turn_card_id, chat_id)
             channel.turn_ctx.turn_card_id = _turn_card_id
             return
@@ -4293,7 +4299,9 @@ async def main_loop(
           _adopt_turn_card(await channel.send_turn_card(chat_id, card))
           _turn_card_segments.append(_TurnCardSegment(
             message_id=_turn_card_id, start_index=_turn_active_start))
-          db.set_working(session_id, _turn_card_id)
+          db.set_working(
+            session_id, _turn_card_id,
+            card_id=_turn_card_ref.card_id)
           _register_msg(_turn_card_id, chat_id)
           channel.turn_ctx.turn_card_id = _turn_card_id
         except Exception as e:
