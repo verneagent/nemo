@@ -1,0 +1,214 @@
+"""CardKit entity transport — one writer, one sequence, loud degradation.
+
+CARDKIT_PLAN.md §3.2/§3.3. A ``CardEntity`` owns the sequence counter and
+the idempotency keys for ONE card entity (bound 1:1 to one message for the
+entity's lifetime — §2.5 re-test: a second binding answers 200780). The
+invariants it enforces:
+
+- **Single writer / monotonic sequence** (§3.3.1-2): ``next_sequence()``
+  is the only place the counter advances, under a lock; every operation
+  consumes exactly one sequence value and one uuid.
+- **Idempotent retry** (§3.2): a transient network failure retries ONCE
+  with the SAME uuid and sequence — if the first attempt actually applied,
+  Lark answers 200770 (uuid conflict), which is a success, not a failure.
+- **Loud degradation** (§3.2, §3.4): 300317 (sequence conflict — another
+  writer or corrupted local state), 200750 (expired), 200740 (absent) and
+  any unclassified CardKitError mark the entity degraded and raise
+  ``CardKitDegradedError``. The channel then replaces the card with a NEW
+  entity + NEW card. A degraded entity is never written to again — and
+  never legacy-PATCHed (G1, §2.5: a legacy PATCH destroys the entity's
+  element structure, so mixing transports on one card is impossible to
+  undo).
+- **Edge errors pass through untouched**: ``HTTPErrorWithBody`` (the
+  edge/WAF-403 vs genuine-Lark-403 distinction) is re-raised as-is, so
+  the channel's existing edge-403 rules stay the single decision point.
+  A degraded flag is NOT set for it: an edge block says nothing about the
+  entity's validity.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import urllib.error
+import uuid as uuidlib
+from collections.abc import Callable
+from typing import NoReturn
+
+from ..types import JsonObject
+from . import api
+
+log = logging.getLogger(__name__)
+
+#: Network-level failures that say nothing about whether the operation
+#: applied — worth exactly one retry with the same uuid + sequence (§3.2).
+#: ``HTTPErrorWithBody`` is a subclass of ``URLError`` (→ HTTPError →
+#: URLError) and is classified BEFORE this tuple in ``_execute``, so an
+#: edge/gateway error never lands here.
+_TRANSIENT_NETWORK_ERRORS: tuple[type[BaseException], ...] = (
+    urllib.error.URLError, TimeoutError, ConnectionError)
+
+#: One retry, same uuid + same sequence. A second consecutive failure
+#: re-raises the original exception — loud, never a silent third attempt.
+_MAX_TRANSIENT_ATTEMPTS = 1
+
+
+class CardKitDegradedError(RuntimeError):
+  """This entity must not receive further operations.
+
+  Raised once the entity's CardKit state is known-bad (sequence conflict,
+  expiry, absence, unclassified error). The channel's job is to replace
+  the card: new entity + new message (§3.4). Never legacy-PATCH the old
+  message (G1, §2.5).
+  """
+
+
+class CardEntity:
+  """The single writer of one card entity's sequence and uuid space.
+
+  Thread-safe: ``turn_ctx.redraw`` may be called from tool-handler
+  threads, and the sequence must stay dense and strictly increasing
+  regardless (§3.3.1-2).
+  """
+
+  def __init__(self, token: str, card_id: str) -> None:
+    self._token = token
+    self._card_id = card_id
+    self._lock = threading.Lock()
+    self._sequence = 0
+    self._degraded = False
+
+  @property
+  def card_id(self) -> str:
+    return self._card_id
+
+  @property
+  def degraded(self) -> bool:
+    with self._lock:
+      return self._degraded
+
+  def refresh_token(self, token: str) -> None:
+    """Adopt a freshly fetched tenant token.
+
+    The sequence and the degradation state survive: an auth failure is a
+    credential problem, not an entity problem, so the card must NOT be
+    replaced for it.
+    """
+    with self._lock:
+      self._token = token
+
+  @staticmethod
+  def create(token: str, card: JsonObject) -> CardEntity:
+    """Create the entity (``POST /cardkit/v1/cards``) and wrap it.
+
+    Creation carries no sequence — the counter starts at the first
+    update. Raises ``api.CardKitError`` (typed) on a business error.
+    """
+    card_id = api.cardkit_create_card(token, card)
+    return CardEntity(token, card_id)
+
+  def next_sequence(self) -> int:
+    """Strictly increasing, thread-safe. Consumed at send time (§3.2)."""
+    with self._lock:
+      if self._degraded:
+        raise CardKitDegradedError(
+            f"entity {self._card_id} is degraded — replace the card")
+      self._sequence += 1
+      return self._sequence
+
+  # -- operations ----------------------------------------------------------
+  # Each public method captures its payload and delegates the sequence /
+  # uuid / retry / classification machinery to ``_execute``.
+
+  def update_whole(self, card: JsonObject) -> None:
+    """Whole-card update (``PUT /cards/:card_id``). Terminal for streaming:
+    Q1 (§2.5) — a whole PUT resets ``streaming_mode`` to off."""
+    self._execute(
+        lambda token, cid, seq, u: api.cardkit_update_card(
+            token, cid, card, sequence=seq, uuid=u))
+
+  def update_content(self, element_id: str, content: str) -> None:
+    """Full-text streaming update of one markdown/plain_text element.
+
+    Requires ``streaming_mode`` ON (300309 otherwise) — Stage B/C only;
+    Stage A status updates go through ``patch_element``.
+    """
+    self._execute(
+        lambda token, cid, seq, u: api.cardkit_update_element_content(
+            token, cid, element_id, content, sequence=seq, uuid=u))
+
+  def add_elements(self, *, mode: str, target: str,
+                   elements: list[JsonObject]) -> None:
+    """Append (or insert_before/insert_after) elements into a container."""
+    self._execute(
+        lambda token, cid, seq, u: api.cardkit_add_elements(
+            token, cid, mode=mode, target=target, elements=elements,
+            sequence=seq, uuid=u))
+
+  def patch_element(self, element_id: str, patch: JsonObject) -> None:
+    """Update one element's attributes — does NOT require streaming."""
+    self._execute(
+        lambda token, cid, seq, u: api.cardkit_patch_element(
+            token, cid, element_id, patch, sequence=seq, uuid=u))
+
+  def set_settings(self, settings: JsonObject) -> None:
+    """Update entity settings (e.g. ``{"config": {"streaming_mode": …}}``)."""
+    self._execute(
+        lambda token, cid, seq, u: api.cardkit_set_settings(
+            token, cid, settings, sequence=seq, uuid=u))
+
+  # -- machinery -----------------------------------------------------------
+
+  def _execute(self, op: Callable[[str, str, int, str], None]) -> None:
+    """Run one logical operation: allocate, retry, classify. Never silent."""
+    sequence = self.next_sequence()
+    op_uuid = uuidlib.uuid4().hex
+    transient_attempts = 0
+    while True:
+      try:
+        op(self._token, self._card_id, sequence, op_uuid)
+        return
+      except api.HTTPErrorWithBody:
+        # Edge/WAF or HTTP-level failure. The channel's edge-403 rules own
+        # this classification (a 403 WITHOUT a request id is transient and
+        # must never replace the card). Never retried here, never wrapped.
+        raise
+      except api.CardKitUuidConflictError:
+        # 200770: an operation with this uuid already applied. On a retry
+        # that means the first attempt succeeded — an idempotent no-op,
+        # not a failure (§3.2, verified live 2026-12-11).
+        log.info("cardkit %s: uuid %s already applied — idempotent no-op",
+                 self._card_id, op_uuid)
+        return
+      except api.CardKitSequenceError as e:
+        # 300317: another writer touched the entity, or local state is
+        # corrupted. Do NOT blindly re-increment (§3.2) — degrade.
+        self._degrade("sequence conflict (another writer? corrupted state)", e)
+      except api.CardKitEntityExpiredError as e:
+        self._degrade("entity expired (14-day lifetime)", e)
+      except api.CardKitEntityAbsentError as e:
+        self._degrade("entity absent", e)
+      except api.CardKitError as e:
+        # Unclassified business error (200810 interaction, 200860 size,
+        # 300302 update_multi, ...). Every one of them means "this entity
+        # cannot take this op" — degrade loudly with the code on record.
+        self._degrade(f"unclassified CardKit error code={e.code}", e)
+      except _TRANSIENT_NETWORK_ERRORS as e:
+        transient_attempts += 1
+        if transient_attempts > _MAX_TRANSIENT_ATTEMPTS:
+          log.error("cardkit %s: transient network failure persisted after "
+                    "retry (uuid=%s seq=%d): %s", self._card_id, op_uuid,
+                    sequence, e)
+          raise
+        log.warning("cardkit %s: transient network failure (%s) — retrying "
+                    "with same uuid=%s seq=%d", self._card_id, e, op_uuid,
+                    sequence)
+
+  def _degrade(self, reason: str, cause: BaseException) -> NoReturn:
+    with self._lock:
+      self._degraded = True
+    log.warning("cardkit %s DEGRADED (%s: %s) — the card must be replaced "
+                "with a new entity + new card; never legacy-PATCH it",
+                self._card_id, reason, cause)
+    raise CardKitDegradedError(
+        f"entity {self._card_id} degraded: {reason}") from cause

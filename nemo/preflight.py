@@ -27,6 +27,14 @@ _PROBE_CARD_ID = "0000000000000000000"
 _SCOPE_MISSING_CODE = 99991672
 _ENTITY_ABSENT_CODE = 200740
 
+#: The capability probed at startup by ``announce_cardkit_capability``.
+#: ``None`` means "not probed yet" — ``cardkit_ready`` then stays False, so
+#: a missed announce degrades to the legacy transport instead of guessing
+#: (CARDKIT_PLAN.md §5.2). The probe runs ONCE at startup: it is a network
+#: round-trip and must never sit on a turn's hot path.
+_cached_capability: CardKitCapability | None = None
+_cached_detail: str = ""
+
 
 def run_preflight(credentials: dict[str, str], chat_id: str = "") -> list[str]:
   """Run all checks. Returns list of error strings (empty = all good)."""
@@ -146,7 +154,7 @@ def probe_cardkit(app_id: str, app_secret: str,
 
 def announce_cardkit_capability(credentials: dict[str, str],
                                 chat_id: str = "") -> str:
-  """Probe CardKit once at startup and log the outcome. Never raises.
+  """Probe CardKit once at startup, cache the outcome, and log it. Never raises.
 
   Returns ``"off"`` when CardKit is disabled by configuration, otherwise
   the probe's capability (``"ok"`` / ``"missing"`` / ``"unknown"``).
@@ -155,11 +163,16 @@ def announce_cardkit_capability(credentials: dict[str, str],
   failure: ``run_preflight``'s error list stays reserved for checks
   whose failure makes the daemon unable to serve at all.
   """
+  global _cached_capability, _cached_detail
   if not cardkit_enabled(chat_id):
     log.info("CardKit disabled by configuration — legacy card transport")
+    _cached_capability = None
+    _cached_detail = "disabled by configuration"
     return "off"
   capability, detail = probe_cardkit(
     credentials.get("app_id", ""), credentials.get("app_secret", ""))
+  _cached_capability = capability
+  _cached_detail = detail
   if capability == "ok":
     log.info("CardKit capability: ok")
   else:
@@ -167,3 +180,22 @@ def announce_cardkit_capability(credentials: dict[str, str],
       "CardKit capability: %s (%s) — running legacy card transport",
       capability, detail)
   return capability
+
+
+def cardkit_ready(chat_id: str = "") -> bool:
+  """Whether this chat may use the CardKit entity transport right now.
+
+  True only when BOTH hold: configuration enables CardKit for this chat
+  (``cardkit_enabled``, incl. the ``NEMO_CARDKIT_CHATS`` canary) and the
+  startup probe answered ``"ok"``. Not probed yet → False: the daemon
+  runs the legacy transport rather than guessing (§5.2).
+  """
+  return cardkit_enabled(chat_id) and _cached_capability == "ok"
+
+
+def cardkit_capability() -> tuple[CardKitCapability | None, str]:
+  """The cached startup-probe outcome (capability, detail) — for logs/tests.
+
+  ``None`` capability means "not probed yet" (or disabled by config).
+  """
+  return _cached_capability, _cached_detail

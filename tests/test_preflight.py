@@ -6,6 +6,7 @@ import logging
 import urllib.error
 
 from unittest.mock import patch, MagicMock
+import nemo.preflight as preflight
 from nemo.preflight import (
   run_preflight,
   cardkit_enabled,
@@ -257,3 +258,63 @@ def test_cardkit_missing_does_not_block_startup(mock_token, mock_bot,
         {"app_id": "id", "app_secret": "secret"}, "oc_123")
   assert capability == "missing"
   assert "legacy card transport" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# cardkit_ready — the entity-transport gate (CARDKIT_PLAN.md §2.6/§5.2).
+# The startup probe is cached once; the per-chat gate reads the cache and
+# never probes (a network round-trip must not sit on a turn's hot path).
+# ---------------------------------------------------------------------------
+
+def test_cardkit_ready_false_until_probed(monkeypatch):
+  """Not probed yet → legacy transport. A missed announce degrades
+  instead of guessing."""
+  monkeypatch.delenv("NEMO_CARDKIT", raising=False)
+  monkeypatch.delenv("NEMO_CARDKIT_CHATS", raising=False)
+  with patch.object(preflight, "_cached_capability", None):
+    assert not preflight.cardkit_ready("oc_1")
+
+
+def test_cardkit_ready_requires_ok_probe(monkeypatch):
+  monkeypatch.delenv("NEMO_CARDKIT", raising=False)
+  monkeypatch.delenv("NEMO_CARDKIT_CHATS", raising=False)
+  with patch.object(preflight, "_cached_capability", "ok"):
+    assert preflight.cardkit_ready("oc_1")
+  with patch.object(preflight, "_cached_capability", "missing"):
+    assert not preflight.cardkit_ready("oc_1")
+  with patch.object(preflight, "_cached_capability", "unknown"):
+    assert not preflight.cardkit_ready("oc_1")
+
+
+def test_cardkit_ready_respects_canary_and_kill_switch(monkeypatch):
+  monkeypatch.setenv("NEMO_CARDKIT_CHATS", "oc_a, oc_b")
+  with patch.object(preflight, "_cached_capability", "ok"):
+    assert preflight.cardkit_ready("oc_a")
+    assert not preflight.cardkit_ready("oc_c")
+  monkeypatch.setenv("NEMO_CARDKIT", "0")
+  with patch.object(preflight, "_cached_capability", "ok"):
+    assert not preflight.cardkit_ready("oc_a")
+
+
+def test_announce_caches_the_probe_outcome(monkeypatch):
+  monkeypatch.delenv("NEMO_CARDKIT", raising=False)
+  monkeypatch.delenv("NEMO_CARDKIT_CHATS", raising=False)
+  with patch.object(preflight, "_cached_capability", None), \
+       patch.object(preflight, "_cached_detail", ""), \
+       patch("nemo.preflight.probe_cardkit", return_value=("ok", "d")):
+    assert announce_cardkit_capability(
+        {"app_id": "id", "app_secret": "s"}, "oc_1") == "ok"
+    assert preflight.cardkit_ready("oc_1")
+    capability, detail = preflight.cardkit_capability()
+    assert (capability, detail) == ("ok", "d")
+
+
+def test_announce_off_clears_the_cache_and_skips_the_probe(monkeypatch):
+  monkeypatch.setenv("NEMO_CARDKIT", "0")
+  with patch.object(preflight, "_cached_capability", "ok"), \
+       patch("nemo.preflight.probe_cardkit",
+             return_value=("ok", "d")) as mock_probe:
+    assert announce_cardkit_capability(
+        {"app_id": "id", "app_secret": "s"}, "oc_1") == "off"
+    mock_probe.assert_not_called()  # disabled → no network probe at all
+    assert not preflight.cardkit_ready("oc_1")
