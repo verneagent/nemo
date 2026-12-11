@@ -603,6 +603,40 @@ def test_forwarded_large_card_recovers_a_file_reference(
   assert (tmp_path / "oc_123" / "om_msg1.md").exists()
 
 
+@mock.patch("nemo.lark_channel.lark_api.get_message")
+def test_a_recovered_large_card_materialises_the_body_not_a_nested_reference(
+    mock_get, tmp_path, monkeypatch):
+  """The file `Full card text:` points at must hold the card, not the reference.
+
+  ``card_reference`` already applies the size policy. Running ``text_reference``
+  over its output a second time overwrote the body file with the reference
+  text, so following the promised path produced another ``Full card text:``
+  sentence and no card content (2026-12-11, oc_9db72…).
+  """
+  monkeypatch.setattr(card_doc, "artifact_root", lambda: str(tmp_path))
+  mock_get.return_value = _big_card_item()
+  ev = _make_event(msg_type="interactive", text="[interactive message]")
+  _to_incoming(ev, token=TOKEN)
+  body = (tmp_path / "oc_123" / "om_msg1.md").read_text(encoding="utf-8")
+  assert _BIG_CARD_TAIL in body
+  assert not body.lstrip().startswith("Lark card — reference content")
+
+
+def test_control_double_applying_the_size_policy_loses_the_card_body(
+    tmp_path, monkeypatch):
+  """Control for the test above: the pre-fix composition (card_reference then
+  text_reference) leaves the reference — not the card — in the .md."""
+  monkeypatch.setattr(card_doc, "artifact_root", lambda: str(tmp_path))
+  item = _big_card_item()
+  reference = card_doc.card_reference(
+    item, chat_id="oc_123", message_id="om_msg1")
+  assert _BIG_CARD_TAIL not in reference
+  card_doc.text_reference(reference, chat_id="oc_123", message_id="om_msg1")
+  body = (tmp_path / "oc_123" / "om_msg1.md").read_text(encoding="utf-8")
+  assert _BIG_CARD_TAIL not in body
+  assert "Lark card — reference content" in body
+
+
 @mock.patch("nemo.lark_channel.lark_api.get_message",
             side_effect=urllib.error.URLError("boom"))
 def test_a_relay_delivered_large_card_becomes_a_file_reference(

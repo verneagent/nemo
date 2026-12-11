@@ -189,12 +189,20 @@ def _to_incoming(
   # placeholders). So always ask for it, and fall back to the incoming text
   # when the fetch fails or yields nothing.
   if msg_type == "interactive" and event.message_id:
+    recovered = ""
     if token:
       try:
         msg = lark_api.get_message(
           token, event.message_id,
           card_msg_content_type=lark_api.CARD_MSG_USER_CONTENT,
         )
+        # card_reference ALREADY applies the size policy: a large card comes
+        # back as a file-backed reference, a small one as its plain text. Do
+        # not run text_reference over that output — it would materialise the
+        # REFERENCE (not the card) and hand the model a reference-to-a-
+        # reference, whose .md holds no card body at all (2026-12-11,
+        # oc_9db72…: `Full card text:` pointed at a file containing the same
+        # `Full card text:` sentence).
         recovered = _message_reference(
           msg, chat_id=event.chat_id, message_id=event.message_id)
         if recovered:
@@ -202,14 +210,16 @@ def _to_incoming(
           log.info("Recovered card text via get_message: %s", text[:40])
       except Exception as e:
         log.warning("Failed to fetch interactive card content: %s", e)
-    # The incoming text gets the same size policy as a fetched card: a 14 KB
-    # card must become a file, not a body pasted into the prompt.
-    try:
-      text = card_doc.text_reference(
-        text, chat_id=event.chat_id, message_id=event.message_id)
-    except Exception as e:
-      log.warning("Card text reference failed (%s): %s",
-                  event.message_id, e)
+    if not recovered:
+      # No usable fetch: the relay / direct path's extracted text gets the
+      # same size policy a fetched card would — a 14 KB card must become a
+      # file, not a body pasted into the prompt.
+      try:
+        text = card_doc.text_reference(
+          text, chat_id=event.chat_id, message_id=event.message_id)
+      except Exception as e:
+        log.warning("Card text reference failed (%s): %s",
+                    event.message_id, e)
 
   return IncomingMessage(
     event_type=event.event_type,

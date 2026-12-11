@@ -618,9 +618,10 @@ def _rewrite_tag_blocks(chunk: str) -> str:
   """Rewrite tag-formed containers in one fence-free chunk.
 
   A stack keeps nesting correct: an inner ``</panel>`` closes the inner
-  block, never the outer one. Anything that does not form a well-closed,
-  non-empty block is left as the text the author wrote and logged once — a
-  malformed tag must never silently swallow prose.
+  block, never the outer one. An unclosed block keeps all of the author's
+  text but loses the tag markup (a raw ``<fold …>`` on the card is a leak,
+  not a feature); any other malformed tag is left as the text the author
+  wrote and logged once — a malformed tag must never silently swallow prose.
   """
   out: list[str] = []
   # (kind, info, original opener line, body lines)
@@ -683,11 +684,33 @@ def _rewrite_tag_blocks(chunk: str) -> str:
       continue
     sink().append(raw)
 
-  # Unclosed frames: give the author's text back, innermost first.
+  # Unclosed frames: never swallow the author's text, but never leave the
+  # literal tag either. The opener markup would render verbatim on the card
+  # (2026-12-11, oc_9db72…: a `<fold 其余核对细节` with no closer showed the
+  # raw tag), so drop the tag itself while keeping the visible text — a
+  # fold's info IS its title, a panel's info is only a colour.
   while stack:
-    _kind, _info, opener, body = stack.pop()
-    keep_literal([opener, *body])
+    kind, info, opener, body = stack.pop()
+    sink().extend(_salvage_unclosed(kind, info, opener, body))
   return "\n".join(out)
+
+
+def _salvage_unclosed(kind: str, info: str, opener: str,
+                      body: list[str]) -> list[str]:
+  """Render an unclosed container frame without leaking its tag markup.
+
+  A fold's ``info`` is the title the reader was meant to see, so it stays; a
+  panel's is a colour name and is dropped. Every body line is preserved —
+  the point is to remove the tag, never to hide content.
+  """
+  logger.warning(
+    "unclosed %s container tag rendered as plain text (tag removed): %r",
+    kind, opener.strip()[:80])
+  lines: list[str] = []
+  if kind == "fold" and info.strip():
+    lines.append(info.strip())
+  lines.extend(body)
+  return lines
 
 
 def _normalize_html_containers(text: str) -> str:
@@ -995,6 +1018,81 @@ def _is_table_line(line: str) -> bool:
   return line.lstrip().startswith("|")
 
 
+_DELIMITER_CELL = re.compile(r"^\s*:?-{3,}:?\s*$")
+
+
+def _table_cells(line: str) -> list[str]:
+  """Split a pipe row into cells, dropping the outer empty cells of the fence.
+
+  GFM escapes a pipe only after an ODD number of backslashes: ``\\|`` is an
+  escaped backslash followed by a real separator, so a naive "preceded by a
+  backslash" test overcounts cells and can turn a valid table invalid.
+  """
+  cells: list[str] = []
+  current: list[str] = []
+  backslashes = 0
+  for char in line.strip():
+    if char == "|" and backslashes % 2 == 0:
+      cells.append("".join(current))
+      current = []
+      backslashes = 0
+      continue
+    current.append(char)
+    backslashes = backslashes + 1 if char == "\\" else 0
+  cells.append("".join(current))
+  if cells and not cells[0].strip():
+    cells = cells[1:]
+  if cells and not cells[-1].strip():
+    cells = cells[:-1]
+  return cells
+
+
+def _normalize_table_delimiters(content: str) -> str:
+  """Make each table's delimiter row match its header's cell count.
+
+  GFM (and Lark's Card V2 renderer) only recognises a table when the
+  ``| --- | --- |`` row has exactly as many cells as the header above it. A
+  model that writes one cell too many — ``| 文件 | 内容 |`` over
+  ``| --- | --- | |`` — gets a silent literal paragraph, not a table
+  (2026-12-11, oc_9db72…: "The table in this card is not rendered
+  correctly"). The fix is deterministic, so do it here rather than hope the
+  model never miscounts. Fenced code is left alone.
+  """
+  lines = content.split("\n")
+  in_code = False
+  for index, line in enumerate(lines):
+    fence = line.strip()
+    # ``` is the syntax nemo emits; ~~~ is valid CommonMark too, and a table
+    # shown inside either must stay exactly as the author wrote it.
+    if fence.startswith("```") or fence.startswith("~~~"):
+      in_code = not in_code
+      continue
+    if in_code or not line.strip().startswith("|"):
+      continue
+    cells = _table_cells(line)
+    # An empty cell is exactly the malformed surplus a model writes; the
+    # non-empty cells must all be alignment tokens for this to be a delimiter.
+    alignments = [cell for cell in cells if cell.strip()]
+    if not alignments or not all(
+        _DELIMITER_CELL.match(cell) for cell in alignments):
+      continue
+    if index == 0:
+      continue
+    header = lines[index - 1]
+    if not header.strip().startswith("|"):
+      continue
+    width = len(_table_cells(header))
+    if width == 0 or width == len(cells):
+      continue
+    fixed = cells[:width]
+    fixed.extend(["---"] * (width - len(fixed)))
+    lines[index] = "| " + " | ".join(cell.strip() for cell in fixed) + " |"
+    logger.warning(
+      "table delimiter row had %d cells under a %d-cell header; normalised",
+      len(cells), width)
+  return "\n".join(lines)
+
+
 def _split_overflow_tables(content: str) -> list[str]:
   """Split markdown so no single component holds more than four tables.
 
@@ -1131,7 +1229,8 @@ def rich_elements(text: str, *, depth: int = 0) -> list[JsonObject]:
       if foreign:
         logger.warning(
           "reply contains HTML Lark renders verbatim: %s", ", ".join(foreign))
-      content = _balance_font_tags(payload).strip("\n")
+      content = _normalize_table_delimiters(
+        _balance_font_tags(payload)).strip("\n")
       if content.strip():
         for piece in _split_overflow_tables(content):
           elements.append({"tag": "markdown", "content": piece})

@@ -2152,11 +2152,13 @@ def test_every_block_syntax_the_prompt_teaches_actually_parses():
 
 
 def test_a_malformed_container_tag_is_logged_not_silently_dropped(caplog):
-  """A tag that cannot be normalised (unclosed) must leave a trace: before
-  this, wrong model syntax degraded to plain text with no log line at all."""
+  """An unclosed tag must not leak onto the card, and must leave a trace:
+  before this, wrong model syntax degraded to plain text with no log line."""
   with caplog.at_level(logging.WARNING, logger="nemo.cards"):
-    rich_elements("<panel blue>\nno closing tag")
-  assert "container tag left as literal text" in caplog.text
+    els = rich_elements("<panel blue>\nno closing tag")
+  assert [el["tag"] for el in els] == ["markdown"]
+  assert "<panel blue>" not in els[0]["content"]
+  assert "container tag rendered as plain text" in caplog.text
   assert "<panel blue>" in caplog.text
 
 
@@ -2199,7 +2201,7 @@ def test_an_unclosed_tag_block_logs_once_not_once_per_line(caplog):
   with caplog.at_level(logging.WARNING, logger="nemo.cards"):
     els = rich_elements("<panel blue>\n" + "正文\n" * 100)
   assert [el["tag"] for el in els] == ["markdown"]
-  assert caplog.text.count("container tag left as literal text") == 1
+  assert caplog.text.count("container tag rendered as plain text") == 1
 
 
 def test_a_fold_opener_missing_its_closing_bracket_still_renders():
@@ -2233,14 +2235,37 @@ def test_control_a_strict_opener_lets_the_bare_fold_leak(monkeypatch, caplog):
   assert "container tag left as literal text" in caplog.text
 
 
-def test_a_bracketless_opener_with_no_close_stays_literal(caplog):
-  """Tolerance must not invent containers: ``<fold 标题`` with no ``>``
-  AND no close tag is still the author's literal text, logged once."""
+def test_a_bracketless_opener_with_no_close_keeps_its_text_but_not_the_tag(
+    caplog):
+  """Tolerance must not invent containers, and must not leak the tag either:
+  ``<fold 标题`` with no close renders its title and body as plain markdown
+  (2026-12-11, oc_9db72…: a raw ``<fold …>`` on the card)."""
   with caplog.at_level(logging.WARNING, logger="nemo.cards"):
     els = rich_elements("<fold 标题\nbody")
   assert [el["tag"] for el in els] == ["markdown"]
+  assert "<fold" not in els[0]["content"]
+  assert "标题" in els[0]["content"]
+  assert "body" in els[0]["content"]
+  assert caplog.text.count("container tag rendered as plain text") == 1
+
+
+def test_control_without_salvage_an_unclosed_tag_leaks_verbatim(monkeypatch):
+  """Permanent control: the old 'keep the opener line verbatim' behaviour is
+  what put a raw `<fold …>` on the card."""
+  monkeypatch.setattr(
+    "nemo.cards._salvage_unclosed",
+    lambda kind, info, opener, body: [opener, *body])
+  els = rich_elements("<fold 标题\nbody")
+  assert [el["tag"] for el in els] == ["markdown"]
   assert "<fold 标题" in els[0]["content"]
-  assert caplog.text.count("container tag left as literal text") == 1
+
+
+def test_nested_unclosed_tags_drop_both_tags_and_keep_every_line():
+  els = rich_elements("<panel blue>\nouter\n<fold t>\ninner")
+  content = els[0]["content"]
+  assert "<panel" not in content and "<fold" not in content
+  for text in ("outer", "inner", "t"):
+    assert text in content
 
 
 # --- foreign HTML detection (log only, with one narrow rewrite) -----------
@@ -2554,6 +2579,65 @@ def test_control_without_the_splitter_five_tables_share_one_component(
   els = rich_elements("\n".join(_table(i) for i in range(5)))
   assert len(els) == 1
   assert _count_tables(els[0]["content"]) == 5
+
+
+def test_a_mismatched_table_delimiter_row_is_normalised_to_the_header():
+  """A delimiter row with an extra cell makes GFM/Lark drop the whole table
+  (``| 文件 | 内容 |`` over ``| --- | --- | |`` rendered as literal text)."""
+  md = "| 文件 | 内容 |\n| --- | --- | |\n| a | b |"
+  els = rich_elements(md)
+  assert els[0]["content"].splitlines()[1] == "| --- | --- |"
+
+
+def test_a_short_table_delimiter_row_is_padded_to_the_header():
+  md = "| a | b | c |\n| --- |\n| 1 | 2 | 3 |"
+  els = rich_elements(md)
+  assert els[0]["content"].splitlines()[1] == "| --- | --- | --- |"
+
+
+def test_a_well_formed_table_is_left_unchanged():
+  md = "| a | b |\n| :-- | --: |\n| 1 | 2 |"
+  els = rich_elements(md)
+  assert els[0]["content"] == md
+
+
+def test_a_table_inside_a_code_fence_is_not_normalised():
+  md = "```\n| a | b |\n| --- | --- | |\n```"
+  els = rich_elements(md)
+  assert "| --- | --- | |" in els[0]["content"]
+
+
+def test_an_escaped_pipe_in_a_header_does_not_overcount_cells():
+  """``\\|`` is one cell, not a separator; miscounting would pad the
+  delimiter row to a width the header never had."""
+  md = "| a \\| b | c |\n| --- | --- |\n| 1 | 2 |"
+  els = rich_elements(md)
+  assert els[0]["content"].splitlines()[1] == "| --- | --- |"
+
+
+def test_an_even_backslash_run_does_not_hide_a_real_separator():
+  """GFM escapes a pipe only after an ODD number of backslashes: ``\\\\|`` is
+  an escaped backslash then a real separator. Counting it as escaped would
+  shorten a valid 3-cell delimiter and break the table."""
+  md = "| a \\\\| b | c |\n| --- | --- | --- |\n| 1 | 2 | 3 |"
+  els = rich_elements(md)
+  assert els[0]["content"].splitlines()[1] == "| --- | --- | --- |"
+
+
+def test_a_table_inside_a_tilde_fence_is_not_normalised():
+  md = "~~~\n| a | b |\n| --- | --- | |\n~~~"
+  els = rich_elements(md)
+  assert "| --- | --- | |" in els[0]["content"]
+
+
+def test_control_without_normalisation_a_mismatched_row_stays_invalid(
+    monkeypatch,
+):
+  """Permanent control: the normaliser is what repairs the row."""
+  monkeypatch.setattr(
+    "nemo.cards._normalize_table_delimiters", lambda content: content)
+  els = rich_elements("| 文件 | 内容 |\n| --- | --- | |\n| a | b |")
+  assert els[0]["content"].splitlines()[1] == "| --- | --- | |"
 
 
 def test_is_card_oversized_counts_nested_elements():
