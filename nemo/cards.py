@@ -1836,6 +1836,189 @@ def _working_elements(
   return elements
 
 
+# ---------------------------------------------------------------------------
+# CardKit entity working card (CARDKIT_PLAN.md Stage A)
+# ---------------------------------------------------------------------------
+#
+# The entity transport does not PATCH the whole message — it updates
+# individual ELEMENTS of a card entity (or the whole card via PUT). The
+# working card is therefore reshaped into two stable, addressable pieces:
+#
+#   status   one markdown element carrying every volatile banner plus the
+#            current tool, so a progress refresh is ONE element-content op
+#            instead of a card-wide PATCH;
+#   timeline a collapsible_panel whose children are APPENDED per step
+#            (never rewritten), so growth costs one append op.
+#
+# Everything else (elapsed title, answered/pending questions, stop button)
+# is structural: when it changes, the card is rebuilt wholesale
+# (build_entity_working_card → PUT). The DONE card always goes through the
+# canonical build_turn_card, so the FINAL card is byte-identical to the
+# legacy transport's regardless of how the working phase was rendered.
+#
+# The payload shapes this depends on were verified live 2026-12-11
+# (spike3): empty collapsible_panel at create, " " as a blank markdown
+# element, hr mixed into an append, and patching the blank status.
+
+STATUS_ELEMENT_ID = "status"
+TIMELINE_ELEMENT_ID = "timeline"
+
+
+def entity_step_id(index: int) -> str:
+  """Stable element id of timeline step ``index`` (positional, append-only)."""
+  return f"step_{index}"
+
+
+def entity_status_content(
+  *,
+  status_notice: str = "",
+  rate_limit_notice: str = "",
+  compact_notice: str = "",
+  current_tool: str = "",
+) -> str:
+  """The consolidated status block: banners + current tool in one element.
+
+  The legacy working card renders each of these as its own markdown
+  element; the entity card consolidates them because the element's content
+  is the unit of patch — N banners would cost N ops per refresh, this
+  costs one. Lines join with "  \\n" (Lark markdown hard break) in the
+  legacy order: blue status, orange rate-limit, grey compact, then the
+  backticked current tool.
+
+  All four empty → ``" "``: Lark rejects a markdown element with empty
+  content, and a single space is the verified blank placeholder (spike3
+  S01 creates with it, S04 patches it into real content).
+  """
+  lines: list[str] = []
+  if status_notice:
+    lines.append(f"<font color='blue'>{status_notice}</font>")
+  if rate_limit_notice:
+    lines.append(f"<font color='orange'>{rate_limit_notice}</font>")
+  if compact_notice:
+    lines.append(f"<font color='grey'>{compact_notice}</font>")
+  if current_tool:
+    lines.append(f"`{current_tool}`")
+  if not lines:
+    return " "
+  return "  \n".join(lines)
+
+
+def entity_step_element(index: int, step: ThinkingStep) -> JsonObject:
+  """Render ONE timeline step as an append-only child of the timeline.
+
+  Mirrors the legacy timeline's per-entry rendering — same truncation
+  (200 thinking / 300 answer), same escaping, same grey tool line — so
+  both transports show the same text. Deliberately NO cross-step
+  coalescing, no 5-tool cap and no char-budget trim: children are
+  appended once and never rewritten, and the Done card re-renders the
+  full timeline canonically anyway.
+  """
+  element: JsonObject = {
+    "tag": "markdown",
+    "element_id": entity_step_id(index),
+  }
+  if step.kind == "tool":
+    # _render_tool_lines([step]) yields exactly one line for one step
+    # (empty content yields none — legacy drops such steps too; the " "
+    # keeps the appended child valid instead of crashing or skipping the
+    # positional id).
+    lines = _render_tool_lines([step])
+    element["content"] = lines[0] if lines else " "
+    element["text_size"] = "notation"
+  elif step.kind in ("thinking", "reasoning"):
+    text = _sanitize_markdown(step.content)
+    if len(text) > 200:
+      text = text[:197] + "..."
+    element["content"] = _escape_md(text)
+  else:  # answer
+    text = _sanitize_markdown(step.content)
+    if len(text) > 300:
+      text = text[:297] + "..."
+    element["content"] = _escape_md(text)
+  return element
+
+
+def entity_timeline_children(steps: list[ThinkingStep]) -> list[JsonObject]:
+  """Every timeline child for ``steps``, in append order.
+
+  One element per step (positional id). An answer step is preceded by an
+  hr divider UNLESS it is the very first step: legacy separates GROUPS
+  with hr and a new group starts at each answer, so the divider belongs
+  before every answer that does not open the first group. The hr carries
+  no element_id — dividers are decorative and never addressed again.
+  """
+  children: list[JsonObject] = []
+  for i, step in enumerate(steps):
+    if step.kind == "answer" and i > 0:
+      children.append({"tag": "hr"})
+    children.append(entity_step_element(i, step))
+  return children
+
+
+def build_entity_working_card(
+  *,
+  steps: list[ThinkingStep] | None = None,
+  current_tool: str = "",
+  elapsed: int = 0,
+  chat_id: str = "",
+  stop_action: str = "__stop__",
+  status_notice: str = "",
+  rate_limit_notice: str = "",
+  compact_notice: str = "",
+  answered_questions: list["AnsweredQuestion"] | None = None,
+  pending_question: "PendingQuestion | None" = None,
+) -> JsonObject:
+  """Build the working-phase card for the CardKit entity transport.
+
+  Used both for the initial CREATE (``steps`` empty → empty timeline and
+  blank status, both verified acceptable by Lark) and for whole-card PUTs
+  when a structural change (elapsed title, answered/pending questions)
+  forces a rebuild — a PUT carries the current steps as the panel's
+  children, and the entity keeps their ids (Phase 0 Q2: PUT preserves
+  element_id + sequence).
+
+  Phase mirror of ``build_turn_card(phase="working")``: same header
+  (elapsed title, grey), same stop button, same answered/pending
+  renderers. The timeline header carries NO group count (legacy shows
+  "Thinking (N)"): the header cannot change on an append without an extra
+  op per group boundary, and the Done card shows the canonical count.
+  """
+  steps = steps or []
+  answered_questions = answered_questions or []
+  elements: list[JsonObject] = [{
+    "tag": "markdown",
+    "element_id": STATUS_ELEMENT_ID,
+    "content": entity_status_content(
+      status_notice=status_notice,
+      rate_limit_notice=rate_limit_notice,
+      compact_notice=compact_notice,
+      current_tool=current_tool,
+    ),
+  }]
+  if answered_questions:
+    elements.append(_answered_questions_element(answered_questions))
+  if pending_question is not None and pending_question.questions:
+    elements.extend(_pending_question_elements(pending_question, chat_id))
+  elements.append({
+    "tag": "collapsible_panel",
+    "element_id": TIMELINE_ELEMENT_ID,
+    "expanded": False,
+    "header": {"title": {"tag": "plain_text", "content": "Thinking"}},
+    "vertical_spacing": "4px",
+    "elements": entity_timeline_children(steps),
+  })
+  elements.append(_stop_button(chat_id, stop_action))
+  return {
+    "schema": "2.0",
+    "header": {
+      "title": {"tag": "plain_text", "content": _elapsed_title(elapsed)},
+      "template": "grey",
+    },
+    "body": {"direction": "vertical", "elements": elements},
+    "config": _card_config(elements),
+  }
+
+
 def build_turn_card(
   phase: str,
   *,

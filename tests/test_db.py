@@ -393,6 +393,65 @@ def test_deactivate_clears_working(tmp_path):
     db.close()
 
 
+def test_working_state_stores_the_cardkit_entity_id(tmp_path):
+  with mock.patch("nemo.db.DB_BASE", str(tmp_path)):
+    db = Database(str(tmp_path / "project"))
+    db.set_working("sess1", "om_1", card_id="card_9")
+    assert db.get_working("sess1") == "om_1"
+    assert db.get_working_card_id("sess1") == "card_9"
+    db.close()
+
+
+def test_working_state_card_id_is_null_for_legacy_cards(tmp_path):
+  """A legacy-transport card stores NULL — not "" — so the getter keeps
+  'legacy' distinguishable from a real (empty) id."""
+  with mock.patch("nemo.db.DB_BASE", str(tmp_path)):
+    db = Database(str(tmp_path / "project"))
+    db.set_working("sess1", "om_1")
+    assert db.get_working_card_id("sess1") is None
+    assert db.get_working_card_id("no_such_session") is None
+    db.close()
+
+
+def test_working_state_card_id_migrates_and_survives_restarts(tmp_path):
+  # A pre-CardKit DB: working_state exists but has no card_id column.
+  # _ensure_tables must add it in place, keep the old row readable as
+  # legacy (NULL), and stay idempotent across restarts.
+  import sqlite3
+
+  from nemo.db import _db_path
+
+  proj = str(tmp_path / "project")
+  with mock.patch("nemo.db.DB_BASE", str(tmp_path)):
+    legacy_path = _db_path(proj)
+  conn = sqlite3.connect(legacy_path)
+  conn.execute("""
+    CREATE TABLE working_state (
+      session_id TEXT PRIMARY KEY,
+      message_id TEXT DEFAULT '',
+      created_at REAL DEFAULT 0
+    )
+  """)
+  conn.execute(
+    "INSERT INTO working_state (session_id, message_id, created_at) "
+    "VALUES ('sess1', 'om_legacy', 1.0)")
+  conn.commit()
+  conn.close()
+
+  with mock.patch("nemo.db.DB_BASE", str(tmp_path)):
+    db = Database(proj)
+    assert db.get_working("sess1") == "om_legacy"
+    assert db.get_working_card_id("sess1") is None
+    db.set_working("sess2", "om_2", card_id="card_2")
+    assert db.get_working_card_id("sess2") == "card_2"
+    db.close()
+    # Second open re-runs _ensure_tables on an already-migrated DB:
+    # the ALTER must not fire again and the data must persist.
+    db2 = Database(proj)
+    assert db2.get_working_card_id("sess2") == "card_2"
+    db2.close()
+
+
 def test_need_mention(tmp_path):
   with mock.patch("nemo.db.DB_BASE", str(tmp_path)):
     db = Database(str(tmp_path / "project"))

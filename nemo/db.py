@@ -74,6 +74,7 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE TABLE IF NOT EXISTS working_state (
   session_id TEXT PRIMARY KEY,
   message_id TEXT DEFAULT '',
+  card_id TEXT,
   created_at REAL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS agent_sessions (
@@ -153,6 +154,15 @@ def _ensure_tables(conn: sqlite3.Connection) -> None:
   # claude SDK doesn't have the lazy-throw fallback the codex sidecar
   # does, so that surfaces as a silent subprocess exit-1 loop. Cheap
   # to lose one resume on upgrade; expensive to debug a wedged daemon.
+  # CardKit entity id of the live working card (CARDKIT_PLAN.md Stage A).
+  # NULL = legacy message-transport card. The entity itself is in-memory
+  # only and cannot be reconstructed, so this column exists to TELL a
+  # restarted daemon which transport produced the surviving card (and to
+  # feed the recall/cleanup paths) — never to rebuild the entity. No
+  # DEFAULT: existing rows read back as NULL, which is exactly "legacy".
+  ws_cols = {row[1] for row in conn.execute("PRAGMA table_info(working_state)")}
+  if "card_id" not in ws_cols:
+    conn.execute("ALTER TABLE working_state ADD COLUMN card_id TEXT")
   conn.commit()
 
 
@@ -371,11 +381,20 @@ class Database:
 
   # --- Working state ---
 
-  def set_working(self, session_id: str, message_id: str) -> None:
+  def set_working(self, session_id: str, message_id: str,
+                  card_id: str | None = None) -> None:
+    """Record the live working card for a session.
+
+    ``card_id`` is the CardKit entity id when the card was sent through
+    the entity transport; None (stored as NULL) means the legacy message
+    transport. The explicit NULL — not an empty string — keeps "legacy"
+    distinguishable from a card id in the getter.
+    """
     self._conn.execute(
-      """INSERT OR REPLACE INTO working_state (session_id, message_id, created_at)
-         VALUES (?, ?, ?)""",
-      (session_id, message_id, time.time()),
+      """INSERT OR REPLACE INTO working_state
+           (session_id, message_id, card_id, created_at)
+         VALUES (?, ?, ?, ?)""",
+      (session_id, message_id, card_id, time.time()),
     )
     self._conn.commit()
 
@@ -390,6 +409,13 @@ class Database:
       "SELECT message_id FROM working_state WHERE session_id = ?", (session_id,)
     ).fetchone()
     return row["message_id"] if row else None
+
+  def get_working_card_id(self, session_id: str) -> str | None:
+    """The CardKit entity id of the live working card, None if legacy."""
+    row = self._conn.execute(
+      "SELECT card_id FROM working_state WHERE session_id = ?", (session_id,)
+    ).fetchone()
+    return row["card_id"] if row else None
 
   # --- Armed background monitors ---
   #

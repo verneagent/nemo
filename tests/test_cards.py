@@ -14,12 +14,16 @@ from nemo.cards import (
   build_session_picker_card, build_session_recalled_card,
   tool_use_summary, monitor_cadence, _elapsed_title, _elapsed_text,
   _usage_text,
-  _collapsible_thinking,
+  _collapsible_thinking, _render_tool_lines,
+  build_entity_working_card, entity_status_content, entity_step_element,
+  entity_step_id, entity_timeline_children,
+  STATUS_ELEMENT_ID, TIMELINE_ELEMENT_ID,
   LARK_CARD_BYTE_LIMIT, TIMELINE_CHAR_BUDGET, MAX_CHARTS_PER_CARD,
   MAX_CARD_ELEMENTS,
   card_content_bytes, is_card_oversized, timeline_overflows,
   render_timeline_markdown, rich_elements,
 )
+from nemo.channel import AnsweredQuestion, PendingQuestion
 
 
 # ---------------------------------------------------------------------------
@@ -2695,3 +2699,145 @@ def test_container_ends_at_the_first_bare_fence_when_nothing_was_opened():
   els = rich_elements("```fold T\nbody\n```\nafter")
   assert [el["tag"] for el in els] == ["collapsible_panel", "markdown"]
   assert "after" in els[1]["content"]
+
+
+# ---------------------------------------------------------------------------
+# CardKit entity working card (CARDKIT_PLAN.md Stage A2)
+# ---------------------------------------------------------------------------
+
+def test_entity_status_content_joins_banners_in_legacy_order():
+  content = entity_status_content(
+    status_notice="reading", rate_limit_notice="slow",
+    compact_notice="compacting", current_tool="Bash")
+  assert content == (
+    "<font color='blue'>reading</font>  \n"
+    "<font color='orange'>slow</font>  \n"
+    "<font color='grey'>compacting</font>  \n"
+    "`Bash`")
+
+
+def test_entity_status_content_blank_placeholder_when_all_empty():
+  # Lark rejects an empty markdown content; " " is the verified blank
+  # placeholder (spike3 S01 creates with it, S04 patches it into content).
+  assert entity_status_content() == " "
+  assert entity_status_content(current_tool="") == " "
+
+
+def test_entity_step_ids_are_positional():
+  assert entity_step_id(0) == "step_0"
+  assert entity_step_id(42) == "step_42"
+
+
+def test_entity_step_element_mirrors_the_legacy_tool_line():
+  step = ThinkingStep(kind="tool", content="Bash: ls -la")
+  el = entity_step_element(3, step)
+  assert el["element_id"] == "step_3"
+  assert el["text_size"] == "notation"
+  assert el["content"] == _render_tool_lines([step])[0]
+  assert el["content"] == "<font color='grey'>Bash:</font> ls -la"
+
+
+def test_entity_step_element_truncates_like_the_legacy_timeline():
+  long_text = "x" * 500
+  thinking = entity_step_element(
+    0, ThinkingStep(kind="thinking", content=long_text))
+  assert thinking["content"] == "x" * 197 + "..."
+  answer = entity_step_element(
+    1, ThinkingStep(kind="answer", content=long_text))
+  assert answer["content"] == "x" * 297 + "..."
+  short = entity_step_element(
+    2, ThinkingStep(kind="thinking", content="fine"))
+  assert short["content"] == "fine"
+
+
+def test_entity_timeline_children_divide_before_every_later_answer():
+  steps = [
+    ThinkingStep(kind="tool", content="Bash: ls"),
+    ThinkingStep(kind="answer", content="first"),
+    ThinkingStep(kind="tool", content="Read: x.py"),
+    ThinkingStep(kind="answer", content="second"),
+  ]
+  children = entity_timeline_children(steps)
+  # Legacy separates GROUPS with hr and a group starts at each answer, so
+  # every answer except a leading one is preceded by a divider.
+  assert [c["tag"] for c in children] == [
+    "markdown", "hr", "markdown", "markdown", "hr", "markdown"]
+  assert [c["element_id"] for c in children if c["tag"] == "markdown"] == [
+    "step_0", "step_1", "step_2", "step_3"]
+
+
+def test_a_leading_answer_gets_no_divider():
+  children = entity_timeline_children(
+    [ThinkingStep(kind="answer", content="hi")])
+  assert [c["tag"] for c in children] == ["markdown"]
+
+
+def test_entity_timeline_matches_legacy_panel_for_non_tool_steps():
+  """Mirror proof: for the kinds the legacy panel renders one entry per
+  block (thinking/answer — no coalescing), the entity children carry
+  exactly the legacy panel's text, in order, with the same dividers."""
+  steps = [
+    ThinkingStep(kind="thinking", content="plan the fix"),
+    ThinkingStep(kind="answer", content="first answer"),
+    ThinkingStep(kind="answer", content="second answer"),
+  ]
+  legacy = _collapsible_thinking(steps)
+  legacy_texts = [el["content"] for el in legacy["elements"]
+                  if el["tag"] == "markdown"]
+  children = entity_timeline_children(steps)
+  entity_texts = [c["content"] for c in children if c["tag"] == "markdown"]
+  assert entity_texts == legacy_texts
+  assert [c["tag"] for c in children] == [
+    "markdown", "hr", "markdown", "hr", "markdown"]
+  assert [c["tag"] for c in legacy["elements"]] == [
+    "markdown", "hr", "markdown", "hr", "markdown"]
+
+
+def test_build_entity_working_card_structure():
+  card = build_entity_working_card(
+    steps=[], current_tool="Bash", elapsed=25, chat_id="oc_1")
+  assert card["schema"] == "2.0"
+  assert card["header"]["template"] == "grey"
+  assert card["header"]["title"]["content"] == _elapsed_title(25)
+  elements = card["body"]["elements"]
+  assert [el.get("element_id") or el["tag"] for el in elements] == [
+    STATUS_ELEMENT_ID, TIMELINE_ELEMENT_ID, "column_set"]
+  assert elements[0]["content"] == "`Bash`"
+  # Empty steps → an empty timeline (verified acceptable at create, spike3).
+  assert elements[1]["elements"] == []
+  assert elements[1]["header"]["title"]["content"] == "Thinking"
+  assert card["config"]["update_multi"] is True
+
+
+def test_build_entity_working_card_carries_steps_and_questions():
+  answered = [AnsweredQuestion(header="Color", answer="blue")]
+  pending = PendingQuestion(
+    questions=[{"header": "Size", "question": "Pick a size",
+                "options": [{"label": "S"}, {"label": "M"}]}],
+    nonce="n1")
+  card = build_entity_working_card(
+    steps=[ThinkingStep(kind="tool", content="Bash: ls")],
+    answered_questions=answered, pending_question=pending,
+    chat_id="oc_1", stop_action="fork_stop:t1")
+  elements = card["body"]["elements"]
+  contents = [el.get("content", "") for el in elements]
+  assert any("❓ **Color** → ✅ blue" in c for c in contents)
+  assert any("❓ **Size**" in c for c in contents)
+  timeline = next(el for el in elements
+                  if el.get("element_id") == TIMELINE_ELEMENT_ID)
+  assert timeline["elements"][0]["element_id"] == "step_0"
+  # The stop button routes through the same token as the legacy card.
+  stop = elements[-1]
+  assert stop["columns"][0]["elements"][0]["value"] == {
+    "action": "fork_stop:t1", "chat_id": "oc_1"}
+
+
+def test_entity_card_shares_header_and_stop_button_with_legacy():
+  entity = build_entity_working_card(elapsed=5, chat_id="oc_1")
+  legacy = build_turn_card("working", elapsed=5, chat_id="oc_1")
+  assert entity["header"] == legacy["header"]
+  e_stop = [el for el in entity["body"]["elements"]
+            if el["tag"] == "column_set"][0]
+  l_stop = [el for el in legacy["body"]["elements"]
+            if el["tag"] == "column_set"][0]
+  assert e_stop == l_stop

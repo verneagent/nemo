@@ -2,7 +2,9 @@
 
 import asyncio
 
-from nemo.channel import Channel, IncomingMessage
+import pytest
+
+from nemo.channel import CardRef, Channel, IncomingMessage
 from nemo.coding_agent import CodingAgent
 from nemo.turn import ProgressEvent, AnswerEvent, DoneEvent
 
@@ -142,6 +144,78 @@ def test_channel_send_text():
     msg_id = await ch.send_text("oc_1", "hi")
     assert msg_id.startswith("om_text_")
   asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# Turn-card transport defaults (CARDKIT_PLAN.md Stage A2)
+#
+# The defaults ARE the legacy transport: a Channel that never hears of
+# CardKit must keep working unchanged, and must never let an entity ref
+# reach the legacy PATCH path (which destroys the entity — gate G1).
+# ---------------------------------------------------------------------------
+
+def test_cardkit_entity_ready_defaults_false():
+  ch = FakeChannel()
+  assert ch.cardkit_entity_ready("oc_1") is False
+
+
+def test_send_turn_card_defaults_to_a_plain_send():
+  async def _run():
+    ch = FakeChannel()
+    ref = await ch.send_turn_card("oc_1", {"schema": "2.0"})
+    assert ref.message_id == "om_1"
+    assert ref.card_id == ""
+    assert ch.sent_cards == [("oc_1", {"schema": "2.0"})]
+  asyncio.run(_run())
+
+
+def test_update_turn_card_routes_final_updates_to_update_card():
+  async def _run():
+    ch = FakeChannel()
+    ref = await ch.update_turn_card(
+      CardRef("om_9"), {"body": {}}, force=True)
+    assert ch.updated_cards == [("om_9", {"body": {}})]
+    assert ref.message_id == "om_9"
+    assert ref.card_id == ""
+  asyncio.run(_run())
+
+
+def test_update_turn_card_routes_progress_to_update_progress_card():
+  async def _run():
+    ch = FakeChannel()
+    progress_calls: list[tuple[str, object]] = []
+
+    async def fake_progress(message_id, card):
+      progress_calls.append((message_id, card))
+      return f"om_replaced_by_{message_id}"
+
+    ch.update_progress_card = fake_progress  # type: ignore[method-assign]
+    ref = await ch.update_turn_card(
+      CardRef("om_9"), {"body": {}}, force=False)
+    assert progress_calls == [("om_9", {"body": {}})]
+    assert ch.updated_cards == []  # the FINAL path must not be used
+    # A replacement card (uneditable original) surfaces through the ref.
+    assert ref.message_id == "om_replaced_by_om_9"
+  asyncio.run(_run())
+
+
+def test_update_turn_card_refuses_an_entity_ref_on_a_legacy_channel():
+  """A legacy PATCH on an entity message destroys its element structure
+  (Phase 0 G1, verified live) — the default channel must refuse loudly
+  instead of degrading silently."""
+  async def _run():
+    ch = FakeChannel()
+    with pytest.raises(ValueError, match="entity card_id"):
+      await ch.update_turn_card(
+        CardRef("om_1", card_id="card_1"), {"body": {}})
+    assert ch.updated_cards == []
+  asyncio.run(_run())
+
+
+def test_card_ref_is_immutable():
+  ref = CardRef("om_1", card_id="card_1")
+  with pytest.raises(AttributeError):  # FrozenInstanceError
+    ref.card_id = "card_2"  # type: ignore[misc]
 
 
 def test_channel_get_bot_id():

@@ -78,6 +78,24 @@ class TurnCardCtx:
   turn_card_id: str = ""
 
 
+@dataclass(frozen=True)
+class CardRef:
+  """Handle to a card the channel sent, returned by ``send_turn_card``.
+
+  ``message_id`` is always present (the chat message carrying the card).
+  ``card_id`` is non-empty only when the channel sent the card through the
+  CardKit entity transport: the entity id is what element-level updates
+  address (CARDKIT_PLAN.md §3.2). It must NEVER be PATCHed through the
+  legacy message path — a legacy PATCH on an entity message destroys the
+  entity's element structure (Phase 0 gate G1, verified live 2026-12-11),
+  so a channel that receives an entity ref it cannot serve must refuse
+  loudly rather than fall back.
+  """
+
+  message_id: str
+  card_id: str = ""
+
+
 @dataclass
 class IncomingMessage:
   """A message or action received from the channel."""
@@ -154,6 +172,57 @@ class Channel(ABC):
     ``update_card``.
     """
     return await self.update_card(message_id, card)
+
+  # --- Turn-card transport (CARDKIT_PLAN.md Stage A) ------------------------
+  #
+  # The agent talks to the turn card through these three methods; the
+  # defaults below ARE the legacy transport, so a channel that does not
+  # implement the entity path needs no changes at all. LarkChannel
+  # overrides them to route through CardKit entities when
+  # ``preflight.cardkit_ready`` says the app may use them.
+
+  def cardkit_entity_ready(self, chat_id: str = "") -> bool:
+    """Whether this channel can host turn cards as CardKit entities here.
+
+    Default False: the agent then sends and updates cards through the
+    legacy message transport for this chat.
+    """
+    return False
+
+  async def send_turn_card(self, chat_id: str, card: JsonObject) -> CardRef:
+    """Send a turn card and return the handle for later updates.
+
+    Default: a plain card send — the returned ref carries only the
+    message_id, so later ``update_turn_card`` calls take the legacy path.
+    """
+    message_id = await self.send_card(chat_id, card)
+    return CardRef(message_id=message_id)
+
+  async def update_turn_card(
+    self, ref: CardRef, card: JsonObject, *, force: bool = False,
+  ) -> CardRef:
+    """Update a turn card; returns the effective handle.
+
+    ``force=True`` marks a FINAL update (Done/Error) which must not be
+    dropped; ``force=False`` a progress refresh which may be. Default:
+    route to ``update_card`` / ``update_progress_card`` and return the
+    effective message id (an implementation may replace the card and
+    return a different id).
+
+    An entity ref on a channel without the entity path is a programming
+    error, not a runtime condition: the legacy PATCH would destroy the
+    entity (G1), so this refuses instead of degrading silently.
+    """
+    if ref.card_id:
+      raise ValueError(
+        "update_turn_card got an entity card_id on a channel without the "
+        "CardKit entity path — override update_turn_card, or send the card "
+        "via send_turn_card on a channel that owns the entity")
+    if force:
+      message_id = await self.update_card(ref.message_id, card)
+    else:
+      message_id = await self.update_progress_card(ref.message_id, card)
+    return CardRef(message_id=message_id)
 
   @abstractmethod
   async def send_text(self, chat_id: str, text: str) -> str:
