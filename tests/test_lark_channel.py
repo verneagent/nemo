@@ -1243,7 +1243,11 @@ def test_send_card_plain_in_non_topic_chat():
 
 from contextlib import nullcontext
 
-from nemo.cards import ThinkingStep, build_entity_working_card
+from nemo.cards import (
+  ThinkingStep,
+  build_entity_working_card,
+  build_turn_card,
+)
 from nemo.channel import CardRef
 from nemo.lark.cardkit import CardKitDegradedError
 
@@ -1575,3 +1579,26 @@ def test_a_forgotten_get_token_patch_fails_instead_of_reaching_lark():
   auth.invalidate()
   with pytest.raises(AssertionError, match="real network call"):
     auth.get_token("cli_not_real", "secret")
+
+
+def test_control_a_done_card_updated_as_progress_is_dropped_on_edge_403():
+  """Control for the force contract: the SAME final card, updated through the
+  disposable progress path (force=False), is dropped during an edge block —
+  the user never sees the answer. This is why the agent must pass force=True
+  for Done/Error/Stopped; the real tests assert it does."""
+  ch = _entity_channel()
+  ref, entity = _register_entity_card(ch, _work_card())
+  done = build_turn_card("done", body="**answer**", elapsed=3,
+                         chat_id=ch.chat_id)
+  entity.update_whole.side_effect = _make_edge_403()
+  with mock.patch("nemo.lark_channel.preflight.cardkit_ready",
+                  return_value=True), \
+       mock.patch("nemo.lark_channel.lark_auth.get_token", return_value="t"), \
+       mock.patch("nemo.lark_channel.lark_auth.invalidate"), \
+       mock.patch("nemo.lark_channel.asyncio.sleep", new=_async_noop), \
+       mock.patch("nemo.lark_channel.CardEntity.create") as create:
+    result = asyncio.run(ch.update_turn_card(ref, done, force=False))
+
+  # Dropped: same handle, no replacement card posted.
+  assert result == ref
+  create.assert_not_called()

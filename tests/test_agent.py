@@ -38,7 +38,7 @@ from nemo.agent import (
   MAX_IDLE_AUTO_TURNS,
   main_loop,
 )
-from nemo.channel import IncomingMessage
+from nemo.channel import CardRef, IncomingMessage
 from nemo.turn import (
   AnswerEvent, BackgroundTaskDoneEvent, BackgroundTurnDoneEvent,
   CompactNoticeEvent, CompactStartedEvent, DoneEvent,
@@ -128,6 +128,21 @@ class _FakeChannel:
   # card's progress refreshes are silently skipped.
   async def update_progress_card(self, card_id, card):
     return await self.update_card(card_id, card)
+
+  # The turn-card transport contract (Channel defaults): this fake is not a
+  # Channel subclass, so it spells out the legacy fallbacks too. A test that
+  # wants the entity path overrides these and reports readiness.
+  def cardkit_entity_ready(self, _chat_id=""):
+    return False
+
+  async def send_turn_card(self, chat_id, card):
+    return CardRef(message_id=await self.send_card(chat_id, card))
+
+  async def update_turn_card(self, ref, card, *, force=False):
+    if force:
+      return CardRef(message_id=await self.update_card(ref.message_id, card))
+    return CardRef(
+      message_id=await self.update_progress_card(ref.message_id, card))
 
   async def send_text(self, _chat_id, _text):
     return "om_text"
@@ -3163,21 +3178,21 @@ def test_codex_agent_rejects_claude_model_switch(tmp_path):
 
 
 class _FakeUpdateChannel:
-  """Channel stub exposing a controllable synchronous update_card."""
+  """Channel stub exposing a controllable synchronous turn-card update."""
 
   def __init__(self, outcomes):
     # outcomes: list where each item is either an Exception (raise) or a
     # string (return as new card id). Consumed in order.
     self._outcomes = list(outcomes)
-    self.calls = []  # captured (card_id, card) tuples
+    self.calls = []  # captured (message_id, card) tuples
     self.token = "tok"
 
-  def update_card(self, card_id, card):
-    self.calls.append((card_id, card))
+  def update_turn_card(self, ref, card, *, force=False):
+    self.calls.append((ref.message_id, card))
     outcome = self._outcomes.pop(0)
     if isinstance(outcome, Exception):
       raise outcome
-    return outcome
+    return CardRef(message_id=outcome, card_id=ref.card_id)
 
 
 def _run_fallback(channel, final_text="answer body", compact_notice="", thinking=None):
@@ -3186,7 +3201,7 @@ def _run_fallback(channel, final_text="answer body", compact_notice="", thinking
   return _update_done_card_with_fallback(
     channel=channel,
     chat_id="oc_test",
-    turn_card_id="om_card0",
+    turn_card=CardRef(message_id="om_card0"),
     final_text=final_text,
     thinking=thinking or [],
     elapsed=1,
@@ -3201,7 +3216,7 @@ def _run_fallback(channel, final_text="answer body", compact_notice="", thinking
 def test_done_card_full_body_success_single_update():
   channel = _FakeUpdateChannel(outcomes=["om_card1"])
   result = _run_fallback(channel)
-  assert result == "om_card1"
+  assert result.message_id == "om_card1"
   assert len(channel.calls) == 1
 
 
@@ -3211,7 +3226,7 @@ def test_done_card_fallback_preserves_compact_notice():
     channel,
     compact_notice="Context compacted: 12k -> 4k tokens",
   )
-  assert result == "om_card1"
+  assert result.message_id == "om_card1"
   _, card = channel.calls[0]
   elements = card["body"]["elements"]
   assert "Context compacted" in elements[0]["content"]
@@ -3230,7 +3245,7 @@ def test_done_card_transport_error_recovers_via_preview_retry():
        mock.patch("nemo.lark.api.send_file") as send_file:
     result = _run_fallback(channel, final_text="short answer")
 
-  assert result == "om_card1"
+  assert result.message_id == "om_card1"
   assert len(channel.calls) == 2
   upload.assert_not_called()
   send_file.assert_not_called()
@@ -3246,7 +3261,7 @@ def test_done_card_falls_back_to_file_when_preview_also_fails():
        mock.patch("nemo.lark.api.send_file") as send_file:
     result = _run_fallback(channel, final_text="body " * 50)
 
-  assert result == "om_card_final"
+  assert result.message_id == "om_card_final"
   assert len(channel.calls) == 3
   upload.assert_called_once()
   send_file.assert_called_once()
@@ -3270,7 +3285,7 @@ def test_done_card_auth_error_skips_fallback_chain():
     result = _run_fallback(channel)
 
   # Returns the original card id; only one update_card attempt made.
-  assert result == "om_card0"
+  assert result.message_id == "om_card0"
   assert len(channel.calls) == 1
   upload.assert_not_called()
   send_file.assert_not_called()
@@ -3294,7 +3309,7 @@ def test_done_card_oversized_body_uploads_file_without_doomed_patch():
   assert len(channel.calls) == 1
   _, preview_card = channel.calls[0]
   assert "sent as file" in repr(preview_card)
-  assert result == "om_card_file"
+  assert result.message_id == "om_card_file"
 
 
 def test_done_card_huge_timeline_attaches_file_and_updates_normally():
@@ -3317,7 +3332,7 @@ def test_done_card_huge_timeline_attaches_file_and_updates_normally():
   upload.assert_called_once()
   send_file.assert_called_once()
   # …and the done card still updated in a single normal PATCH.
-  assert result == "om_card1"
+  assert result.message_id == "om_card1"
   assert len(channel.calls) == 1
 
 
@@ -6320,3 +6335,131 @@ def test_a_truncated_parent_row_is_not_quoted():
     {"text": "answer" + TRUNCATION_MARKER}) is None
   assert _recorded_parent_text({"text": ""}) is None
   assert _recorded_parent_text(None) is None
+
+
+# ---------------------------------------------------------------------------
+# Turn-card transport wiring (CARDKIT_PLAN.md Stage A2b2)
+# ---------------------------------------------------------------------------
+#
+# One turn owns ONE message: the agent sends through ``send_turn_card`` once,
+# feeds every later state through ``update_turn_card``, and always renders the
+# Done card with the canonical builder so the final render is identical on
+# both transports.
+
+class _TransportTurnChannel(_QueuedChannel):
+  def __init__(self, *, entity_ready: bool):
+    super().__init__("oc_test", [
+      IncomingMessage(
+        event_type="im.message.receive_v1", chat_id="oc_test",
+        sender_id="ou_user", message_id="om_work", msg_type="text",
+        text="work", create_time="1",
+      ),
+      IncomingMessage(
+        event_type="im.message.receive_v1", chat_id="oc_test",
+        sender_id="ou_user", message_id="om_exit", msg_type="text",
+        text="/exit", create_time="2",
+      ),
+    ])
+    self._entity_ready = entity_ready
+    self._done_rendered = False
+    self.sent_turn_cards: list[tuple[CardRef, dict]] = []
+    self.turn_updates: list[tuple[CardRef, dict, bool]] = []
+
+  def cardkit_entity_ready(self, _chat_id=""):
+    return self._entity_ready
+
+  async def receive(self, timeout=300):
+    if self._messages and self._messages[0].text == "/exit":
+      for _ in range(300):
+        if self._done_rendered:
+          break
+        await asyncio.sleep(0.01)
+    return await super().receive(timeout)
+
+  async def send_turn_card(self, _chat_id, card):
+    ref = (CardRef(message_id="om_entity", card_id="card_entity")
+           if self._entity_ready else CardRef(message_id="om_legacy"))
+    self.sent_turn_cards.append((ref, card))
+    return ref
+
+  async def update_turn_card(self, ref, card, *, force=False):
+    self.turn_updates.append((ref, card, force))
+    if card.get("header", {}).get("template") == "green":
+      self._done_rendered = True
+    return ref
+
+
+def _run_transport_turn(tmp_path, channel):
+  class _Agent(_FakeAgent):
+    async def run_turn(self, _prompt, on_event):
+      def _emit():
+        on_event(ProgressEvent(kind="tool", summary="Read: a.py", first=True))
+        on_event(AnswerEvent("Final answer"))
+        on_event(DoneEvent(cost=0.0, usage={"input_tokens": 1}))
+
+      await asyncio.to_thread(_emit)
+      return 0.0, {"input_tokens": 1}
+
+  with mock.patch("nemo.agent.load_credentials", return_value={
+        "app_id": "app_id", "app_secret": "app_secret",
+        "email": "user@example.com",
+      }), \
+       mock.patch("nemo.agent.Database", _FakeDB), \
+       mock.patch("nemo.agent.LarkChannel", return_value=channel), \
+       mock.patch("nemo.agent.build_coding_agent",
+                  return_value=_Agent()), \
+       mock.patch("nemo.group_config.load_config", return_value={}), \
+       mock.patch("nemo.config.load_relay_config", return_value=("", "")), \
+       mock.patch("nemo.agent.time.time", return_value=1000.0), \
+       mock.patch("signal.signal"):
+    rc = asyncio.run(
+      main_loop("oc_test", str(tmp_path), "claude-opus-4-6"))
+  assert rc == 0
+  return channel
+
+
+def _final_card(channel):
+  done = [card for _ref, card, _force in channel.turn_updates
+          if card.get("header", {}).get("template") == "green"]
+  assert done, "no Done card was rendered through the turn-card transport"
+  return done[-1]
+
+
+def test_entity_turn_sends_one_card_and_forces_the_done_update(tmp_path):
+  channel = _run_transport_turn(
+    tmp_path, _TransportTurnChannel(entity_ready=True))
+
+  assert len(channel.sent_turn_cards) == 1
+  ref, first_card = channel.sent_turn_cards[0]
+  assert ref.card_id == "card_entity"
+  # The initial working card is the ENTITY shape (addressable status element).
+  assert any(el.get("element_id") == "status"
+             for el in first_card["body"]["elements"]), first_card
+  # Every later state reuses the same entity handle.
+  assert channel.turn_updates
+  assert all(r.card_id == "card_entity" for r, _c, _f in channel.turn_updates)
+  # The Done update is final (force=True → never dropped / always PUT).
+  done = [force for _r, card, force in channel.turn_updates
+          if card.get("header", {}).get("template") == "green"]
+  assert done and all(done)
+
+
+def test_legacy_turn_keeps_plain_cards_and_never_reports_card_ids(tmp_path):
+  channel = _run_transport_turn(
+    tmp_path, _TransportTurnChannel(entity_ready=False))
+
+  assert len(channel.sent_turn_cards) == 1
+  ref, first_card = channel.sent_turn_cards[0]
+  assert ref.card_id == ""
+  assert not any("element_id" in el for el in first_card["body"]["elements"])
+
+
+def test_cardkit_and_legacy_render_the_same_final_card(tmp_path):
+  """Equivalence gate: the same event sequence must produce a byte-identical
+  Done card on both transports (the working phases may differ in shape)."""
+  legacy = _run_transport_turn(
+    tmp_path, _TransportTurnChannel(entity_ready=False))
+  entity = _run_transport_turn(
+    tmp_path, _TransportTurnChannel(entity_ready=True))
+
+  assert _final_card(legacy) == _final_card(entity)

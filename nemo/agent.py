@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Awaitable, Callable
 from . import cards, commands, messages, monitor, shell_command
 from .agent_factory import AGENT_KINDS, AgentKind, build_coding_agent, is_model_compatible
 from .coding_agent import CodingAgent, EndpointConfig
-from .channel import IncomingMessage, TurnCardCtx
+from .channel import CardRef, Channel, IncomingMessage, TurnCardCtx
 from .fork import ForkManager
 from .config import load_credentials
 from .db import Database, is_truncated_text
@@ -71,6 +71,12 @@ TURN_CARD_ROLLOVER_BYTE_LIMIT = int(
 # are never throttled.
 PROGRESS_PATCH_MIN_INTERVAL = float(
   os.environ.get("NEMO_PROGRESS_PATCH_MIN_INTERVAL", "1.0"))
+# Coalescing interval for the CardKit entity path: an element-level update is
+# far cheaper than a whole-card PATCH (one status patch / one timeline append),
+# so the same burst that made the legacy PATCH path hammer the edge can run at
+# a finer grain. Overridable per CARDKIT_PLAN.md Stage A.
+CARDKIT_PROGRESS_MIN_INTERVAL = float(
+  os.environ.get("NEMO_CARDKIT_MIN_INTERVAL", "0.25"))
 
 
 @dataclasses.dataclass
@@ -1123,15 +1129,15 @@ def _upload_body_as_file(
   *,
   channel: LarkChannel,
   chat_id: str,
-  turn_card_id: str,
+  turn_card: CardRef,
   final_text: str,
   build_card,
   patch,
-) -> str:
+) -> CardRef:
   """Upload `final_text` as a .md file and patch the card with a short preview.
 
   Used as the terminal fallback when the body itself is too large to render
-  inline. Returns the resulting card id.
+  inline. Returns the resulting card handle.
   """
   try:
     import tempfile
@@ -1147,17 +1153,33 @@ def _upload_body_as_file(
     log.info("Sent overflow response as file: %s", overflow_path)
     preview = final_text[:500].rsplit("\n", 1)[0]
     preview += f"\n\n_…full response ({len(final_text)} chars) sent as file_"
-    turn_card_id = patch(build_card(preview))
+    turn_card = patch(build_card(preview))
   except Exception as e:
     log.warning("Failed to send overflow fallback: %s", e)
-  return turn_card_id
+  return turn_card
+
+
+def _build_working_card(
+  channel: Channel, chat_id: str, **kwargs: object,
+) -> JsonObject:
+  """Build a working-phase card for the transport this chat will use.
+
+  The entity card is a different SHAPE (one status element + an append-only
+  timeline), not merely a different send call, so the builder has to follow
+  the transport the channel is going to use for this chat. Both builders
+  accept the same working-phase kwargs; the Done card is always the
+  canonical ``build_turn_card`` so the final render is transport-neutral.
+  """
+  if channel.cardkit_entity_ready(chat_id):
+    return cards.build_entity_working_card(chat_id=chat_id, **kwargs)
+  return cards.build_turn_card("working", chat_id=chat_id, **kwargs)
 
 
 def _update_done_card_with_fallback(
   *,
   channel: LarkChannel,
   chat_id: str,
-  turn_card_id: str,
+  turn_card: CardRef,
   final_text: str,
   thinking,
   elapsed: int,
@@ -1168,8 +1190,8 @@ def _update_done_card_with_fallback(
   register_msg,
   compact_notice: str = "",
   answered_questions=None,
-) -> str:
-  """Update the done card with tiered fallback; return the resulting id.
+) -> CardRef:
+  """Update the done card with tiered fallback; return the resulting handle.
 
   The inline timeline is bounded (cards.TIMELINE_CHAR_BUDGET); when it was
   trimmed, the full timeline is attached as a .md file so no detail is lost.
@@ -1194,13 +1216,16 @@ def _update_done_card_with_fallback(
       answered_questions=answered_questions,
     )
 
-  def _patch(card: JsonObject) -> str:
-    nonlocal turn_card_id
-    prev_id = turn_card_id
-    turn_card_id = await_channel(channel.update_card(turn_card_id, card))
-    if turn_card_id != prev_id:
-      register_msg(turn_card_id, chat_id)
-    return turn_card_id
+  def _patch(card: JsonObject) -> CardRef:
+    nonlocal turn_card
+    prev_id = turn_card.message_id
+    # A FINAL update: it must never be dropped (force=True), and the channel
+    # may replace the card, so the effective handle is what we keep.
+    turn_card = await_channel(
+      channel.update_turn_card(turn_card, card, force=True))
+    if turn_card.message_id != prev_id:
+      register_msg(turn_card.message_id, chat_id)
+    return turn_card
 
   # The file/preview fallbacks have one body string, so flatten the segments
   # the same way they read inline.
@@ -1215,9 +1240,9 @@ def _update_done_card_with_fallback(
       "Done card too large (%d > %d bytes) — uploading body as file",
       cards.card_content_bytes(full_card), cards.LARK_CARD_BYTE_LIMIT)
     if not final_text:
-      return turn_card_id
+      return turn_card
     return _upload_body_as_file(
-      channel=channel, chat_id=chat_id, turn_card_id=turn_card_id,
+      channel=channel, chat_id=chat_id, turn_card=turn_card,
       final_text=combined, build_card=_build, patch=_patch)
 
   try:
@@ -1231,7 +1256,7 @@ def _update_done_card_with_fallback(
     isinstance(first_err, urllib.error.HTTPError)
     and first_err.code in (401, 403, 404)
   ) or not final_text:
-    return turn_card_id
+    return turn_card
 
   preview_card = _build(_truncate_for_preview(combined))
   if not cards.is_card_oversized(preview_card):
@@ -1241,7 +1266,7 @@ def _update_done_card_with_fallback(
       log.warning("Preview card update also failed: %s", e)
 
   return _upload_body_as_file(
-    channel=channel, chat_id=chat_id, turn_card_id=turn_card_id,
+    channel=channel, chat_id=chat_id, turn_card=turn_card,
     final_text=combined, build_card=_build, patch=_patch)
 
 
@@ -1252,7 +1277,7 @@ async def _handle_turn_error(
   chat_id: str,
   db: Database,
   session_id: str,
-  card_id: str | None,
+  turn_card: CardRef | None,
   steps: list,
   turn_start: float,
 ) -> None:
@@ -1260,13 +1285,13 @@ async def _handle_turn_error(
   log.error("Turn error: %s", exc)
   display_message = _format_turn_error_message(message)
   try:
-    if card_id:
+    if turn_card is not None:
       elapsed = int(time.time() - turn_start)
       err_card = cards.build_turn_card(
         "error", body=f"**{display_message}**",
         steps=steps, elapsed=elapsed,
       )
-      await channel.update_card(card_id, err_card)
+      await channel.update_turn_card(turn_card, err_card, force=True)
       db.clear_working(session_id)
     else:
       err_card = cards.build_card("Error", body=f"**{display_message}**", color="red")
@@ -3770,6 +3795,11 @@ async def main_loop(
 
       # Turn state
       _turn_card_id: str | None = None
+      # The EFFECTIVE handle to this turn's working card: message_id always,
+      # card_id only when the channel hosts it as a CardKit entity. The
+      # channel may replace a card (degraded entity, genuine 403), returning
+      # a new handle — so this, not the first id, is what later updates use.
+      _turn_card_ref: CardRef | None = None
       _turn_card_segments: list[_TurnCardSegment] = []
       _turn_active_start = 0
       _turn_steps: list[cards.ThinkingStep] = []
@@ -3797,7 +3827,7 @@ async def main_loop(
       _last_progress_patch = 0.0
 
       async def _update_interrupt_card(phase: str) -> None:
-        nonlocal _turn_card_id, _turn_interrupt_phase
+        nonlocal _turn_card_id, _turn_card_ref, _turn_interrupt_phase
         _turn_interrupt_phase = phase
         try:
           card = cards.build_turn_card(
@@ -3809,11 +3839,12 @@ async def main_loop(
             compact_notice=_turn_compact_notice,
             answered_questions=list(channel.turn_ctx.answered_questions),
           )
-          if not _turn_card_id:
+          if not _turn_card_ref:
             # esc landed before the first assistant token, so no working
             # card exists yet. Create one so an early interrupt still
             # surfaces a "stopped" card instead of a silent no-op.
-            _turn_card_id = await channel.send_card(chat_id, card)
+            _adopt_turn_card(
+              await channel.send_turn_card(chat_id, card))
             _turn_card_segments.append(_TurnCardSegment(
               message_id=_turn_card_id, start_index=_turn_active_start))
             db.set_working(session_id, _turn_card_id)
@@ -3821,7 +3852,9 @@ async def main_loop(
             channel.turn_ctx.turn_card_id = _turn_card_id
             return
           prev_id = _turn_card_id
-          _turn_card_id = await channel.update_card(_turn_card_id, card)
+          # A terminal card: never dropped, whole-card PUT on the entity path.
+          _adopt_turn_card(await channel.update_turn_card(
+            _turn_card_ref, card, force=True))
           if _turn_card_id != prev_id:
             _register_msg(_turn_card_id, chat_id)
             if _turn_card_segments:
@@ -3831,6 +3864,13 @@ async def main_loop(
 
       def _await_channel(coro):
         return asyncio.run_coroutine_threadsafe(coro, main_loop_ref).result()
+
+      def _adopt_turn_card(ref: CardRef) -> str:
+        """Record the effective card handle; returns its message id."""
+        nonlocal _turn_card_id, _turn_card_ref
+        _turn_card_ref = ref
+        _turn_card_id = ref.message_id
+        return _turn_card_id
 
       # _ensure_card and _update_working are lifted out of _on_event so the
       # askq handler can call them via channel.turn_ctx.redraw to embed an
@@ -3848,21 +3888,22 @@ async def main_loop(
         sequence flashes an empty grey "Working..." card for one frame
         before the question elements land.
         """
-        nonlocal _turn_card_id, _turn_active_start
-        if _turn_card_id:
+        nonlocal _turn_card_id, _turn_card_ref, _turn_active_start
+        if _turn_card_ref:
           return
         _await_channel(_clear_ack())
         if not _turn_card_segments:
           _turn_active_start = 0
-        card = cards.build_turn_card(
-          "working",
+        card = _build_working_card(
+          channel,
+          chat_id,
           steps=_turn_steps[_turn_active_start:],
-          chat_id=chat_id,
           answered_questions=list(channel.turn_ctx.answered_questions),
           pending_question=channel.turn_ctx.pending_question,
         )
         try:
-          _turn_card_id = _await_channel(channel.send_card(chat_id, card))
+          _adopt_turn_card(
+            _await_channel(channel.send_turn_card(chat_id, card)))
           _turn_card_segments.append(_TurnCardSegment(
             message_id=_turn_card_id, start_index=_turn_active_start))
           db.set_working(session_id, _turn_card_id)
@@ -3882,23 +3923,28 @@ async def main_loop(
         the next event renders the same, newer state — while answer/notice/Done
         updates must pass ``force=True`` so nothing final is dropped.
         """
-        nonlocal _turn_card_id, _turn_active_start, _last_progress_patch
+        nonlocal _turn_card_id, _turn_card_ref, _turn_active_start, \
+          _last_progress_patch
         if _turn_interrupt_phase:
           return
         if not force:
+          interval = (
+            CARDKIT_PROGRESS_MIN_INTERVAL
+            if channel.cardkit_entity_ready(chat_id)
+            else PROGRESS_PATCH_MIN_INTERVAL)
           now = time.monotonic()
-          if now - _last_progress_patch < PROGRESS_PATCH_MIN_INTERVAL:
+          if now - _last_progress_patch < interval:
             return
           _last_progress_patch = now
-        if not _turn_card_id:
+        if not _turn_card_ref:
           # The card-create call on the first progress event failed
           # (transient Lark connection drop, rate-limit blip, etc).
           # Retry now instead of staying silent for the rest of the
           # turn — if the second attempt also fails, _ensure_card
-          # logs and leaves _turn_card_id None and we exit silently
+          # logs and leaves _turn_card_ref None and we exit silently
           # below, same as before.
           _ensure_card()
-          if not _turn_card_id:
+          if not _turn_card_ref:
             return
         elapsed = int(time.time() - _turn_start)
         # Merge in the AskUserQuestion state so the working card keeps
@@ -3911,11 +3957,11 @@ async def main_loop(
         }
         ctx_kwargs.update(kwargs)
         active_steps = _turn_steps[_turn_active_start:]
-        card = cards.build_turn_card(
-          "working",
+        card = _build_working_card(
+          channel,
+          chat_id,
           steps=active_steps,
           elapsed=elapsed,
-          chat_id=chat_id,
           status_notice=_turn_status_notice,
           rate_limit_notice=_turn_rate_limit_notice,
           compact_notice=_turn_compact_notice,
@@ -3939,29 +3985,33 @@ async def main_loop(
               part_label=f"part {len(_turn_card_segments)}",
             )
             prev_id = _turn_card_id
-            frozen_id = _await_channel(
-              channel.update_card(_turn_card_id, frozen_card))
-            if frozen_id != prev_id:
-              _register_msg(frozen_id, chat_id)
+            # The frozen part is FINAL (rolled over, never updated again),
+            # so it must never be dropped.
+            _adopt_turn_card(_await_channel(
+              channel.update_turn_card(_turn_card_ref, frozen_card, force=True)))
+            if _turn_card_id != prev_id:
+              _register_msg(_turn_card_id, chat_id)
             if _turn_card_segments:
-              _turn_card_segments[-1].message_id = frozen_id
+              _turn_card_segments[-1].message_id = _turn_card_id
               _turn_card_segments[-1].end_index = new_start
 
             _turn_active_start = new_start
-            card = cards.build_turn_card(
-              "working",
+            card = _build_working_card(
+              channel,
+              chat_id,
               steps=_turn_steps[_turn_active_start:],
               elapsed=elapsed,
-              chat_id=chat_id,
               status_notice=_turn_status_notice,
               rate_limit_notice=_turn_rate_limit_notice,
               compact_notice=_turn_compact_notice,
               **ctx_kwargs,
             )
             try:
-              _turn_card_id = _await_channel(channel.send_card(chat_id, card))
+              _adopt_turn_card(_await_channel(
+                channel.send_turn_card(chat_id, card)))
             except Exception:
               _turn_card_id = None
+              _turn_card_ref = None
               channel.turn_ctx.turn_card_id = ""
               raise
             _turn_card_segments.append(_TurnCardSegment(
@@ -3972,11 +4022,12 @@ async def main_loop(
             return
 
           prev_id = _turn_card_id
-          # A progress card, not a final one: the channel may drop this
-          # refresh entirely during a transient edge block, which is fine —
-          # the next event renders the same newer state.
-          _turn_card_id = _await_channel(
-            channel.update_progress_card(_turn_card_id, card))
+          # A WORKING card, never a final one: every refresh here may be
+          # dropped during a transient edge block, which is fine — the next
+          # event (or the Done card) renders the same newer state. ``force``
+          # on this function is only the local throttle override.
+          _adopt_turn_card(_await_channel(
+            channel.update_turn_card(_turn_card_ref, card, force=False)))
           if _turn_card_id != prev_id:
             _register_msg(_turn_card_id, chat_id)
             channel.turn_ctx.turn_card_id = _turn_card_id
@@ -4178,12 +4229,12 @@ async def main_loop(
           # body, but keeping answer steps here preserves the working-phase
           # grouping inside the collapsible Thinking panel.
           thinking = list(_turn_steps[_turn_active_start:])
-          if _turn_card_id:
+          if _turn_card_ref is not None:
             prev_id = _turn_card_id
-            _turn_card_id = _update_done_card_with_fallback(
+            _adopt_turn_card(_update_done_card_with_fallback(
               channel=channel,
               chat_id=chat_id,
-              turn_card_id=_turn_card_id,
+              turn_card=_turn_card_ref,
               final_text=final_text,
               body_segments=body_segments,
               thinking=thinking,
@@ -4194,7 +4245,7 @@ async def main_loop(
               await_channel=_await_channel,
               register_msg=_register_msg,
               answered_questions=list(channel.turn_ctx.answered_questions),
-            )
+            ))
             if _turn_card_id != prev_id and _turn_card_segments:
               _turn_card_segments[-1].message_id = _turn_card_id
             db.clear_working(session_id)
@@ -4214,24 +4265,24 @@ async def main_loop(
       # the recall ack. Send the working card up front with a blue status
       # banner so the silence is explained as it happens. The first real
       # ProgressEvent clears the banner (see _on_event) and reuses this
-      # card (_ensure_card no-ops once _turn_card_id is set). Done on the
+      # card (_ensure_card no-ops once _turn_card_ref is set). Done on the
       # main loop with a direct await — unlike _ensure_card (built for the
       # SDK thread, which would deadlock on run_coroutine_threadsafe here).
-      if user_message.startswith(_RECALL_PROMPT_PREFIX) and not _turn_card_id:
+      if user_message.startswith(_RECALL_PROMPT_PREFIX) and not _turn_card_ref:
         _turn_status_notice = (
           "📖 Reading the recalled session transcript… the first turn can "
           "take a while before output starts.")
         try:
           await _clear_ack()
-          card = cards.build_turn_card(
-            "working",
+          card = _build_working_card(
+            channel,
+            chat_id,
             elapsed=int(time.time() - _turn_start),
-            chat_id=chat_id,
             status_notice=_turn_status_notice,
             answered_questions=list(channel.turn_ctx.answered_questions),
             pending_question=channel.turn_ctx.pending_question,
           )
-          _turn_card_id = await channel.send_card(chat_id, card)
+          _adopt_turn_card(await channel.send_turn_card(chat_id, card))
           _turn_card_segments.append(_TurnCardSegment(
             message_id=_turn_card_id, start_index=_turn_active_start))
           db.set_working(session_id, _turn_card_id)
@@ -4839,7 +4890,7 @@ async def main_loop(
             msg = f"{msg}\n\n{_turn_rate_limit_notice}"
           await _handle_turn_error(
             msg, exc, channel, chat_id, db, session_id,
-            _turn_card_id, _turn_steps[_turn_active_start:], _turn_start,
+            _turn_card_ref, _turn_steps[_turn_active_start:], _turn_start,
           )
           _pending_pacing_hint = True
           await _clear_ack()
@@ -4854,7 +4905,7 @@ async def main_loop(
             log.warning("SDK cleanup after turn error failed: %s", interrupt_exc)
           await _handle_turn_error(
             str(exc), exc, channel, chat_id, db, session_id,
-            _turn_card_id, _turn_steps[_turn_active_start:], _turn_start,
+            _turn_card_ref, _turn_steps[_turn_active_start:], _turn_start,
           )
           await _clear_ack()
           _drain_deferred_to_pending()
