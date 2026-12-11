@@ -31,6 +31,19 @@ class _DummyChannel:
   pass
 
 
+@pytest.fixture(autouse=True)
+def _no_real_npm_install():
+  """`agent.start()` runs `_ensure_runtime`, which performs a REAL
+  `npm install` when the checkout has no codex_sidecar/node_modules —
+  always the case in a fresh git worktree — so these unit tests would
+  otherwise hit the network and the repo's dependency state, and fail
+  wherever npm cannot reach the registry. Tests that specifically
+  exercise the runtime check patch `_install_sidecar_deps` themselves;
+  the nested patch wins inside their `with` block."""
+  with mock.patch.object(CodexCodingAgent, "_install_sidecar_deps"):
+    yield
+
+
 class _FakeStream:
   def __init__(self, lines: list[bytes]):
     self._lines = list(lines)

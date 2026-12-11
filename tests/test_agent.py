@@ -4976,8 +4976,12 @@ def test_claude_cli_turn_through_main_loop_no_lark(tmp_path):
   """One real claude-cli turn driven through the real orchestration, Lark-free:
   asserts the answer reaches the channel and the session id is persisted."""
   import subprocess
+  from nemo import fork_workspace
   from nemo.claude_cli_agent import ClaudeCliCodingAgent
-  subprocess.run(["git", "init", "-q"], cwd=str(tmp_path))  # real project dir
+  # Scrub the caller-imposed repo: under `git commit`'s hook (a worktree
+  # commit also exports GIT_DIR) this `init` would re-init the OUTER repo.
+  subprocess.run(["git", "init", "-q"], cwd=str(tmp_path),
+                 env=fork_workspace._git_env())  # real project dir
   marker = "pineapple7392"
   db = _RecordingDB(str(tmp_path))
   channel = _CapturingChannel("oc_test")

@@ -11,8 +11,29 @@ import base64
 import os
 import subprocess
 
+import pytest
+
+from nemo import fork_workspace
 from nemo.fork import ForkManager
 from nemo.turn import AnswerEvent, DoneEvent, ProgressEvent
+
+
+@pytest.fixture(autouse=True)
+def _no_inherited_git_repo(monkeypatch):
+  """Strip the caller-imposed repo from os.environ for every test.
+
+  Under `git commit`'s hook git exports GIT_INDEX_FILE — and a WORKTREE
+  checkout additionally exports GIT_DIR — pointing at the OUTER repo, so
+  every nested `git -C <tmp>` subprocess below would operate on the outer
+  repo instead of the temp project (the 2026-12-10 incident class; see
+  AGENTS.md). Scrubbing once per test covers every current and future
+  call site structurally — the per-call `env=` scrubbing is exactly what
+  let this file be missed when that fix landed. Production code reached
+  from the tests (fork_workspace._git_env) sees the already-scrubbed env
+  and inherits it consistently.
+  """
+  for key in fork_workspace._GIT_ENV_LEAKS:
+    monkeypatch.delenv(key, raising=False)
 
 
 class _FakeForkAgent:
