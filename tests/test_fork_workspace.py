@@ -22,6 +22,28 @@ def _clean_env() -> dict:
           if k not in fork_workspace._GIT_ENV_LEAKS}
 
 
+def _conftest_scrubs_git_leaks(src: str) -> bool:
+  """True iff the conftest source strips fork_workspace._GIT_ENV_LEAKS."""
+  return "_GIT_ENV_LEAKS" in src
+
+
+def test_the_global_conftest_scrubs_git_env_leaks():
+  """The autouse _hermetic_env fixture must strip the git env leaks.
+
+  Under a worktree's pre-commit hook every test subprocess inherits
+  GIT_DIR/GIT_INDEX_FILE pointing at the OUTER repo; without the global
+  scrub a bare `git -C <tmp>` operates on it (2026-12-11: the worktree
+  index was truncated and the main checkout's config got core.bare=true).
+  """
+  conftest = Path(__file__).resolve().parent / "conftest.py"
+  assert _conftest_scrubs_git_leaks(conftest.read_text())
+
+
+def test_control_a_conftest_without_the_scrub_fails_the_guard():
+  pre_fix = '"""conftest that only strips ANTHROPIC_/NEMO_ vars"""'
+  assert not _conftest_scrubs_git_leaks(pre_fix)
+
+
 def _git(cwd, *args: str, check: bool = True) -> str:
   done = subprocess.run(
     ["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@t", *args],
