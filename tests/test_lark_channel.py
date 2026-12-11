@@ -318,7 +318,10 @@ def test_reply_includes_parent_as_secondary_context(mock_get):
   user's actual instruction."""
   ev = _make_event(parent_id="om_parent1")
   msg = _to_incoming(ev, token=TOKEN)
-  mock_get.assert_called_once_with(TOKEN, "om_parent1")
+  mock_get.assert_called_once_with(
+    TOKEN, "om_parent1",
+    card_msg_content_type="user_card_content",
+  )
   assert "original question" in msg.text
   # User text "hello" leads; the quoted context appears afterward.
   assert msg.text.index("hello") < msg.text.index("original question")
@@ -361,7 +364,10 @@ def test_reply_parent_lookup_falls_through_to_api(mock_get):
     ev, token=TOKEN,
     parent_lookup=lambda mid: None,
   )
-  mock_get.assert_called_once_with(TOKEN, "om_parent2")
+  mock_get.assert_called_once_with(
+    TOKEN, "om_parent2",
+    card_msg_content_type="user_card_content",
+  )
   assert "from api" in msg.text
 
 
@@ -482,6 +488,54 @@ def test_interactive_placeholder_get_message_fails_keeps_placeholder(mock_get):
   ev = _make_event(msg_type="interactive", text="[interactive message]")
   msg = _to_incoming(ev, token=TOKEN)
   assert msg.text == "[interactive message]"
+
+
+def _original_vs_lossy(token, message_id, *, card_msg_content_type=None):
+  """Emulate Lark: a card body is only reachable with user_card_content.
+
+  Without the parameter Lark returns the received-message shape (a title and
+  image placeholders), which is exactly what ``_DONE_CARD`` looks like.
+  """
+  if card_msg_content_type == "user_card_content":
+    return _SCHEMA2_CARD
+  return _DONE_CARD
+
+
+@mock.patch("nemo.lark_channel.lark_api.get_message",
+            side_effect=_original_vs_lossy)
+def test_interactive_recovery_asks_for_the_original_card_json(mock_get):
+  """Recovering a forwarded card must request the JSON that was sent.
+
+  The default shape carries no body, so the recovered prompt was just a
+  title (the "Done ✓" card below the one being quoted). Ask for
+  user_card_content and the body text comes back.
+  """
+  ev = _make_event(msg_type="interactive", text="[interactive message]")
+  msg = _to_incoming(ev, token=TOKEN)
+  assert "`$ make build`" in msg.text
+  assert mock_get.call_args.kwargs["card_msg_content_type"] == "user_card_content"
+
+
+@mock.patch("nemo.lark_channel.lark_api.get_message",
+            side_effect=_original_vs_lossy)
+def test_reply_parent_card_uses_the_original_card_json(mock_get):
+  """Quoting a bot card (DB miss) must yield its body, not just its title."""
+  ev = _make_event(parent_id="om_card_x")
+  msg = _to_incoming(ev, token=TOKEN)
+  assert "`$ make build`" in msg.text
+  assert mock_get.call_args.kwargs["card_msg_content_type"] == "user_card_content"
+
+
+def test_control_the_lossy_card_shape_carries_no_body_text():
+  """Permanent control: without user_card_content the body is genuinely gone.
+
+  This is why the parameter exists — extracting from the default shape can
+  only ever recover a title, so a test that passes on ``_DONE_CARD`` alone
+  would not prove the fix.
+  """
+  text = _extract_message_text(_DONE_CARD)
+  assert "Done ✓" in text
+  assert "make build" not in text
 
 
 # ---------------------------------------------------------------------------
