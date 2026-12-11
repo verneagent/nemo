@@ -2,6 +2,7 @@
 
 import io
 import json
+import logging
 import urllib.error
 from email.message import Message
 from unittest import mock
@@ -194,6 +195,18 @@ def test_get_message_error():
   with mock.patch("urllib.request.urlopen", return_value=_mock_response(data)):
     result = api.get_message("tok", "om_1")
   assert result == {}
+
+
+def test_get_message_error_is_logged(caplog):
+  """A non-zero code must not be silent: callers degrade on {}, so without a
+  log a rejected query is indistinguishable from a deleted message."""
+  data = {"code": 230001, "msg": "message not found"}
+  with mock.patch("urllib.request.urlopen", return_value=_mock_response(data)):
+    with caplog.at_level(logging.WARNING, logger="nemo.lark.api"):
+      result = api.get_message("tok", "om_missing")
+  assert result == {}
+  assert "230001" in caplog.text
+  assert "om_missing" in caplog.text
 
 
 def test_get_message_requests_original_card_json():

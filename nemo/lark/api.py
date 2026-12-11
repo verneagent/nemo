@@ -200,6 +200,12 @@ def get_message(token: str, message_id: str, *,
     url += f"?card_msg_content_type={urllib.parse.quote(card_msg_content_type)}"
   data = _request(url, token)
   if data.get("code") != 0:
+    # A non-zero code is an API failure, not an empty message. Callers treat
+    # {} as "no text" and degrade silently, so name the failure here — a
+    # rejected card_msg_content_type or a permission error would otherwise
+    # look identical to a deleted message.
+    log.warning("get_message(%s) failed: code=%s msg=%s",
+                message_id, data.get("code"), data.get("msg", ""))
     return {}
   items = data.get("data", {}).get("items", [])
   return items[0] if items else {}
