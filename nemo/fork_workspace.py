@@ -167,13 +167,32 @@ class ForkWorkspace:
     return ""
 
 
-def merge_branch(project: str, branch: str) -> str:
+def head_branch(project: str) -> str:
+  """The branch checked out in `project` right now ("" if it cannot be read).
+
+  For a detached HEAD git answers "HEAD"; callers that show this to a user
+  must treat that as "not a branch" rather than as a name.
+  """
+  top = _git_out(project, "rev-parse", "--show-toplevel").strip()
+  if not top:
+    return ""
+  return _git_out(top, "rev-parse", "--abbrev-ref", "HEAD").strip()
+
+
+def merge_branch(project: str, branch: str, expected_target: str = "") -> str:
   """Merge a CLOSED fork's branch into the project's current HEAD.
 
   Returns the branch that was merged into. Raises ``ForkWorkspaceError`` when
   git refuses (a conflict, or a dirty working tree) — the merge is then
   ABORTED so the checkout returns to its pre-merge state, and the branch is
   left untouched (it still holds the work).
+
+  ``expected_target`` is the branch the close card NAMED as the destination.
+  The click can arrive long after that card was written (possibly after a
+  daemon restart), and the checkout may have moved meanwhile; merging into a
+  branch the user did not pick is silent, destructive surprise, so a moved
+  target is a refusal. An empty ``expected_target`` (an old card, the e2e's
+  hand-built action) keeps the historical behaviour.
   """
   feature = branch or ""
   top = _git_out(project, "rev-parse", "--show-toplevel").strip()
@@ -187,6 +206,11 @@ def merge_branch(project: str, branch: str) -> str:
   if not _git_out(top, "rev-parse", "--verify", f"refs/heads/{feature}"):
     raise ForkWorkspaceError(f"branch {feature} no longer exists")
   target = _git_out(top, "rev-parse", "--abbrev-ref", "HEAD").strip() or "HEAD"
+  if expected_target and target != expected_target:
+    raise ForkWorkspaceError(
+      f"this card merges into `{expected_target}`, but the project is on "
+      f"`{target}` now — nothing was merged. Check out `{expected_target}` "
+      f"and click again, or merge by hand.")
   # --no-ff keeps the fork's work as one identifiable merge commit instead of
   # silently fast-forwarding it into the main line.
   try:

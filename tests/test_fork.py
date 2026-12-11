@@ -490,7 +490,11 @@ def test_branch_action_token_round_trips(tmp_path):
   from nemo.fork import decode_branch_action, encode_branch_action
   action = encode_branch_action("fork_drop", "/a b/项目|repo", "nemo/fork-x")
   assert decode_branch_action(action) == (
-    "fork_drop", "/a b/项目|repo", "nemo/fork-x")
+    "fork_drop", "/a b/项目|repo", "nemo/fork-x", "")
+  # A merge token also carries the branch the card promised to land in.
+  action = encode_branch_action("fork_merge", "/p", "nemo/fork-x", "main")
+  assert decode_branch_action(action) == (
+    "fork_merge", "/p", "nemo/fork-x", "main")
   # Not our action / garbage → None, never an exception.
   assert decode_branch_action("model_switch:x") is None
   assert decode_branch_action("fork_merge:!!!not base64!!!") is None
@@ -500,13 +504,17 @@ def test_branch_action_token_round_trips(tmp_path):
 def test_close_card_offers_merge_and_discard_for_a_kept_branch(tmp_path):
   ch, mgr, project, branch, card_id = _closed_fork_with_changes(tmp_path)
   assert card_id
+  current = subprocess.run(
+    ["git", "-C", project, "rev-parse", "--abbrev-ref", "HEAD"],
+    capture_output=True, text=True, check=True).stdout.strip()
   labels = [label for label, _ in _card_buttons(ch.thread_cards[-1][1])]
-  assert labels == ["合并到当前分支", "丢弃分支"]
+  # The button NAMES the branch it merges into — "当前分支" was ambiguous.
+  assert labels == [f"合并到 {current}", "丢弃分支"]
   from nemo.fork import decode_branch_action
   actions = {decode_branch_action(a) for _, a in
              _card_buttons(ch.thread_cards[-1][1])}
-  assert ("fork_merge", project, branch) in actions
-  assert ("fork_drop", project, branch) in actions
+  assert ("fork_merge", project, branch, current) in actions
+  assert ("fork_drop", project, branch, "") in actions
 
 
 def test_no_buttons_when_the_fork_changed_nothing(tmp_path):
@@ -562,6 +570,77 @@ def test_merge_button_merges_the_branch_and_freezes_the_card(tmp_path):
   assert card_id not in mgr._close_notes
 
 
+def test_the_merge_button_names_the_branch_it_merges_into(tmp_path):
+  """The label is the DESTINATION branch, not "当前分支": the two readings
+  point in opposite directions (merge the fork in, vs. merge into the fork),
+  which is exactly what the user asked about."""
+  from nemo.fork import merge_button_label
+  assert merge_button_label("a") == "合并到 a"
+  assert merge_button_label("release/2.0") == "合并到 release/2.0"
+  # Detached HEAD has no name to promise — the fallback is honest, and the
+  # action carries no target to verify.
+  assert merge_button_label("") == "合并到当前分支"
+  assert merge_button_label("HEAD") == "合并到当前分支"
+
+
+def test_a_merge_refuses_when_the_checkout_moved_since_the_card(tmp_path):
+  """The card promised `a`; the user then checked out another branch. The
+  click must REFUSE rather than silently merge into the branch they did not
+  pick — the branch, the worktree and the index all stay untouched."""
+  ch, mgr, project, branch, card_id = _closed_fork_with_changes(tmp_path)
+  subprocess.run(["git", "-C", project, "checkout", "-q", "-b", "other"],
+                 check=True)
+  action = next(a for _, a in _card_buttons(ch.thread_cards[-1][1])
+                if a.startswith("fork_merge:"))
+
+  assert asyncio.run(mgr.branch_action(action, card_id)) is True
+
+  card = ch.updates[-1][1]
+  assert "Could not merge" in str(card)
+  assert "`other`" in str(card)          # names where the checkout actually is
+  # The retry keeps the original promise, so switching back makes it work.
+  assert card_id in mgr._close_notes
+  assert [label for label, _ in _card_buttons(card)][0].startswith("合并到 ")
+  # Nothing landed anywhere: `other` still has the pre-fork file, and the
+  # fork's branch still exists with its work.
+  shown = subprocess.run(["git", "-C", project, "show", "other:app.py"],
+                         capture_output=True, text=True, check=True).stdout
+  assert "changed by fork" not in shown
+  listed = subprocess.run(["git", "-C", project, "branch", "--list", branch],
+                          capture_output=True, text=True, check=True).stdout
+  assert listed.strip() != ""
+
+
+def test_control_without_the_promised_target_it_merges_wherever_you_are(
+  tmp_path,
+):
+  """Pins the guard above by patching it out: with the expected target
+  ignored, the SAME click lands the merge on whatever is checked out — the
+  silent surprise the promise exists to prevent."""
+  from unittest import mock
+
+  from nemo import fork_workspace
+
+  ch, mgr, project, branch, card_id = _closed_fork_with_changes(tmp_path)
+  subprocess.run(["git", "-C", project, "checkout", "-q", "-b", "other"],
+                 check=True)
+  action = next(a for _, a in _card_buttons(ch.thread_cards[-1][1])
+                if a.startswith("fork_merge:"))
+
+  real = fork_workspace.merge_branch
+
+  def _ignore_the_promise(project: str, branch: str,
+                          expected_target: str = "") -> str:
+    return real(project, branch)
+
+  with mock.patch.object(fork_workspace, "merge_branch", _ignore_the_promise):
+    assert asyncio.run(mgr.branch_action(action, card_id)) is True
+
+  shown = subprocess.run(["git", "-C", project, "show", "other:app.py"],
+                         capture_output=True, text=True, check=True).stdout
+  assert "changed by fork" in shown
+
+
 def test_discard_button_deletes_the_branch(tmp_path):
   ch, mgr, project, branch, card_id = _closed_fork_with_changes(tmp_path)
   action = next(a for _, a in _card_buttons(ch.thread_cards[-1][1])
@@ -591,8 +670,11 @@ def test_a_failed_action_reports_instead_of_raising(tmp_path):
   assert "no longer exists" in str(card)
   # A failed action puts its buttons BACK: the user can retry (or discard)
   # instead of being dead-ended on a frozen card.
+  current = subprocess.run(
+    ["git", "-C", project, "rev-parse", "--abbrev-ref", "HEAD"],
+    capture_output=True, text=True, check=True).stdout.strip()
   assert [label for label, _ in _card_buttons(card)] == [
-    "合并到当前分支", "丢弃分支"]
+    f"合并到 {current}", "丢弃分支"]
   assert card_id in mgr._close_notes
 
 
