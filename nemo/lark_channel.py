@@ -178,36 +178,38 @@ def _to_incoming(
     except Exception as e:
       log.warning("Failed to expand merge_forward: %s", e)
 
-  # Enrich: recover card text for interactive (card) messages when the
-  # incoming text is empty or a bare placeholder. The relay may deliver
-  # '[interactive message]' (older relay without an interactive branch) and
-  # the direct event path may deliver '' — both lose the card content.
-  # Ask for the ORIGINAL card JSON: the default shape is the lossy
-  # received-message rendering (title + image placeholders), which drops the
-  # body text nemo (or another bot) actually sent.
+  # Enrich: recover card text for interactive (card) messages. The relay may
+  # deliver '[interactive message]' or '' (nothing extracted), and a
+  # FORWARDED card reaches us as its rendered snapshot — the title plus one
+  # `[image]` placeholder — so the incoming text looks non-empty while the
+  # card's real body is nowhere in it (2026-12-11, oc_9db72…: a forwarded
+  # card arrived as "💬 btw\n[image]" and the model could not read a word of
+  # it). Only the ORIGINAL card JSON carries what the sender forwarded: the
+  # default shape is Lark's lossy received-message rendering (title + image
+  # placeholders). So always ask for it, and fall back to the incoming text
+  # when the fetch fails or yields nothing.
   if msg_type == "interactive" and event.message_id:
-    placeholder = text.strip() in ("", "[interactive message]", "[interactive]")
-    if placeholder and token:
+    if token:
       try:
         msg = lark_api.get_message(
           token, event.message_id,
           card_msg_content_type=lark_api.CARD_MSG_USER_CONTENT,
         )
-        text = _message_reference(
-          msg, chat_id=event.chat_id, message_id=event.message_id) or text
-        log.info("Recovered card text via get_message: %s", text[:40])
+        recovered = _message_reference(
+          msg, chat_id=event.chat_id, message_id=event.message_id)
+        if recovered:
+          text = recovered
+          log.info("Recovered card text via get_message: %s", text[:40])
       except Exception as e:
         log.warning("Failed to fetch interactive card content: %s", e)
-    elif not placeholder:
-      # The relay / direct path already extracted the card's body text. It
-      # gets the same size policy as a fetched card: a 14 KB card must become
-      # a file, not a body pasted into the prompt.
-      try:
-        text = card_doc.text_reference(
-          text, chat_id=event.chat_id, message_id=event.message_id)
-      except Exception as e:
-        log.warning("Card text reference failed (%s): %s",
-                    event.message_id, e)
+    # The incoming text gets the same size policy as a fetched card: a 14 KB
+    # card must become a file, not a body pasted into the prompt.
+    try:
+      text = card_doc.text_reference(
+        text, chat_id=event.chat_id, message_id=event.message_id)
+    except Exception as e:
+      log.warning("Card text reference failed (%s): %s",
+                  event.message_id, e)
 
   return IncomingMessage(
     event_type=event.event_type,

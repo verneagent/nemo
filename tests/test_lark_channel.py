@@ -473,13 +473,22 @@ def test_interactive_forwarded_card_empty_recovers_text(mock_get):
   mock_get.assert_called_once()
 
 
-@mock.patch("nemo.lark_channel.lark_api.get_message", return_value=_DONE_CARD)
-def test_interactive_card_relay_text_not_overwritten(mock_get):
-  """When the relay already extracted real card text, do NOT re-fetch."""
+@mock.patch("nemo.lark_channel.lark_api.get_message",
+            side_effect=lambda *a, **k: _SCHEMA2_CARD)
+def test_interactive_card_relay_text_is_superseded_by_the_original(mock_get):
+  """A relay-extracted card text is the lossy snapshot, not the body.
+
+  The relay walks the event body, and a FORWARDED card's event body is the
+  rendered snapshot — a title plus an ``[image]`` placeholder. Trusting that
+  text handed the model "Done ✓\n[image]" and none of the card's content
+  (2026-12-11, oc_9db72…). The original card JSON is the only shape with the
+  body, so it is fetched even when the incoming text looks non-empty.
+  """
   ev = _make_event(msg_type="interactive", text="Done ✓\n[image]")
   msg = _to_incoming(ev, token=TOKEN)
-  assert "Done ✓" in msg.text
-  mock_get.assert_not_called()
+  assert "`$ make build`" in msg.text
+  mock_get.assert_called_once_with(
+    TOKEN, "om_msg1", card_msg_content_type="user_card_content")
 
 
 @mock.patch("nemo.lark_channel.lark_api.get_message",
@@ -500,6 +509,17 @@ def _original_vs_lossy(token, message_id, *, card_msg_content_type=None):
   if card_msg_content_type == "user_card_content":
     return _SCHEMA2_CARD
   return _DONE_CARD
+
+
+@mock.patch("nemo.lark_channel.lark_api.get_message",
+            side_effect=_original_vs_lossy)
+def test_a_forwarded_card_snapshot_is_replaced_by_the_card_body(mock_get):
+  """The exact reported shape: a title plus ``[image]`` from the relay, with
+  the real body only behind user_card_content."""
+  ev = _make_event(msg_type="interactive", text="💬 btw\n[image]")
+  msg = _to_incoming(ev, token=TOKEN)
+  assert "`$ make build`" in msg.text
+  assert "[image]" not in msg.text
 
 
 @mock.patch("nemo.lark_channel.lark_api.get_message",
@@ -583,10 +603,12 @@ def test_forwarded_large_card_recovers_a_file_reference(
   assert (tmp_path / "oc_123" / "om_msg1.md").exists()
 
 
+@mock.patch("nemo.lark_channel.lark_api.get_message",
+            side_effect=urllib.error.URLError("boom"))
 def test_a_relay_delivered_large_card_becomes_a_file_reference(
-    tmp_path, monkeypatch):
-  """Relay/direct events already carry the card's text; the size policy
-  must still apply to it, not only to text fetched from Lark."""
+    mock_get, tmp_path, monkeypatch):
+  """When the original card cannot be fetched, the relay text is the
+  fallback — and the size policy must still apply to it."""
   monkeypatch.setattr(card_doc, "artifact_root", lambda: str(tmp_path))
   ev = _make_event(msg_type="interactive", text="x" * 1200 + _BIG_CARD_TAIL)
   msg = _to_incoming(ev, token=TOKEN)
