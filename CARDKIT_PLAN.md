@@ -433,10 +433,16 @@ class TextDeltaEvent:
 2. 一次 `update_content("answer", " " + 全文)`——内容以占位符 `" "` 开头的
    **前缀扩展**。
 3. 等待平台按配置节奏把全文打完（`~NEMO_CARDKIT_STREAM_SECONDS`，默认 4s）。
-4. 推送最终 Done 卡（整卡 PUT）——**成功路径不发 OFF**：整卡 PUT 会重置
-   `streaming_mode`（§2.5 Q1），额外一次关闭只是让客户端在打字结束与最终卡
-   之间多一次重绘（Dark 模式下表现为整卡白闪一下）。任何**失败**路径仍然
-   显式 OFF，绝不把流留在开着的状态。
+4. 关闭流式 `streaming_mode=false`（官方收尾顺序；失败路径同样执行，
+   绝不把流留在开着——关闭前卡片不可转发）。
+5. **停顿** `~NEMO_CARDKIT_STREAM_SETTLE_SECONDS`（默认 0.8s）。
+6. 推送最终 Done 卡（整卡 PUT）。
+
+第 5 步的来源（2026-12-12 canary）：Dark 模式下打字结束瞬间整卡背景白闪。
+已排除/未排除的两种顺序：先 OFF 再立刻 PUT（同一帧两次状态变更）→ 闪；
+不发 OFF、靠 PUT 隐式重置 → 同样闪。当前假设是**关闭与整卡替换落在同一
+客户端帧**导致两次重绘，故用一次停顿把两者分开。停顿与打字时长是两个独立
+旋钮（后者控制手感，前者只影响收尾间隔）。
 
 平台只对**前缀扩展**做打字机动画（"当新旧文本前缀不同时，全量文本将直接
 上屏输出，无打字机效果"），且默认 `print_strategy: "fast"` 会在下一条更新到达时
@@ -513,6 +519,7 @@ Done 是整卡 PUT，会瞬间替换卡片，提前返回就等于把动画截�
 | `NEMO_CARDKIT_STREAM` | Stage B 打字机 | `1`（Stage B 上线后） |
 | `NEMO_CARDKIT_STREAM_SECONDS` | Stage B 打字目标总时长（秒），Done 等它打完 | `4` |
 | `NEMO_CARDKIT_STREAM_PRINT_MS` | 平台打印 tick（毫秒，默认即平台默认 70） | `70` |
+| `NEMO_CARDKIT_STREAM_SETTLE_SECONDS` | 关流式与 Done 整卡 PUT 之间的停顿（秒），0 = 关闭该停顿 | `0.8` |
 | `NEMO_STREAM_ANSWER` | Stage C token 级流式 | `0`（灰度后开） |
 | `NEMO_CARDKIT_CHATS` | 允许使用 CardKit 的 chat 白名单（金丝雀） | 空 = 全部 |
 | `NEMO_CARDKIT_MIN_INTERVAL` | 元素级节流（秒） | `0.25` |
@@ -552,8 +559,11 @@ Done 是整卡 PUT，会瞬间替换卡片，提前返回就等于把动画截�
 
 ## 7. 开放问题
 
-1. ~~`PUT` 整卡是否会把 `streaming_mode` 重置？~~ **已确认会重置**（Q1）：
-   因此 Stage B 成功路径不发 OFF，Done 整卡 PUT 即是收尾；失败路径仍显式 OFF。
+1. ~~`PUT` 整卡是否会把 `streaming_mode` 重置？~~ **已确认会重置**（Q1）。
+   Stage B 仍然显式 OFF（官方收尾顺序 + 交互前置条件），并在 OFF 与 Done PUT
+   之间留一个停顿，避免两次重绘挤在同一帧。
+2. 关闭流式时，尚未上屏的打字机队列是立即补全还是继续播放？未单独验证；
+   Stage B 的做法是**先等打字时长再关**，无论哪种行为都不会在积压未播完时收尾。
 2. 关闭流式时，尚未上屏的打字机队列是立即补全还是继续播放？
 3. `batch_update` 的单次操作上限与顺序保证。
 4. 实体卡在 thread reply 中的 `message_id` 与 `thread_id` 返回形态是否一致。

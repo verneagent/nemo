@@ -1635,23 +1635,28 @@ def test_entity_working_card_has_a_blank_answer_element():
   assert _answer_element(card)["content"] == " "
 
 
-def test_stream_turn_answer_enables_streaming_and_leaves_done_to_close_it():
-  from nemo.lark_channel import _stream_print_ms, _stream_print_step
+def test_stream_turn_answer_closes_streaming_before_the_done_put():
+  from nemo.lark_channel import (
+    _stream_print_ms, _stream_print_step, _stream_reveal_seconds,
+    _stream_settle_seconds)
 
   ch = _entity_channel()
   ref, entity = _register_entity_card(ch, _work_card())
   entity.reset_mock()
+  sleeps: list[float] = []
+
+  async def _record_sleep(seconds: float) -> None:
+    sleeps.append(seconds)
+
   p1, p2, p3 = _stage_b_patches()
   with p1, p2, p3, mock.patch("nemo.lark_channel.asyncio.sleep",
-                              new=_async_noop):
+                              new=_record_sleep):
     out = asyncio.run(ch.stream_turn_answer(ref, "final answer"))
 
   assert out is ref
-  # Success leaves streaming ON: the Done whole PUT resets it platform-side
-  # (Q1), and closing it here means an extra client re-render between the
-  # typing and the final card.
+  # ON → prefix extension → OFF, in that order.
   assert [c[0] for c in entity.method_calls] == [
-    "set_settings", "update_content"]
+    "set_settings", "update_content", "set_settings"]
   on = entity.method_calls[0].args[0]["config"]
   assert on["streaming_mode"] is True
   # delay: the typewriter runs to completion instead of having the backlog
@@ -1663,13 +1668,21 @@ def test_stream_turn_answer_enables_streaming_and_leaves_done_to_close_it():
     len("final answer"), _stream_print_ms())
   # ONE prefix extension of the blank placeholder — never a replacement.
   assert entity.method_calls[1].args == ("answer", " final answer")
+  # ... and the stream is closed BEFORE the caller's Done PUT.
+  assert entity.method_calls[2].args == (
+    {"config": {"streaming_mode": False}},)
   # The local snapshot is no longer allowed to believe the answer is blank.
   assert _answer_element(
     ch._cardkit_entities["om_e1"][1])["content"] == " final answer"
-  # The stream is genuinely still open: the Done whole PUT is what closes it
-  # (test_a_whole_put_clears_the_stream_marker), and until then the marker
-  # lets stop_turn_answer_stream close an abandoned reveal.
-  assert ch._cardkit_streaming == {"card_1"}
+  assert ch._cardkit_streaming == set()
+  # The reveal is waited out, then a settled pause separates the close from
+  # the Done PUT (two repaints in one frame flashed the bubble in dark mode).
+  reveal = _stream_reveal_seconds(
+    len("final answer"), _stream_print_step(len("final answer"),
+                                            _stream_print_ms()),
+    _stream_print_ms())
+  assert sleeps == [pytest.approx(reveal), pytest.approx(_stream_settle_seconds())]
+  assert _stream_settle_seconds() > 0
 
 
 def test_stream_print_step_reveals_in_about_the_target_seconds():
@@ -1695,7 +1708,8 @@ def test_stream_turn_answer_waits_out_the_typewriter_before_returning():
   """The sleep IS the animation: the Done PUT that follows replaces the card
   instantly, so returning before the platform finished typing is precisely
   the "answer appears all at once" defect."""
-  from nemo.lark_channel import _stream_print_step, _stream_reveal_seconds
+  from nemo.lark_channel import (
+    _stream_print_step, _stream_reveal_seconds, _stream_settle_seconds)
 
   ch = _entity_channel()
   ref, entity = _register_entity_card(ch, _work_card())
@@ -1715,8 +1729,38 @@ def test_stream_turn_answer_waits_out_the_typewriter_before_returning():
              if c[0] == "update_content"]
   assert updates == [" " + text]  # one prefix extension of the placeholder
   expected = _stream_reveal_seconds(700, _stream_print_step(700, 70), 70)
-  assert delays == [pytest.approx(expected)]
+  # Reveal first, then the settled pause before the Done PUT.
+  assert delays == [pytest.approx(expected),
+                    pytest.approx(_stream_settle_seconds())]
   assert expected > 3.0  # the reveal is actually waited out
+
+
+def test_control_without_the_settle_pause_close_and_done_share_a_frame(
+    monkeypatch):
+  """The pause exists because close + replace in the same frame repainted a
+  dark-mode bubble white. With the knob at 0 there is NO second sleep —
+  this is the pre-fix behaviour, kept as a permanent control."""
+  from nemo.lark_channel import _stream_settle_seconds
+
+  monkeypatch.setenv("NEMO_CARDKIT_STREAM_SETTLE_SECONDS", "0")
+  assert _stream_settle_seconds() == 0.0
+
+  ch = _entity_channel()
+  ref, entity = _register_entity_card(ch, _work_card())
+  entity.reset_mock()
+  delays: list[float] = []
+
+  async def record(delay: float) -> None:
+    delays.append(delay)
+
+  p1, p2, p3 = _stage_b_patches()
+  with p1, p2, p3, mock.patch("nemo.lark_channel.asyncio.sleep", new=record):
+    asyncio.run(ch.stream_turn_answer(ref, "a" * 700))
+
+  assert len(delays) == 1  # the reveal only
+  # The close still happens — the pause is the only thing missing.
+  assert entity.method_calls[-1].args == (
+    {"config": {"streaming_mode": False}},)
 
 
 def test_control_without_the_placeholder_prefix_the_update_is_not_an_extension():
@@ -1877,13 +1921,12 @@ def test_stream_turn_answer_retries_after_a_lark_token_error():
   contents = [c.args[1] for c in entity.method_calls
               if c[0] == "update_content"]
   assert contents == [" text"]
-  # Both the failed attempt and the retry turn streaming ON; success leaves it
-  # open for the Done PUT — there is no explicit OFF.
+  # The failed attempt and the retry both turn streaming ON; the successful
+  # retry then closes it, before the caller's Done PUT.
   settings = [c.args[0]["config"] for c in entity.method_calls
               if c[0] == "set_settings"]
-  assert len(settings) == 2
-  assert all(cfg["streaming_mode"] is True for cfg in settings)
-  assert ch._cardkit_streaming == {"card_1"}
+  assert [cfg["streaming_mode"] for cfg in settings] == [True, True, False]
+  assert ch._cardkit_streaming == set()
 
 
 def test_stream_turn_answer_gives_up_on_an_edge_403_without_refreshing():

@@ -100,6 +100,25 @@ def _stream_reveal_seconds(chars: int, step: int,
   return chars * freq / step / 1000.0
 
 
+def _stream_settle_seconds() -> float:
+  """Pause between closing the stream and the caller's Done PUT.
+
+  Two platform state changes in the same frame — "streaming ended" and
+  "whole card replaced" — repaint the bubble twice; in dark mode that
+  showed up as the card background flashing white right after the
+  typewriter finished (2026-12-12 canary). A short settled gap lets the
+  client finish the first repaint before the second one starts. 0 disables
+  the pause (the pre-2026-12-12 behaviour).
+  """
+  raw = os.environ.get("NEMO_CARDKIT_STREAM_SETTLE_SECONDS", "0.8")
+  try:
+    return max(0.0, float(raw))
+  except ValueError:
+    log.warning("answer stream: bad NEMO_CARDKIT_STREAM_SETTLE_SECONDS=%r "
+                "— using 0.8s", raw)
+    return 0.8
+
+
 def _strip_element_ids(card: JsonObject) -> JsonObject:
   """Recursively drop ``element_id`` fields — for the LEGACY send fallback.
 
@@ -894,13 +913,13 @@ class LarkChannel(Channel):
     """Stage B: type the final answer onto the entity card (CARDKIT_PLAN.md §4).
 
     Sequence: streaming ON → ONE prefix extension → wait out the typing →
-    Done PUT. ``update_content`` answers 300309 without streaming on, and
-    300309 would degrade the entity under ``CardEntity``'s business-error
-    policy — so ON is attempted first and OFF on every FAILURE path, while a
-    success leaves streaming on for the Done PUT (a whole PUT resets it
-    platform-side, Q1; closing it separately was an extra client re-render
-    between the typing and the final card). Every failure degrades to "just
-    let Done replace the card", never to a raised turn error.
+    streaming OFF → settled pause → Done PUT. ``update_content`` answers
+    300309 without streaming on, and 300309 would degrade the entity under
+    ``CardEntity``'s business-error policy — so ON comes first and OFF is
+    attempted on every path. The pause is not cosmetic: closing the stream
+    and replacing the whole card in the same frame repainted a dark-mode
+    bubble white at the end of the typewriter. Every failure degrades to
+    "just let Done replace the card", never to a raised turn error.
     """
     if not ref.card_id:
       return ref  # legacy card: nothing animatable
@@ -923,7 +942,7 @@ class LarkChannel(Channel):
       return ref
     entity, stored = entry
     try:
-      await self._cardkit_stream_answer_ops(entity, text, leave_open=True)
+      await self._cardkit_stream_answer_ops(entity, text)
     except (urllib.error.HTTPError, lark_api.CardKitAuthError) as e:
       if isinstance(e, urllib.error.HTTPError):
         if e.code not in (401, 403):
@@ -941,7 +960,7 @@ class LarkChannel(Channel):
       lark_auth.invalidate()
       entity.refresh_token(self.token)
       try:
-        await self._cardkit_stream_answer_ops(entity, text, leave_open=True)
+        await self._cardkit_stream_answer_ops(entity, text)
       except Exception as retry_err:  # noqa: BLE001 - reported, never fatal
         log.warning("answer stream failed after token refresh (%s: %s) — "
                     "Done still follows", type(retry_err).__name__, retry_err)
@@ -954,7 +973,7 @@ class LarkChannel(Channel):
     return ref
 
   async def _cardkit_stream_answer_ops(
-      self, entity: CardEntity, text: str, *, leave_open: bool = False) -> None:
+      self, entity: CardEntity, text: str) -> None:
     """Stream the answer as ONE prefix extension; wait out the typing.
 
     The sent content is ``" " + text``: the answer element's placeholder is
@@ -968,9 +987,11 @@ class LarkChannel(Channel):
     before the animation finishes would cut it short — exactly the
     "appears all at once" symptom this replaces.
 
-    ``leave_open`` keeps streaming ON for the caller's Done PUT (Q1: a
-    whole PUT resets it platform-side). OFF is still attempted on every
-    failure path, so a failed reveal can never leave a stream open.
+    OFF is attempted on every path, so a failed reveal can never leave a
+    stream open, and a successful one is followed by a settled pause
+    (``_stream_settle_seconds``) before the caller's Done PUT — closing
+    and replacing in the same frame repainted the bubble twice, which read
+    as a white flash in dark mode.
     """
     freq = _stream_print_ms()
     step = _stream_print_step(len(text), freq)
@@ -984,27 +1005,25 @@ class LarkChannel(Channel):
       },
     }})
     self._cardkit_streaming.add(entity.card_id)
-    close = not leave_open
     try:
       entity.update_content(ANSWER_ELEMENT_ID, content)
       delay = _stream_reveal_seconds(len(text), step, freq)
       log.info("answer stream: %d chars at %d chars/%dms, typing ~%.1fs "
                "before the Done PUT", len(text), step, freq, delay)
       await asyncio.sleep(delay)
-    except Exception:
-      close = True  # a failed reveal must never leave streaming on
-      raise
     finally:
-      if close:
-        try:
-          entity.set_settings({"config": {"streaming_mode": False}})
-        except Exception as e:  # noqa: BLE001 - must not block the Done PUT
-          log.warning("answer stream: failed to turn streaming off (%s: %s)",
-                      type(e).__name__, e)
-        # Only a closed stream stops being a stream we own; a leave_open
-        # success stays marked until the Done PUT (or an interaction) ends it
-        # — the marker is what lets stop_turn_answer_stream close it.
-        self._cardkit_streaming.discard(entity.card_id)
+      try:
+        entity.set_settings({"config": {"streaming_mode": False}})
+      except Exception as e:  # noqa: BLE001 - must not block the Done PUT
+        log.warning("answer stream: failed to turn streaming off (%s: %s)",
+                    type(e).__name__, e)
+      self._cardkit_streaming.discard(entity.card_id)
+    # Reached only when the reveal succeeded. A failure has already closed
+    # streaming and the Done PUT follows immediately (nothing to settle).
+    settle = _stream_settle_seconds()
+    if settle > 0:
+      log.info("answer stream: settled %.1fs before the Done PUT", settle)
+      await asyncio.sleep(settle)
 
   async def stop_turn_answer_stream(self, ref: CardRef | None) -> None:
     """Close an active answer stream on a card interaction (§3.3 invariant 4).
