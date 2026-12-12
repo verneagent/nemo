@@ -93,7 +93,8 @@ Lark-connected coding agent daemon. Repo focus:
   `build_entity_working_card` still renders the raw collapsible_panel (the
   Done card keeps it: it is never updated, so there its native toggle
   works), and `LarkChannel._apply_thinking_state` replaces it on a live card
-  with a **button** (`think_toggle` → routed to
+  with a **button** (full-width, left-aligned:
+  visually a panel row; `think_toggle` → routed to
   `Channel.toggle_thinking_panel`, auth-gated in `agent.py`) plus a plain
   `interactive_container` that keeps `TIMELINE_ELEMENT_ID` and holds the
   steps only while open. Three properties make this cheap and stable: the

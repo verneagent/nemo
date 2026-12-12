@@ -1898,7 +1898,13 @@ def entity_thinking_toggle(*, open_: bool) -> JsonObject:
     "tag": "button",
     "element_id": THINK_TOGGLE_ELEMENT_ID,
     "text": {"tag": "plain_text", "content": f"{mark} Thinking"},
+    # A full-width, left-aligned small button reads as a panel row rather
+    # than a floating button — as close to the native collapsible header as
+    # a click-routable control gets.
     "type": "default",
+    "size": "small",
+    "width": "fill",
+    "text_align": "left",
     "value": {"action": THINK_TOGGLE_ACTION},
   }
 
