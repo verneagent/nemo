@@ -433,8 +433,10 @@ class TextDeltaEvent:
 2. 一次 `update_content("answer", " " + 全文)`——内容以占位符 `" "` 开头的
    **前缀扩展**。
 3. 等待平台按配置节奏把全文打完（`~NEMO_CARDKIT_STREAM_SECONDS`，默认 4s）。
-4. `set_settings({"config":{"streaming_mode":false}})`。
-5. 推送最终 Done 卡（整卡 PUT）。
+4. 推送最终 Done 卡（整卡 PUT）——**成功路径不发 OFF**：整卡 PUT 会重置
+   `streaming_mode`（§2.5 Q1），额外一次关闭只是让客户端在打字结束与最终卡
+   之间多一次重绘（Dark 模式下表现为整卡白闪一下）。任何**失败**路径仍然
+   显式 OFF，绝不把流留在开着的状态。
 
 平台只对**前缀扩展**做打字机动画（"当新旧文本前缀不同时，全量文本将直接
 上屏输出，无打字机效果"），且默认 `print_strategy: "fast"` 会在下一条更新到达时
@@ -550,7 +552,8 @@ Done 是整卡 PUT，会瞬间替换卡片，提前返回就等于把动画截�
 
 ## 7. 开放问题
 
-1. `PUT` 整卡是否会把 `streaming_mode` 重置？若会，Done 前的关闭顺序需要固定。
+1. ~~`PUT` 整卡是否会把 `streaming_mode` 重置？~~ **已确认会重置**（Q1）：
+   因此 Stage B 成功路径不发 OFF，Done 整卡 PUT 即是收尾；失败路径仍显式 OFF。
 2. 关闭流式时，尚未上屏的打字机队列是立即补全还是继续播放？
 3. `batch_update` 的单次操作上限与顺序保证。
 4. 实体卡在 thread reply 中的 `message_id` 与 `thread_id` 返回形态是否一致。

@@ -893,12 +893,14 @@ class LarkChannel(Channel):
   async def stream_turn_answer(self, ref: CardRef, text: str) -> CardRef:
     """Stage B: type the final answer onto the entity card (CARDKIT_PLAN.md §4).
 
-    Sequence (the ONLY order Lark accepts): streaming ON → content updates →
-    streaming OFF. ``update_content`` answers 300309 without streaming on,
-    and 300309 would degrade the entity under ``CardEntity``'s business-error
-    policy — so OFF is attempted even when an update failed, and every
-    failure degrades to "just let Done replace the card", never to a raised
-    turn error. The Done PUT follows immediately and carries the same text.
+    Sequence: streaming ON → ONE prefix extension → wait out the typing →
+    Done PUT. ``update_content`` answers 300309 without streaming on, and
+    300309 would degrade the entity under ``CardEntity``'s business-error
+    policy — so ON is attempted first and OFF on every FAILURE path, while a
+    success leaves streaming on for the Done PUT (a whole PUT resets it
+    platform-side, Q1; closing it separately was an extra client re-render
+    between the typing and the final card). Every failure degrades to "just
+    let Done replace the card", never to a raised turn error.
     """
     if not ref.card_id:
       return ref  # legacy card: nothing animatable
@@ -921,7 +923,7 @@ class LarkChannel(Channel):
       return ref
     entity, stored = entry
     try:
-      await self._cardkit_stream_answer_ops(entity, text)
+      await self._cardkit_stream_answer_ops(entity, text, leave_open=True)
     except (urllib.error.HTTPError, lark_api.CardKitAuthError) as e:
       if isinstance(e, urllib.error.HTTPError):
         if e.code not in (401, 403):
@@ -939,7 +941,7 @@ class LarkChannel(Channel):
       lark_auth.invalidate()
       entity.refresh_token(self.token)
       try:
-        await self._cardkit_stream_answer_ops(entity, text)
+        await self._cardkit_stream_answer_ops(entity, text, leave_open=True)
       except Exception as retry_err:  # noqa: BLE001 - reported, never fatal
         log.warning("answer stream failed after token refresh (%s: %s) — "
                     "Done still follows", type(retry_err).__name__, retry_err)
@@ -952,7 +954,7 @@ class LarkChannel(Channel):
     return ref
 
   async def _cardkit_stream_answer_ops(
-      self, entity: CardEntity, text: str) -> None:
+      self, entity: CardEntity, text: str, *, leave_open: bool = False) -> None:
     """Stream the answer as ONE prefix extension; wait out the typing.
 
     The sent content is ``" " + text``: the answer element's placeholder is
@@ -964,9 +966,11 @@ class LarkChannel(Channel):
     reveal takes ~``_STREAM_TARGET_SECONDS``. The sleep is the point: the
     Done PUT that follows replaces the card instantly, so sending Done
     before the animation finishes would cut it short — exactly the
-    "appears all at once" symptom this replaces. OFF is attempted on every
-    path, and the sleep is bounded, so a click or error can never strand
-    the turn.
+    "appears all at once" symptom this replaces.
+
+    ``leave_open`` keeps streaming ON for the caller's Done PUT (Q1: a
+    whole PUT resets it platform-side). OFF is still attempted on every
+    failure path, so a failed reveal can never leave a stream open.
     """
     freq = _stream_print_ms()
     step = _stream_print_step(len(text), freq)
@@ -980,19 +984,26 @@ class LarkChannel(Channel):
       },
     }})
     self._cardkit_streaming.add(entity.card_id)
+    close = not leave_open
     try:
       entity.update_content(ANSWER_ELEMENT_ID, content)
       delay = _stream_reveal_seconds(len(text), step, freq)
       log.info("answer stream: %d chars at %d chars/%dms, typing ~%.1fs "
                "before the Done PUT", len(text), step, freq, delay)
       await asyncio.sleep(delay)
+    except Exception:
+      close = True  # a failed reveal must never leave streaming on
+      raise
     finally:
-      try:
-        entity.set_settings({"config": {"streaming_mode": False}})
-      except Exception as e:  # noqa: BLE001 - must not block the Done PUT
-        log.warning("answer stream: failed to turn streaming off (%s: %s)",
-                    type(e).__name__, e)
-      finally:
+      if close:
+        try:
+          entity.set_settings({"config": {"streaming_mode": False}})
+        except Exception as e:  # noqa: BLE001 - must not block the Done PUT
+          log.warning("answer stream: failed to turn streaming off (%s: %s)",
+                      type(e).__name__, e)
+        # Only a closed stream stops being a stream we own; a leave_open
+        # success stays marked until the Done PUT (or an interaction) ends it
+        # — the marker is what lets stop_turn_answer_stream close it.
         self._cardkit_streaming.discard(entity.card_id)
 
   async def stop_turn_answer_stream(self, ref: CardRef | None) -> None:

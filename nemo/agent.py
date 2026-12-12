@@ -4238,8 +4238,9 @@ async def main_loop(
           # Stage B (CARDKIT_PLAN.md §4): type the final answer onto the
           # entity card before the Done PUT replaces it. A legacy card (and
           # any channel without the entity transport) is a no-op, so the
-          # agent stays channel-agnostic. The channel always leaves streaming
-          # OFF — the Done PUT below requires it (Q1).
+          # agent stays channel-agnostic. A successful reveal leaves the
+          # stream open on purpose: the Done whole PUT below resets
+          # streaming_mode platform-side (Q1), so it needs no explicit OFF.
           if _turn_card_ref is not None and final_text:
             _adopt_turn_card(_await_channel(
               channel.stream_turn_answer(_turn_card_ref, final_text)))

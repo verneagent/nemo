@@ -1635,7 +1635,7 @@ def test_entity_working_card_has_a_blank_answer_element():
   assert _answer_element(card)["content"] == " "
 
 
-def test_stream_turn_answer_enables_streams_then_disables_in_that_order():
+def test_stream_turn_answer_enables_streaming_and_leaves_done_to_close_it():
   from nemo.lark_channel import _stream_print_ms, _stream_print_step
 
   ch = _entity_channel()
@@ -1647,8 +1647,11 @@ def test_stream_turn_answer_enables_streams_then_disables_in_that_order():
     out = asyncio.run(ch.stream_turn_answer(ref, "final answer"))
 
   assert out is ref
+  # Success leaves streaming ON: the Done whole PUT resets it platform-side
+  # (Q1), and closing it here means an extra client re-render between the
+  # typing and the final card.
   assert [c[0] for c in entity.method_calls] == [
-    "set_settings", "update_content", "set_settings"]
+    "set_settings", "update_content"]
   on = entity.method_calls[0].args[0]["config"]
   assert on["streaming_mode"] is True
   # delay: the typewriter runs to completion instead of having the backlog
@@ -1660,12 +1663,13 @@ def test_stream_turn_answer_enables_streams_then_disables_in_that_order():
     len("final answer"), _stream_print_ms())
   # ONE prefix extension of the blank placeholder — never a replacement.
   assert entity.method_calls[1].args == ("answer", " final answer")
-  assert entity.method_calls[-1].args == (
-    {"config": {"streaming_mode": False}},)
   # The local snapshot is no longer allowed to believe the answer is blank.
   assert _answer_element(
     ch._cardkit_entities["om_e1"][1])["content"] == " final answer"
-  assert ch._cardkit_streaming == set()
+  # The stream is genuinely still open: the Done whole PUT is what closes it
+  # (test_a_whole_put_clears_the_stream_marker), and until then the marker
+  # lets stop_turn_answer_stream close an abandoned reveal.
+  assert ch._cardkit_streaming == {"card_1"}
 
 
 def test_stream_print_step_reveals_in_about_the_target_seconds():
@@ -1873,9 +1877,13 @@ def test_stream_turn_answer_retries_after_a_lark_token_error():
   contents = [c.args[1] for c in entity.method_calls
               if c[0] == "update_content"]
   assert contents == [" text"]
-  assert entity.method_calls[-1].args == (
-    {"config": {"streaming_mode": False}},)
-  assert ch._cardkit_streaming == set()
+  # Both the failed attempt and the retry turn streaming ON; success leaves it
+  # open for the Done PUT — there is no explicit OFF.
+  settings = [c.args[0]["config"] for c in entity.method_calls
+              if c[0] == "set_settings"]
+  assert len(settings) == 2
+  assert all(cfg["streaming_mode"] is True for cfg in settings)
+  assert ch._cardkit_streaming == {"card_1"}
 
 
 def test_stream_turn_answer_gives_up_on_an_edge_403_without_refreshing():
