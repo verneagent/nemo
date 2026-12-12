@@ -84,35 +84,32 @@ Lark-connected coding agent daemon. Repo focus:
 
 ## Lark Constraints
 
-- **A live card's Thinking section is daemon-owned; a collapsible_panel's
-  open state is client-local.** Lark rebuilds the card server-side from the
-  declared JSON on every whole PUT and every element PATCH, and taps on a
-  native panel header send no callback — so on a card that is updated while
-  the turn runs, whatever the user tapped is reset on the next frame. The
-  user wants it COLLAPSED by default and opened by a tap that survives.
-  `build_entity_working_card` still renders the raw collapsible_panel (the
-  Done card keeps it: it is never updated, so there its native toggle
-  works), and `LarkChannel._apply_thinking_state` replaces it on a live card
-  with a **button** (full-width, left-aligned:
-  visually a panel row; `think_toggle` → routed to
-  `Channel.toggle_thinking_panel`, auth-gated in `agent.py`) plus a plain
-  `interactive_container` that keeps `TIMELINE_ELEMENT_ID` and holds the
-  steps only while open. Three properties make this cheap and stable: the
-  button's label carries NO step count (a changing label would turn every
-  appended step into a whole PUT — so a collapsed card renders identically
-  when a step arrives, i.e. a zero-op refresh, and an open card appends with
-  one `add_elements`); the container is a plain container, not a panel,
-  because Lark requires a panel header (10002) and a header tap would be a
-  second, client-local toggle fighting the button; and a container accepts
-  `add_elements`/element PATCH targets (verified live). The daemon keeps
-  the RAW render per message (`_working_renders`) because the live render
-  hides the steps while collapsed, and a per-message `asyncio.Lock`
+- **The live card's Thinking section is the native collapsible_panel — and
+  nothing may rebuild the card under it.** A panel's open state is
+  CLIENT-local: taps send no callback, and the server re-declares the card
+  on every whole PUT. Measured live 2026-12-12 on two diagnostic cards
+  (answer element PATCHed 30× per phrase + `add_elements` appends into an
+  open panel, several cycles): element PATCHes and appends do NOT disturb a
+  tapped-open panel; only a whole PUT does. So the live entity card renders
+  the native panel `expanded: False` (the user taps it open), streams the
+  answer into its own element and appends steps — and every mid-turn
+  whole-PUT trigger is removed: `build_entity_working_card`'s header title
+  is CONSTANT ("Working..."), not `_elapsed_title` (a header change can
+  only be a PUT), and the elapsed timer lives in the status element
+  (`entity_status_content(elapsed=…)`), which is patched in place.
+  Structural changes (an answered/pending question appearing) still PUT
+  and do reset the panel — accepted. The legacy transport keeps
+  `expanded: True`: it is PATCHed whole on every refresh and has no click
+  route, so open is the least-bad state. A per-message `asyncio.Lock`
   serialises every entity write so CardKit's strictly-increasing
-  `sequence` follows arrival order. `test_control_without_the_daemon_state_
-  a_tap_could_not_open_the_card` pins the failure mode (the tap lost with
-  no server state). The LEGACY transport keeps its panel `expanded: True`:
-  it is PATCHed whole the same way and has no button route, so open is the
-  least-bad state there.
+  `sequence` follows arrival order. An earlier design put a daemon-owned
+  `think_toggle` BUTTON on the live card; it was reverted because Lark
+  spins a loading indicator on every card-button click for the callback
+  RTT (no property disables it) — the user rejected the spinner and the
+  delay. Pinned by `test_the_entity_header_title_never_escalates`,
+  `test_the_elapsed_timer_never_costs_a_whole_put`,
+  `test_the_entity_card_renders_the_native_thinking_panel_collapsed` and
+  the permanent control `test_control_a_header_change_would_rebuild_the_card`.
 - Card V2 rich blocks come from the model's reply: `cards.rich_elements()`
   turns a ```` ```chart ```` fence (VChart spec) into a native `chart`
   component, ```` ```panel <colour> ```` into an `interactive_container`

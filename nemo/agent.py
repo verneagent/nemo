@@ -3010,19 +3010,6 @@ async def main_loop(
             continue
           _spawn_fork(fork_mgr.branch_action(action_str, reply.message_id))
           continue
-        if action_str == "think_toggle":
-          # The live working card's Thinking button. The open state is the
-          # channel's (a panel's own state cannot survive the answer
-          # stream); outside a turn there is no live working card and the
-          # channel ignores the click.
-          from .guests import is_authorized_sender
-          if operator_open_id and not is_authorized_sender(
-              reply.operator_id, operator_open_id, _member_roles):
-            log.info("Ignoring unauthorized thinking toggle by %s",
-                     reply.operator_id)
-            continue
-          await channel.toggle_thinking_panel(reply.message_id)
-          continue
         log.info("Ignoring card action outside turn: %s", reply.action_value)
         continue
 
@@ -4715,19 +4702,6 @@ async def main_loop(
             continue
           # Handle Stop button card action (check authorization)
           if msg.event_type == "card.action.trigger":
-            early_action = msg.action_value.get("action", "")
-            if early_action == "think_toggle":
-              # Handled BEFORE the stream-stop below: toggling Thinking must
-              # not cut the live reveal, and the rebuild carries the already
-              # streamed text (the channel keeps its per-card state).
-              from .guests import is_authorized_sender
-              if operator_open_id and not is_authorized_sender(
-                  msg.operator_id, operator_open_id, _member_roles):
-                log.info("Ignoring unauthorized in-turn thinking toggle by %s",
-                         msg.operator_id)
-                continue
-              await channel.toggle_thinking_panel(msg.message_id)
-              continue
             # §3.3 invariant 4: an open answer stream must be closed before
             # the interaction is handled, or the platform keeps animating the
             # old update while the user's Stop/picker click is processed.

@@ -316,12 +316,26 @@ def test_plan_status_and_append_in_one_refresh():
   assert plan["append"] == entity_timeline_children(steps)[1:]
 
 
-def test_plan_header_threshold_change_is_a_whole_put():
-  # The working title is threshold-based ("Working..." → "Working hard..."
-  # at 20s), so a header change is rare but structural: whole PUT.
+def test_plan_an_elapsed_tick_is_only_a_status_patch():
+  # The entity working card keeps a CONSTANT header title and puts the
+  # timer in the status element (a header change can only be expressed as
+  # a whole PUT, and a PUT resets the Thinking panel's client-local open
+  # state). Two elapsed values therefore differ by the status content ONLY.
   stored = _working(elapsed=10)
   incoming = _working(elapsed=25)
-  assert stored["header"] != incoming["header"]
+  assert stored["header"] == incoming["header"]
+  plan = plan_entity_update(stored, incoming)
+  assert plan["kind"] == "elements"
+  assert plan["status"] == "<font color='grey'>⏱ 25s</font>"
+
+
+def test_plan_header_change_is_a_whole_put():
+  # Whatever the reason — pinned so the constant-title rule above has a
+  # meaning: any header difference forces a whole PUT.
+  stored = _working()
+  incoming = _working()
+  incoming["header"] = {"title": {"tag": "plain_text", "content": "Done"},
+                        "template": "grey"}
   assert plan_entity_update(stored, incoming) == {
       "kind": "whole", "card": incoming}
 

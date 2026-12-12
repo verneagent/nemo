@@ -480,11 +480,21 @@ steer / 多段消息天然被覆盖，不需要 `query_seq`。
   `_drain_live_answer` 等在飞的 PATCH 落地；agent 事件串行处理，arm 之后不会
   有第二个实时 PATCH 并发。Done / 错误 / 空答案路径释放实时状态，防止迟到
   PATCH 落在终态卡上。
-- **折叠面板必须默认展开**。Lark 每次 PATCH 都在服务端重建整卡，而
-  `collapsible_panel.expanded` 是客户端本地状态：工作卡若声明 `expanded:false`，
-  每次实时 PATCH 都会把它弹回折叠，打字机期间根本点不开（2026-12-12
-  实测反馈）。因此工作卡（entity 与 legacy 两条 transport）声明
-  `expanded:true`，终态卡（done/error）保持折叠。
+- **折叠面板用原生组件，且回合中绝不整卡 PUT**。`collapsible_panel.expanded`
+  是客户端本地状态，点击无回调，只有服务端重建整卡（整卡 PUT）才会把它重置。
+  2026-12-12 用两张诊断卡实测：元素 PATCH（模拟打字机，每段 30 次）与
+  `add_elements`（向已展开的面板追加 10 次）都**不会**打断用户展开的面板；
+  只有整卡 PUT 会。因此工作卡（entity）渲染原生面板并声明 `expanded:false`
+  （用户点击展开），答案写进独立元素、步骤用 append 追加，同时消灭回合内的
+  整卡 PUT 触发点：header 标题固定 `"Working..."`（header 变化只能靠 PUT），
+  计时移到 status 元素（`entity_status_content(elapsed=…)`，元素 PATCH）。
+  结构性变化（answered/pending question 出现）仍走 PUT，会重置面板——接受。
+  legacy 工作卡保持 `expanded:true`：它每次刷新整卡 PATCH，且没有点击路由，
+  展开是唯一可读的声明。曾实现过 daemon 自管的 `think_toggle` 按钮方案，
+  因 Lark 每个按钮点击都转圈（等待回传 RTT，官方无关闭属性）被用户否决回退。
+  钉住：`test_the_entity_header_title_never_escalates`、
+  `test_the_elapsed_timer_never_costs_a_whole_put`、
+  `test_control_a_header_change_would_rebuild_the_card`。
 - 该阶段独立开关 `NEMO_CARDKIT_STREAM=0`；`NEMO_CARDKIT_PATCH_MS` 调合并窗口。
 
 **出口条件**

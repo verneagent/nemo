@@ -17,7 +17,6 @@ from nemo.cards import (
   _collapsible_thinking, _render_tool_lines,
   build_entity_working_card, entity_status_content, entity_step_element,
   entity_step_id, entity_timeline_children,
-  entity_thinking_toggle, entity_thinking_container, THINK_TOGGLE_ACTION,
   ANSWER_ELEMENT_ID, STATUS_ELEMENT_ID, TIMELINE_ELEMENT_ID,
   LARK_CARD_BYTE_LIMIT, TIMELINE_CHAR_BUDGET, MAX_CHARTS_PER_CARD,
   MAX_CARD_ELEMENTS,
@@ -2722,6 +2721,20 @@ def test_entity_status_content_blank_placeholder_when_all_empty():
   # placeholder (spike3 S01 creates with it, S04 patches it into content).
   assert entity_status_content() == " "
   assert entity_status_content(current_tool="") == " "
+  assert entity_status_content(elapsed=0) == " "
+
+
+def test_entity_status_content_carries_the_elapsed_time():
+  """The timer lives in the STATUS element, which is patched in place.
+
+  It cannot live in the header title (where the legacy card puts it): a
+  header change is the only way CardKit can change it, a header change is
+  a whole-card PUT, and a PUT rebuilds the card server-side — which resets
+  the Thinking panel's client-local open state under the user's finger.
+  """
+  assert entity_status_content(elapsed=75) == "<font color='grey'>⏱ 1m 15s</font>"
+  assert entity_status_content(current_tool="Bash", elapsed=5).endswith(
+    "`Bash`  \n<font color='grey'>⏱ 5s</font>")
 
 
 def test_entity_step_ids_are_positional():
@@ -2799,11 +2812,14 @@ def test_build_entity_working_card_structure():
     steps=[], current_tool="Bash", elapsed=25, chat_id="oc_1")
   assert card["schema"] == "2.0"
   assert card["header"]["template"] == "grey"
-  assert card["header"]["title"]["content"] == _elapsed_title(25)
+  # Constant title (a header change would be a whole PUT — see
+  # test_the_entity_header_title_never_escalates); the timer is in the
+  # status element instead.
+  assert card["header"]["title"]["content"] == "Working..."
   elements = card["body"]["elements"]
   assert [el.get("element_id") or el["tag"] for el in elements] == [
     STATUS_ELEMENT_ID, ANSWER_ELEMENT_ID, TIMELINE_ELEMENT_ID, "column_set"]
-  assert elements[0]["content"] == "`Bash`"
+  assert elements[0]["content"] == "`Bash`  \n<font color='grey'>⏱ 25s</font>"
   # Stage B target: blank placeholder until the final answer is streamed.
   assert elements[1]["content"] == " "
   # Empty steps → an empty timeline (verified acceptable at create, spike3).
@@ -2835,10 +2851,10 @@ def test_build_entity_working_card_carries_steps_and_questions():
     "action": "fork_stop:t1", "chat_id": "oc_1"}
 
 
-def test_entity_card_shares_header_and_stop_button_with_legacy():
+def test_entity_card_shares_the_stop_button_and_template_with_legacy():
   entity = build_entity_working_card(elapsed=5, chat_id="oc_1")
   legacy = build_turn_card("working", elapsed=5, chat_id="oc_1")
-  assert entity["header"] == legacy["header"]
+  assert entity["header"]["template"] == legacy["header"]["template"]
   e_stop = [el for el in entity["body"]["elements"]
             if el["tag"] == "column_set"][0]
   l_stop = [el for el in legacy["body"]["elements"]
@@ -2846,47 +2862,39 @@ def test_entity_card_shares_header_and_stop_button_with_legacy():
   assert e_stop == l_stop
 
 
-def test_the_entity_working_card_defers_the_thinking_state_to_the_daemon():
-  """Lark rebuilds the card server-side on every update, and a
-  collapsible_panel's open/closed state is CLIENT-LOCAL, so a live card
-  cannot keep a tap. The entity card therefore renders its panel CLOSED and
-  the channel swaps it for a daemon-owned toggle (``_apply_thinking_state``);
-  the legacy card — PATCHed whole, so it cannot keep a tap either way —
-  declares its panel open so it at least stays readable."""
+def test_the_entity_header_title_never_escalates():
+  """A header change is a whole-card PUT, and a PUT resets the Thinking
+  panel's client-local open state. The entity card therefore keeps a
+  constant title at every elapsed value; the LEGACY card (never updated
+  element-wise) keeps the escalating one."""
+  titles = {
+    build_entity_working_card(elapsed=e)["header"]["title"]["content"]
+    for e in (0, 5, 25, 65, 95, 125, 600)
+  }
+  assert titles == {"Working..."}
+  # Control: the legacy title really does change across those values — so a
+  # shared implementation would have escalated the entity card too.
+  assert len({_elapsed_title(e) for e in (0, 25, 65)}) == 3
+
+
+def test_the_entity_card_renders_the_native_thinking_panel_collapsed():
+  """The working card's Thinking section is the native collapsible_panel,
+  declared COLLAPSED by default (the user taps to open). Its client-local
+  state survives the ops this transport emits — element PATCHes and
+  appends — because nothing rebuilds the card mid-turn."""
   steps = [ThinkingStep("tool", "Read: a.py")]
 
   def _panel(card):
     return next(el for el in card["body"]["elements"]
                 if el.get("tag") == "collapsible_panel")
 
-  assert _panel(build_entity_working_card(steps=steps))["expanded"] is False
+  live = _panel(build_entity_working_card(steps=steps))
+  done = _panel(build_turn_card("done", body="answer", steps=steps))
+  assert live["element_id"] == TIMELINE_ELEMENT_ID
+  assert live["expanded"] is False
+  assert done["expanded"] is False
+  assert [el["element_id"] for el in live["elements"]] == ["step_0"]
+  # The legacy working card must declare its panel OPEN: it is PATCHed
+  # whole on every refresh (no client state can survive that), so open is
+  # the only readable declaration there.
   assert _panel(build_turn_card("working", steps=steps))["expanded"] is True
-  assert _panel(build_turn_card(
-    "done", body="answer", steps=steps))["expanded"] is False
-  assert _panel(build_turn_card(
-    "error", body="boom", steps=steps))["expanded"] is False
-
-
-def test_the_thinking_toggle_block_is_collapsed_by_default_and_stable():
-  """The collapsed render declares an empty container and a constant label,
-  so a step arriving while collapsed changes NOTHING on the card (zero
-  writes) and cannot disturb the user's state."""
-  closed = entity_thinking_toggle(open_=False)
-  assert closed["value"]["action"] == THINK_TOGGLE_ACTION
-  assert closed["text"]["content"].startswith("▸")
-
-  opened = entity_thinking_toggle(open_=True)
-  assert opened["text"]["content"].startswith("▾")
-  assert closed["text"] == dict(opened["text"],
-                                content=closed["text"]["content"])
-  # No count in the label: a count would change on every appended step and
-  # turn each one into a whole-card PUT.
-  assert closed["text"]["content"] == "▸ Thinking"
-  assert opened["text"]["content"] == "▾ Thinking"
-
-  steps = [{"tag": "markdown", "element_id": "step_0", "content": "x"}]
-  assert entity_thinking_container(steps, open_=False)["elements"] == []
-  open_container = entity_thinking_container(steps, open_=True)
-  assert open_container["tag"] == "interactive_container"
-  assert open_container["element_id"] == TIMELINE_ELEMENT_ID
-  assert open_container["elements"] == steps

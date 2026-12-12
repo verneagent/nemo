@@ -1853,9 +1853,12 @@ def _working_elements(
 #   timeline a collapsible_panel whose children are APPENDED per step
 #            (never rewritten), so growth costs one append op.
 #
-# Everything else (elapsed title, answered/pending questions, stop button)
-# is structural: when it changes, the card is rebuilt wholesale
-# (build_entity_working_card → PUT). The DONE card always goes through the
+# Everything else (answered/pending questions, stop button) is structural:
+# when it changes, the card is rebuilt wholesale (build_entity_working_card
+# → PUT). The header title is deliberately CONSTANT here, unlike the legacy
+# card's escalating one: a header change is a whole-card PUT, and a PUT
+# resets the collapsible_panel's client-local open state — see
+# build_entity_working_card. The DONE card always goes through the
 # canonical build_turn_card, so the FINAL card is byte-identical to the
 # legacy transport's regardless of how the working phase was rendered.
 #
@@ -1869,64 +1872,6 @@ TIMELINE_ELEMENT_ID = "timeline"
 #: streams the final text into it. A whole PUT (Done) replaces the card, so
 #: the element only lives on the working-phase render.
 ANSWER_ELEMENT_ID = "answer"
-#: The live working card's Thinking row. A collapsible_panel's open state
-#: is CLIENT-local: Lark rebuilds the card on every update (the answer
-#: stream writes several times a second), so whatever the user tapped is
-#: reset to the declared value on the next frame. A button click reaches
-#: the daemon instead, which owns the state and re-renders — see
-#: ``LarkChannel.toggle_thinking_panel``.
-THINK_TOGGLE_ACTION = "think_toggle"
-THINK_TOGGLE_ELEMENT_ID = "think_toggle"
-
-
-def entity_thinking_toggle(*, open_: bool) -> JsonObject:
-  """The live working card's Thinking toggle row (daemon-owned state).
-
-  The Done card keeps the native collapsible_panel (it is never updated,
-  so the client state survives); a live card cannot, because every answer
-  PATCH rebuilds it.
-
-  The label carries NO step count, on purpose: it is part of the render
-  diff, and a changing label would turn every appended step into a whole
-  PUT. Constant, a collapsed card renders identically when a step arrives
-  (the steps are not in the render either), so a progress refresh is a
-  zero-op — exactly the pre-Stage-C behaviour — and an open card appends
-  its steps with one ``add_elements``.
-  """
-  mark = "▾" if open_ else "▸"
-  return {
-    "tag": "button",
-    "element_id": THINK_TOGGLE_ELEMENT_ID,
-    "text": {"tag": "plain_text", "content": f"{mark} Thinking"},
-    # A full-width, left-aligned small button reads as a panel row rather
-    # than a floating button — as close to the native collapsible header as
-    # a click-routable control gets.
-    "type": "default",
-    "size": "small",
-    "width": "fill",
-    "text_align": "left",
-    "value": {"action": THINK_TOGGLE_ACTION},
-  }
-
-
-def entity_thinking_container(
-  children: list[JsonObject], *, open_: bool,
-) -> JsonObject:
-  """The container the live card's steps live in (``TIMELINE_ELEMENT_ID``).
-
-  A plain ``interactive_container``, NOT a collapsible_panel: the panel's
-  native header is required by Lark (10002 without one) and its open state
-  is client-local, so tapping it would only be undone by the next update.
-  With a plain container the button is the ONLY toggle and the open state
-  is the children list the daemon declares: appends keep working (verified
-  live: ``add_elements`` targeting an ``interactive_container`` succeeds),
-  and a collapsed card simply declares no children.
-  """
-  return {
-    "tag": "interactive_container",
-    "element_id": TIMELINE_ELEMENT_ID,
-    "elements": children if open_ else [],
-  }
 
 
 def entity_step_id(index: int) -> str:
@@ -1940,6 +1885,7 @@ def entity_status_content(
   rate_limit_notice: str = "",
   compact_notice: str = "",
   current_tool: str = "",
+  elapsed: int = 0,
 ) -> str:
   """The consolidated status block: banners + current tool in one element.
 
@@ -1948,11 +1894,16 @@ def entity_status_content(
   is the unit of patch — N banners would cost N ops per refresh, this
   costs one. Lines join with "  \\n" (Lark markdown hard break) in the
   legacy order: blue status, orange rate-limit, grey compact, then the
-  backticked current tool.
+  backticked current tool, then the grey elapsed time.
 
-  All four empty → ``" "``: Lark rejects a markdown element with empty
-  content, and a single space is the verified blank placeholder (spike3
-  S01 creates with it, S04 patches it into real content).
+  ``elapsed`` is here rather than in the header title (where the legacy
+  card puts it): the header can only be changed by a whole-card PUT, which
+  resets the Thinking panel's client-local open state. A status patch does
+  not.
+
+  All five empty/zero → ``" "``: Lark rejects a markdown element with
+  empty content, and a single space is the verified blank placeholder
+  (spike3 S01 creates with it, S04 patches it into real content).
   """
   lines: list[str] = []
   if status_notice:
@@ -1963,6 +1914,8 @@ def entity_status_content(
     lines.append(f"<font color='grey'>{compact_notice}</font>")
   if current_tool:
     lines.append(f"`{current_tool}`")
+  if elapsed > 0:
+    lines.append(f"<font color='grey'>⏱ {_elapsed_text(elapsed)}</font>")
   if not lines:
     return " "
   return "  \n".join(lines)
@@ -2037,16 +1990,25 @@ def build_entity_working_card(
 
   Used both for the initial CREATE (``steps`` empty → empty timeline and
   blank status, both verified acceptable by Lark) and for whole-card PUTs
-  when a structural change (elapsed title, answered/pending questions)
-  forces a rebuild — a PUT carries the current steps as the panel's
-  children, and the entity keeps their ids (Phase 0 Q2: PUT preserves
-  element_id + sequence).
+  when a structural change (answered/pending questions) forces a rebuild —
+  a PUT carries the current steps as the panel's children, and the entity
+  keeps their ids (Phase 0 Q2: PUT preserves element_id + sequence).
 
-  Phase mirror of ``build_turn_card(phase="working")``: same header
-  (elapsed title, grey), same stop button, same answered/pending
-  renderers. The timeline header carries NO group count (legacy shows
-  "Thinking (N)"): the header cannot change on an append without an extra
-  op per group boundary, and the Done card shows the canonical count.
+  Phase mirror of ``build_turn_card(phase="working")``: same stop button,
+  same answered/pending renderers. Two deliberate differences:
+
+  * The header title is CONSTANT ("Working..."), not the legacy escalating
+    ``_elapsed_title``. A header change is a whole-card PUT (CardKit can
+    only rewrite elements), and a PUT rebuilds the card server-side, which
+    resets the Thinking panel's CLIENT-local open state — the user's tap
+    would be undone by Lark itself. The elapsed time lives in the status
+    element instead, which is patched in place and never disturbs the
+    panel. Pinned by
+    ``test_the_entity_header_title_never_escalates``.
+  * The timeline header carries NO group count (legacy shows
+    "Thinking (N)"): the header cannot change on an append without an
+    extra op per group boundary, and the Done card shows the canonical
+    count.
   """
   steps = steps or []
   answered_questions = answered_questions or []
@@ -2058,6 +2020,7 @@ def build_entity_working_card(
       rate_limit_notice=rate_limit_notice,
       compact_notice=compact_notice,
       current_tool=current_tool,
+      elapsed=elapsed,
     ),
   }, {
     # Stage B target. Kept blank while working (the verified " " blank
@@ -2073,14 +2036,15 @@ def build_entity_working_card(
   if pending_question is not None and pending_question.questions:
     elements.extend(_pending_question_elements(pending_question, chat_id))
   elements.append({
+    # The NATIVE collapsible_panel, exactly as the Done card renders it.
+    # Its open state is client-local, so it survives only as long as the
+    # card is not rebuilt wholesale: element PATCHes (status, the streamed
+    # answer) and ``add_elements`` appends leave it alone (measured live
+    # 2026-12-12 with two diagnostic cards), which is why the header title
+    # above must never change and why the answer streams into its own
+    # element. Declared COLLAPSED by default: the user's tap opens it.
     "tag": "collapsible_panel",
     "element_id": TIMELINE_ELEMENT_ID,
-    # The RAW render. A live card never shows this panel: Lark rebuilds
-    # the card on every update and the panel's open state is client-local,
-    # so the user's tap cannot survive the answer stream. LarkChannel
-    # replaces it with a daemon-owned toggle button
-    # (``_apply_thinking_state``) before the card is written; the Done card
-    # keeps this native panel and is never updated, so there it works.
     "expanded": False,
     "header": {"title": {"tag": "plain_text", "content": "Thinking"}},
     "vertical_spacing": "4px",
@@ -2090,7 +2054,9 @@ def build_entity_working_card(
   return {
     "schema": "2.0",
     "header": {
-      "title": {"tag": "plain_text", "content": _elapsed_title(elapsed)},
+      # Constant on purpose — see the docstring: a header change is a whole
+      # PUT and would collapse the panel under the user's finger.
+      "title": {"tag": "plain_text", "content": "Working..."},
       "template": "grey",
     },
     "body": {"direction": "vertical", "elements": elements},
