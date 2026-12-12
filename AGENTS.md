@@ -128,10 +128,17 @@ Lark-connected coding agent daemon. Repo focus:
   read endpoints for cards/elements are 404, and a header change is a
   whole PUT). Disarming is structural, not remembered: the channel marks
   a card finished when it serves a `force=True` write (the final-card
-  marker) or replaces it after a degradation, and refuses later ticks —
-  pinned by `test_the_elapsed_clock_patches_only_the_status_element`,
+  marker) or replaces it after a degradation, and later ticks SKIP it —
+  skip, not stop: a rollover freezes the old part with `force=True` in
+  the MIDDLE of a turn, so "final card" must never end the clock (the
+  agent's cancel at the turn's end does). A live card with no status
+  element (an interrupt card) has nothing to paint and ends it —
+  patching a missing element is a business error, and an unclassified one
+  degrades a healthy entity — pinned by
+  `test_the_elapsed_clock_patches_only_the_status_element`,
+  `test_the_clock_skips_a_card_without_a_status_element`,
   `test_the_clock_skips_a_status_it_already_painted`,
-  `test_the_clock_ends_when_the_turn_card_is_final`,
+  `test_the_clock_never_repaints_a_final_card`,
   `test_the_clock_ignores_a_legacy_card`, the agent-side
   `test_the_elapsed_clock_ticks_through_a_silent_turn` and the permanent
   controls `test_control_without_the_finished_marker_a_late_tick_repaints_the_card`

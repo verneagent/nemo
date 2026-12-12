@@ -785,7 +785,17 @@ class LarkChannel(Channel):
     while len(registry) > _CARDKIT_REGISTRY_KEEP:
       # Oldest-first eviction: a live card is always the newest registration
       # (rollover freezes the old part and sends the new one after it).
-      registry.pop(next(iter(registry)))
+      evicted = next(iter(registry))
+      registry.pop(evicted)
+      # An evicted entity can never be written again (every writer treats it
+      # as unknown-to-this-process), so its write lock is dead weight — drop
+      # it or a long-lived daemon accumulates one asyncio.Lock per turn card
+      # for the whole process lifetime. An op that is still in flight holds
+      # its own reference and finishes correctly; no new writer can reach an
+      # evicted message's lock.
+      locks = self.__dict__.get("_entity_write_locks")
+      if isinstance(locks, dict):
+        locks.pop(evicted, None)
 
   def cardkit_entity_ready(self, chat_id: str = "") -> bool:
     """Whether turn cards may run as CardKit entities in this chat.
@@ -858,7 +868,14 @@ class LarkChannel(Channel):
     constant precisely so no whole PUT is emitted mid-turn.
     """
     if not ref.card_id:
-      return await super().update_turn_card(ref, card, force=force)
+      # Legacy transport. Strip CardKit's element ids exactly like the
+      # legacy SEND path does: the card may have been BUILT for the entity
+      # transport (the capability probe said yes) while the send fell back
+      # to legacy, and the legacy endpoint's tolerance for ``element_id``
+      # was never verified — a rejected PATCH would silently swallow every
+      # working-card refresh for the rest of the turn.
+      return await super().update_turn_card(
+        ref, _strip_element_ids(card), force=force)
     return await self._apply_entity_update(ref, card, force=force)
 
   async def _apply_entity_update(
@@ -990,23 +1007,26 @@ class LarkChannel(Channel):
   async def tick_entity_clock(self, ref: CardRef, content: str) -> bool:
     """Patch ONLY the working card's status element (the ⏱ clock).
 
-    Returns False when the clock should stop: the card is not an entity card
-    this process can write, or it has already received its final write. True
-    keeps the clock ticking; a card that does not exist YET (the first
-    progress event has not created it) is a keep-ticking True.
+    Returns False only when the clock must STOP for good: the card is not an
+    entity card this process can write, or a live card has no status element
+    to paint (an interrupt card). A FINAL card returns True without writing:
+    "skip this one", not "the turn is over" — a rollover freezes the old part
+    with force=True mid-turn, and the clock must move on to the next part
+    rather than freeze there for the rest of the turn. The clock's real stop
+    is the agent cancelling the task at the turn's end.
 
     Deliberately narrow — it never builds a card, never plans, and never
     replaces one. The elapsed line is cosmetic, so it must be incapable of
     the two things a stray tick could do to a finished card: PUT it back to
     "Working..." or degrade its entity. A status element that is gone (the
-    Done card has no status element) or an unusable entity simply ends the
-    clock.
+    Done card, the frozen rollover part, an interrupt card — none of them
+    has one) is skipped, never patched.
     """
     message_id = ref.message_id
     if not message_id or not ref.card_id:
       return False  # legacy card: the ⏱ lives in its header, not an element
     if message_id in self._finished_entities:
-      return False
+      return True  # final card: never repaint it, but the turn may go on
     entry = self._cardkit_entities.get(message_id)
     if entry is None:
       return True  # not created yet (or rotated) — nothing to paint
@@ -1014,11 +1034,18 @@ class LarkChannel(Channel):
       return True  # identical to the last render; no op, no sequence
     async with self._entity_write_lock(message_id):
       if message_id in self._finished_entities:
-        return False
+        return True  # finalized while this tick waited: skip it
       entry = self._cardkit_entities.get(message_id)
       if entry is None:
         return True
       entity, stored = entry
+      if _entity_status_text(stored) is None:
+        # This render has no status element at all — an interrupt card
+        # (``build_turn_card("stopping")``, which the entity transport can
+        # carry) or a Done card. Patching a missing element is a business
+        # error, and an unclassified one DEGRADES a healthy entity — which
+        # would replace the card with a duplicate. End the clock instead.
+        return False
       if content == _entity_status_text(stored):
         return True
       try:
@@ -1076,6 +1103,11 @@ class LarkChannel(Channel):
     armed here, and ``stream_turn_answer`` drains it before the Done PUT.
     """
     if not ref.message_id or not ref.card_id or not text:
+      return
+    if not preflight.cardkit_stream_enabled(self.chat_id):
+      # The NEMO_CARDKIT_STREAM=0 kill switch owns BOTH halves of the
+      # reveal: with it off the answer must not be repainted per delta
+      # either, or the switch silently does nothing.
       return
     entry = self._cardkit_entities.get(ref.message_id)
     if entry is None:
@@ -1236,7 +1268,20 @@ class LarkChannel(Channel):
     if state is None or state.task is None:
       return
     if not state.task.done():
-      state.task.cancel()
+      # Wait out the one op in flight — do NOT cancel it. ``patch_element``
+      # allocates the sequence BEFORE the HTTP call, and a cancelled task
+      # would release the entity write lock while the worker thread is still
+      # sending: the next writer could then be reordered ahead of it, Lark
+      # answers 300317 and a healthy card is degraded (replaced). The task
+      # never raises and a click already drains it via _drain_live_answer, so
+      # awaiting costs at most the one PATCH the interaction was waiting on.
+      try:
+        await state.task
+      except asyncio.CancelledError:
+        raise
+      except Exception as e:  # noqa: BLE001 - reported, never fatal
+        log.warning("live answer stop drained a failed patch (%s: %s)",
+                    type(e).__name__, e)
 
   @staticmethod
   def _cardkit_set_answer_snapshot(card: JsonObject, text: str) -> None:

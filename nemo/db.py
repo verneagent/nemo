@@ -388,13 +388,15 @@ class Database:
     ``card_id`` is the CardKit entity id when the card was sent through
     the entity transport; None (stored as NULL) means the legacy message
     transport. The explicit NULL — not an empty string — keeps "legacy"
-    distinguishable from a card id in the getter.
+    distinguishable from a card id in the getter, so a falsy value (a
+    legacy ``CardRef`` carries ``card_id=""``) is normalised to NULL here
+    rather than trusting every call site to remember.
     """
     self._conn.execute(
       """INSERT OR REPLACE INTO working_state
            (session_id, message_id, card_id, created_at)
          VALUES (?, ?, ?, ?)""",
-      (session_id, message_id, card_id, time.time()),
+      (session_id, message_id, card_id or None, time.time()),
     )
     self._conn.commit()
 

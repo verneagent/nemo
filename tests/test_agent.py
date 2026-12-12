@@ -38,6 +38,7 @@ from nemo.agent import (
   MAX_IDLE_AUTO_TURNS,
   main_loop,
 )
+from nemo import cards
 from nemo.channel import CardRef, Channel, IncomingMessage
 from nemo.turn import (
   AnswerDeltaEvent, AnswerEvent, BackgroundTaskDoneEvent,
@@ -1081,7 +1082,7 @@ class _SilentAgent(_FakeAgent):
     return 0.0, {"input_tokens": 1}
 
 
-def _run_clock_turn(tmp_path, channel) -> None:
+def _run_clock_turn(tmp_path, channel, agent=None) -> None:
   with mock.patch("nemo.agent.load_credentials", return_value={
     "app_id": "app_id",
     "app_secret": "app_secret",
@@ -1089,7 +1090,8 @@ def _run_clock_turn(tmp_path, channel) -> None:
   }), \
        mock.patch("nemo.agent.Database", _FakeDB), \
        mock.patch("nemo.agent.LarkChannel", return_value=channel), \
-       mock.patch("nemo.agent.build_coding_agent", return_value=_SilentAgent()), \
+       mock.patch("nemo.agent.build_coding_agent",
+                  return_value=agent or _SilentAgent()), \
        mock.patch("nemo.agent.CARDKIT_CLOCK_INTERVAL", 0.05), \
        mock.patch("nemo.group_config.load_config", return_value={}), \
        mock.patch("nemo.config.load_relay_config", return_value=("", "")), \
@@ -1129,6 +1131,147 @@ def test_control_without_the_clock_a_silent_turn_produces_no_repaint(tmp_path):
 
   assert channel.working_updates >= 1
   assert channel.ticks == []
+
+
+class _RolloverChannel(_ClockChannel):
+  """Emulates the REAL channel's rollover contract: a ``force=True`` write
+  FINISHES that card (later ticks skip it, never repaint), and
+  ``send_turn_card`` hands out a NEW ref. The agent must therefore re-read
+  the live ref instead of ticking the frozen card forever."""
+
+  def __init__(self):
+    super().__init__()
+    self.sends = 0
+    self.finished: set[str] = set()
+    self.ticks_by_ref: list[tuple[str, str]] = []
+
+  async def send_turn_card(self, _chat_id, _card):
+    self.sends += 1
+    return CardRef(message_id=f"om_card{self.sends}",
+                   card_id=f"card_{self.sends}")
+
+  async def update_turn_card(self, ref, card, *, force=False):
+    if force:
+      self.finished.add(ref.message_id)
+    return await super().update_turn_card(ref, card, force=force)
+
+  async def tick_entity_clock(self, ref, content):
+    if ref.message_id in self.finished:
+      return True  # the real channel: a final card is skipped, not stopped
+    self.ticks_by_ref.append((ref.message_id, content))
+    return True
+
+
+class _RolloverAgent(_FakeAgent):
+  """Two steps with a silent stretch on either side: the SECOND step crosses
+  the rollover threshold, so the working card is frozen and reissued."""
+  async def run_turn(self, _prompt, on_event):
+    def _first():
+      on_event(ProgressEvent(kind="tool", summary="Read: a.py", first=True))
+
+    def _second():
+      on_event(ProgressEvent(kind="tool", summary="Read: b.py"))
+
+    def _rest():
+      on_event(AnswerEvent("done"))
+      on_event(DoneEvent(cost=0.0, usage={"input_tokens": 1}))
+
+    await asyncio.to_thread(_first)
+    await asyncio.sleep(1.0)
+    await asyncio.to_thread(_second)
+    await asyncio.sleep(1.0)
+    await asyncio.to_thread(_rest)
+    return 0.0, {"input_tokens": 1}
+
+
+def test_the_clock_survives_a_rollover(tmp_path):
+  """A mid-turn rollover freezes part 1 with ``force=True`` — the same write
+  shape as a final card. The clock must NOT treat that as "turn over" and
+  stop: it has to keep ticking, on the NEW part. Making a finished card end
+  the clock froze the ⏱ line for the rest of every rolled-over turn."""
+  channel = _RolloverChannel()
+  renders = {"n": 0}
+
+  def _roll_over_on_the_second_render(_card, _limit):
+    # Roll over exactly ONCE (on the render that holds both steps). An
+    # always-True stub would roll again on the answer step, turning the
+    # answer itself into yet another part.
+    renders["n"] += 1
+    return renders["n"] == 2
+
+  with mock.patch("nemo.agent.cards.card_exceeds_rollover",
+                  side_effect=_roll_over_on_the_second_render):
+    _run_clock_turn(tmp_path, channel, agent=_RolloverAgent())
+
+  assert channel.sends == 2  # the rollover really happened
+  refs = [ref for ref, _ in channel.ticks_by_ref]
+  assert "om_card1" in refs  # ticks before the rollover
+  assert "om_card2" in refs  # and after it — the clock did not die
+  # The frozen first part is never repainted; the new one carries the clock.
+  assert refs.count("om_card2") >= 3
+
+
+class _ToolThenThinkingAgent(_FakeAgent):
+  """One tool step, then the turn moves on to thinking (no tool)."""
+  async def run_turn(self, _prompt, on_event):
+    def _tool():
+      on_event(ProgressEvent(kind="tool", summary="Bash: ls", first=True))
+
+    def _thinking():
+      on_event(ProgressEvent(kind="thinking", summary="pondering"))
+
+    def _rest():
+      on_event(AnswerEvent("done"))
+      on_event(DoneEvent(cost=0.0, usage={"input_tokens": 1}))
+
+    await asyncio.to_thread(_tool)
+    await asyncio.sleep(0.8)
+    await asyncio.to_thread(_thinking)
+    await asyncio.sleep(0.8)
+    await asyncio.to_thread(_rest)
+    return 0.0, {"input_tokens": 1}
+
+
+def test_the_status_banner_tracks_the_current_activity(tmp_path):
+  """The clock repaints the status line every second, so it must be handed
+  the CURRENT activity: once a thinking step arrives, the last tool is over
+  and the banner must stop naming it — otherwise the tool line reappears a
+  second after the event that removed it."""
+  passed: list[str | None] = []
+  orig = cards.entity_status_content
+
+  def _record(**kwargs):
+    passed.append(kwargs.get("current_tool"))
+    return orig(**kwargs)
+
+  channel = _ClockChannel()
+  with mock.patch("nemo.agent.cards.entity_status_content", _record):
+    _run_clock_turn(tmp_path, channel, agent=_ToolThenThinkingAgent())
+
+  assert "Bash: ls" in passed  # the banner did name the running tool
+  assert not passed[-1]  # and cleared it once the turn moved on
+
+
+def test_control_a_sticky_tool_keeps_the_banner_after_the_turn_moves_on(tmp_path):
+  """Permanent control: emulate the OLD behaviour (every repaint reused the
+  last tool the turn ever saw) at the one point the agent feeds the status
+  builder, and the banner never clears — the flicker/stale line this fix
+  removes."""
+  orig = cards.entity_status_content
+  sticky: dict[str, str] = {}
+
+  def _sticky(**kwargs):
+    if kwargs.get("current_tool"):
+      sticky["last"] = kwargs["current_tool"]
+    kwargs["current_tool"] = sticky.get("last") or ""
+    return orig(**kwargs)
+
+  channel = _ClockChannel()
+  with mock.patch("nemo.agent.cards.entity_status_content", _sticky):
+    _run_clock_turn(tmp_path, channel, agent=_ToolThenThinkingAgent())
+
+  assert sticky.get("last") == "Bash: ls"
+  assert "`Bash: ls`" in channel.ticks[-1]
 
 
 def test_control_without_the_reset_the_preview_is_glued(tmp_path):

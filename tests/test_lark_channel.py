@@ -1358,17 +1358,54 @@ def test_the_clock_skips_a_status_it_already_painted():
   entity.patch_element.assert_not_called()
 
 
-def test_the_clock_ends_when_the_turn_card_is_final():
+def test_the_clock_never_repaints_a_final_card():
+  """A finished card is SKIPPED, not a stop: a rollover freezes the old part
+  with force=True in the MIDDLE of a turn, and the clock must move on to the
+  next part instead of freezing there for the rest of the turn.
+
+  The frozen part is working-SHAPED: it still carries a status element, so
+  the no-status-element guard cannot be what saves it here — only the
+  final-write marker can."""
   ch = _entity_channel()
   ref, entity = _register_entity_card(ch, _work_card(elapsed=3))
-  done = build_turn_card("done", body="answer", elapsed=4)
+  frozen = _work_card(elapsed=4)
 
-  asyncio.run(ch.update_turn_card(ref, done, force=True))
+  asyncio.run(ch.update_turn_card(ref, frozen, force=True))
+  entity.patch_element.reset_mock()
+
+  assert asyncio.run(
+    ch.tick_entity_clock(ref, "<font color='grey'>⏱ 9s</font>")) is True
+  entity.patch_element.assert_not_called()
+
+
+def test_the_clock_skips_a_card_without_a_status_element():
+  """An interrupt card (``build_turn_card("stopping")``) can travel as an
+  entity but has no status element; patching a missing element is a business
+  error, and an unclassified one DEGRADES a healthy entity — which replaces
+  the card with a duplicate."""
+  ch = _entity_channel()
+  stopping = build_turn_card("stopping", elapsed=3)
+  ref, entity = _register_entity_card(ch, stopping)
   entity.patch_element.reset_mock()
 
   assert asyncio.run(
     ch.tick_entity_clock(ref, "<font color='grey'>⏱ 9s</font>")) is False
   entity.patch_element.assert_not_called()
+
+
+def test_control_without_the_status_guard_a_tick_patches_a_missing_element():
+  """Permanent control: with the status lookup patched to 'found', the same
+  tick goes straight at the missing element — the degrade path."""
+  ch = _entity_channel()
+  stopping = build_turn_card("stopping", elapsed=3)
+  ref, entity = _register_entity_card(ch, stopping)
+  entity.patch_element.reset_mock()
+
+  with mock.patch("nemo.lark_channel._entity_status_text", return_value=""):
+    assert asyncio.run(
+      ch.tick_entity_clock(ref, "<font color='grey'>⏱ 9s</font>")) is True
+  entity.patch_element.assert_called_once_with(
+    "status", {"content": "<font color='grey'>⏱ 9s</font>"})
 
 
 def test_the_clock_ignores_a_legacy_card():
@@ -1380,14 +1417,19 @@ def test_the_clock_ignores_a_legacy_card():
 
 def test_control_without_the_finished_marker_a_late_tick_repaints_the_card():
   """Permanent control: drop the final-write marker and the same late tick
-  lands on the finished card — the exact resurrection the marker prevents."""
+  lands on the frozen part — the exact resurrection the marker prevents.
+
+  A Done card would prove nothing: it has no status element, so the
+  no-status-element guard stops that tick all by itself. A frozen ROLLOVER
+  part (working-shaped, status element intact) is the case ONLY the marker
+  covers."""
   ch = _entity_channel()
   ref, entity = _register_entity_card(ch, _work_card(elapsed=3))
-  done = build_turn_card("done", body="answer", elapsed=4)
+  frozen = _work_card(elapsed=4)
   # Patch the marker out of the FINAL WRITE (that is where the fix lives);
   # patching it off the tick would prove nothing.
   with mock.patch.object(ch, "_mark_entity_finished"):
-    asyncio.run(ch.update_turn_card(ref, done, force=True))
+    asyncio.run(ch.update_turn_card(ref, frozen, force=True))
   entity.patch_element.reset_mock()
 
   ok = asyncio.run(
@@ -1429,6 +1471,42 @@ def test_update_turn_card_legacy_ref_uses_the_legacy_paths():
     asyncio.run(ch.update_turn_card(ref, card, force=True))
   progress.assert_called_once_with("om_plain", card)
   update.assert_called_once_with("om_plain", card)
+
+
+def test_a_legacy_turn_card_update_strips_element_ids():
+  """A card BUILT for the entity transport can end up on a legacy ref (the
+  entity send fell back). The legacy PATCH must get it stripped exactly like
+  the legacy SEND path does — the endpoint's tolerance for ``element_id`` was
+  never verified, and a rejection would silently kill every refresh."""
+  ch = _entity_channel()
+  ref = CardRef(message_id="om_plain")
+  entity_card = _work_card(current_tool="Read")
+  with mock.patch.object(
+        LarkChannel, "update_progress_card",
+        new=mock.AsyncMock(return_value="om_plain")) as progress:
+    asyncio.run(ch.update_turn_card(ref, entity_card))
+
+  sent = progress.call_args[0][1]
+  assert "element_id" not in json.dumps(sent)
+  assert sent["header"]["title"]["content"] == "Working..."
+  # The caller's render is untouched (the strip is a copy).
+  assert any("element_id" in el for el in entity_card["body"]["elements"])
+
+
+def test_control_without_the_strip_a_legacy_patch_carries_element_ids():
+  """Permanent control: patch the strip out and the same PATCH carries
+  CardKit's element ids — the unverified payload the fix removes."""
+  ch = _entity_channel()
+  ref = CardRef(message_id="om_plain")
+  entity_card = _work_card(current_tool="Read")
+  with mock.patch.object(
+        LarkChannel, "update_progress_card",
+        new=mock.AsyncMock(return_value="om_plain")) as progress, \
+       mock.patch("nemo.lark_channel._strip_element_ids",
+                  side_effect=lambda c: c):
+    asyncio.run(ch.update_turn_card(ref, entity_card))
+
+  assert "element_id" in json.dumps(progress.call_args[0][1])
 
 
 def test_update_turn_card_patches_only_the_status_element():
@@ -1897,26 +1975,85 @@ def test_stream_turn_answer_drains_a_pending_live_patch_first():
   assert ch._live_answers == {}
 
 
-def test_stop_turn_answer_stream_cancels_the_live_reveal():
+def test_stop_turn_answer_stream_waits_out_the_write():
+  """Stopping the reveal must NOT cancel a PATCH in flight.
+
+  The op's sequence is already allocated and the worker runs in a thread that
+  a cancelled task cannot stop — cancelling would release the entity write
+  lock while the write is still travelling, and the next writer could be
+  reordered ahead of it (300317 → a healthy card degraded and replaced).
+  """
   ch = _entity_channel()
   ref, entity = _register_entity_card(ch, _work_card())
   entity.reset_mock()
   p1, p2, p3 = _stage_c_patches()
-  with p1, p2, p3, mock.patch("nemo.lark_channel.time.monotonic",
-                              return_value=1000.0):
+  # NOTE: never freeze nemo.lark_channel.time.monotonic here — the event
+  # loop's own clock is the same module attribute, so `asyncio.sleep` below
+  # stops expiring and the test hangs instead of failing. The pacing floor
+  # is irrelevant to this test: ``state.last_patch`` starts at 0.0, so the
+  # real monotonic value clears it immediately.
+  with p1, p2, p3:
     async def scenario() -> None:
-      async def _blocked_worker(state) -> None:
-        await asyncio.Event().wait()
-      with mock.patch.object(ch, "_flush_live_answer", new=_blocked_worker):
+      released = asyncio.Event()
+
+      async def _in_flight_worker(state) -> None:
+        await released.wait()
+
+      with mock.patch.object(ch, "_flush_live_answer", new=_in_flight_worker):
         await ch.live_turn_answer(ref, "typing")
         state = ch._live_answers[ref.message_id]
         assert state.task is not None and not state.task.done()
-        await ch.stop_turn_answer_stream(ref)
-        with pytest.raises(asyncio.CancelledError):
-          await state.task
+        # The stop waits for the write instead of killing it.
+        stopper = asyncio.create_task(ch.stop_turn_answer_stream(ref))
+        await asyncio.sleep(0.01)
+        assert not stopper.done()
+        released.set()
+        await stopper
+        assert state.task.done() and not state.task.cancelled()
     asyncio.run(scenario())
   assert entity.method_calls == []  # no platform stream to close
   assert ch._live_answers == {}
+
+
+def test_control_cancelling_mid_write_releases_the_lock_early():
+  """Permanent control: cancel a worker that holds the entity lock and a
+  second writer walks straight in while the "thread" is still writing — the
+  ordering violation the await prevents."""
+  ch = _entity_channel()
+  ref, entity = _register_entity_card(ch, _work_card())
+  entered = asyncio.Event()
+
+  async def scenario() -> None:
+    async def _holder() -> None:
+      async with ch._entity_write_lock(ref.message_id):
+        entered.set()
+        await asyncio.Event().wait()
+
+    task = asyncio.create_task(_holder())
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+      await task
+    # The cancelled holder is gone — yet its write would still be in flight.
+    assert not ch._entity_write_lock(ref.message_id).locked()
+
+  asyncio.run(scenario())
+
+
+def test_live_turn_answer_honours_the_stage_c_kill_switch():
+  """NEMO_CARDKIT_STREAM=0 must silence BOTH halves of the reveal — the live
+  per-delta PATCH and the final pre-write — or the switch does nothing."""
+  ch = _entity_channel()
+  ref, entity = _register_entity_card(ch, _work_card())
+  entity.reset_mock()
+  p1, p2, p3 = _stage_c_patches()
+  gated = mock.patch("nemo.lark_channel.preflight.cardkit_stream_enabled",
+                     return_value=False)
+  with p1, p2, p3, gated, mock.patch(
+      "nemo.lark_channel.time.monotonic", return_value=1000.0):
+    asyncio.run(ch.live_turn_answer(ref, "typing"))
+  assert ch._live_answers == {}
+  entity.patch_element.assert_not_called()
 
 
 def test_stop_turn_answer_stream_is_a_noop_without_a_live_answer():

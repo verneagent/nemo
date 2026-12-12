@@ -3871,6 +3871,13 @@ async def main_loop(
       _turn_live_at = 0.0
       _turn_start = time.time()
       _turn_current_tool = ""
+      # The tool shown in the status banner RIGHT NOW ("" once the turn moves
+      # on to thinking/answering). Distinct from ``_turn_current_tool`` (the
+      # last tool the turn ever used, which an interrupt card keeps showing):
+      # the elapsed clock repaints the status every second, so both writers
+      # must agree on this line or the tool banner flickers — and a stale tool
+      # would reappear a second after an answer event removed it.
+      _turn_status_tool = ""
       _turn_interrupt_phase: str | None = None
       # Latest rendered rate-limit notice for this turn. Persists on the
       # working card and is appended to the timeout error if the turn dies.
@@ -4118,13 +4125,17 @@ async def main_loop(
         ref = _turn_card_ref
         if ref is None:
           return True  # the first progress event has not created the card yet
+        # A final card (rollover freeze) is SKIPPED, not a stop: the turn may
+        # still be going and the next tick reads the newly adopted ref. Only a
+        # ref with no element transport ends the clock here; the turn's end
+        # cancels the task.
         return await channel.tick_entity_clock(
           ref,
           cards.entity_status_content(
             status_notice=_turn_status_notice,
             rate_limit_notice=_turn_rate_limit_notice,
             compact_notice=_turn_compact_notice,
-            current_tool=_turn_current_tool,
+            current_tool=_turn_status_tool or None,
             elapsed=int(time.time() - _turn_start),
           ),
         )
@@ -4171,6 +4182,7 @@ async def main_loop(
         # asyncio.wait({sdk_task, ...}) completes, which guarantees all
         # _on_event calls have finished. No lock needed.
         nonlocal _turn_card_id, _sdk_session_id, _turn_current_tool
+        nonlocal _turn_status_tool
         nonlocal _turn_rate_limit_notice, _turn_compact_notice
         nonlocal _turn_status_notice, _turn_saw_tool
         nonlocal _turn_live_answer, _turn_live_sent, _turn_live_at
@@ -4178,6 +4190,8 @@ async def main_loop(
         if isinstance(event, ProgressEvent):
           _turn_steps.append(cards.ThinkingStep(event.kind, event.summary))
           _turn_current_tool = event.summary if event.kind == "tool" else _turn_current_tool
+          # The status banner tracks the CURRENT activity, not the last tool.
+          _turn_status_tool = event.summary if event.kind == "tool" else ""
           if event.kind == "tool":
             # Tool-call boundary reached — the turn is in an agentic loop, so
             # boundary-deferred follow-ups can now be folded in as steers. Read
@@ -4193,7 +4207,7 @@ async def main_loop(
           # card and must not be skipped.
           _update_working(
             force=event.first,
-            current_tool=_turn_current_tool if event.kind == "tool" else None)
+            current_tool=_turn_status_tool or None)
 
         elif isinstance(event, TaskStartedEvent):
           _announce_task_started(event)

@@ -6,6 +6,7 @@ loud degradation on unrecoverable errors, and untouched pass-through of
 edge HTTP errors for the channel's 403 rules.
 """
 
+import http.client
 import threading
 import urllib.error
 from unittest.mock import patch
@@ -72,7 +73,7 @@ def test_each_op_gets_its_own_uuid():
 
 def test_transient_failure_retries_with_same_uuid_and_sequence():
   with patch("nemo.lark.cardkit.api.cardkit_patch_element",
-             side_effect=[urllib.error.URLError("connection reset"),
+             side_effect=[urllib.error.URLError(ConnectionResetError("reset")),
                           None]) as mock_patch:
     entity = CardEntity("tok", "card_1")
     entity.patch_element("status", {"content": "x"})
@@ -87,7 +88,7 @@ def test_persistent_transient_failure_reraises_and_does_not_degrade():
   error (the channel's fallback chain owns the response) and keep the
   entity usable — a degraded flag here would force a needless card
   replacement."""
-  err = urllib.error.URLError("down")
+  err = urllib.error.URLError(TimeoutError("timed out"))
   with patch("nemo.lark.cardkit.api.cardkit_patch_element",
              side_effect=[err, err]) as mock_patch:
     entity = CardEntity("tok", "card_1")
@@ -100,6 +101,42 @@ def test_persistent_transient_failure_reraises_and_does_not_degrade():
   with patch("nemo.lark.cardkit.api.cardkit_patch_element") as mock_patch2:
     entity.patch_element("status", {"content": "y"})
     assert mock_patch2.call_args.kwargs["sequence"] == 2
+
+
+def test_a_truncated_response_body_is_retried():
+  """The egress proxy cuts response bodies short; urllib reports that as
+  ``http.client.IncompleteRead`` — an ``HTTPException``, NOT a ``URLError`` —
+  so a local tuple of URLError/TimeoutError/ConnectionError would let a cut
+  card PATCH escape un-retried. The retry rule is ``http_retry.is_transient``
+  (shared with nemo-search / nemo-vision), and the retry keeps the same
+  uuid+sequence so a server that DID apply the op answers 200770."""
+  cut = http.client.IncompleteRead(b'{"code": 0, "data":', 200)
+  with patch("nemo.lark.cardkit.api.cardkit_patch_element",
+             side_effect=[cut, None]) as mock_patch:
+    entity = CardEntity("tok", "card_1")
+    entity.patch_element("status", {"content": "x"})
+  assert mock_patch.call_count == 2
+  first, second = mock_patch.call_args_list
+  assert first.kwargs["uuid"] == second.kwargs["uuid"]
+  assert first.kwargs["sequence"] == second.kwargs["sequence"]
+  assert not entity.degraded
+
+
+def test_control_with_the_old_url_error_tuple_a_cut_body_escapes():
+  """Permanent control: restore the exact classifier this fix replaced
+  (URLError / TimeoutError / ConnectionError) and the SAME cut body escapes
+  un-retried — the bug the shared rule exists to prevent."""
+  def _old_classifier(exc: BaseException) -> bool:
+    return isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError))
+
+  cut = http.client.IncompleteRead(b"", 200)
+  with patch("nemo.lark.cardkit.is_transient", _old_classifier), \
+       patch("nemo.lark.cardkit.api.cardkit_patch_element",
+             side_effect=[cut, None]) as mock_patch:
+    entity = CardEntity("tok", "card_1")
+    with pytest.raises(http.client.IncompleteRead):
+      entity.patch_element("status", {"content": "x"})
+  assert mock_patch.call_count == 1
 
 
 def test_uuid_conflict_is_an_idempotent_success():

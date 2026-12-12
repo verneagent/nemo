@@ -413,6 +413,17 @@ def test_working_state_card_id_is_null_for_legacy_cards(tmp_path):
     db.close()
 
 
+def test_working_state_normalises_a_falsy_card_id_to_null(tmp_path):
+  """A legacy ``CardRef`` carries ``card_id=""``; storing that verbatim would
+  make "legacy" indistinguishable from a real id in the getter. The writer
+  normalises any falsy value to NULL so no call site has to remember."""
+  with mock.patch("nemo.db.DB_BASE", str(tmp_path)):
+    db = Database(str(tmp_path / "project"))
+    db.set_working("sess1", "om_1", card_id="")
+    assert db.get_working_card_id("sess1") is None
+    db.close()
+
+
 def test_working_state_card_id_migrates_and_survives_restarts(tmp_path):
   # A pre-CardKit DB: working_state exists but has no card_id column.
   # _ensure_tables must add it in place, keep the old row readable as

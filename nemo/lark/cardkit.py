@@ -36,12 +36,12 @@ from __future__ import annotations
 
 import logging
 import threading
-import urllib.error
 import uuid as uuidlib
 from collections.abc import Callable
 from typing import NoReturn
 
 from ..cards import STATUS_ELEMENT_ID, TIMELINE_ELEMENT_ID
+from ..http_retry import is_transient
 from ..types import JsonObject
 from . import api
 
@@ -49,11 +49,15 @@ log = logging.getLogger(__name__)
 
 #: Network-level failures that say nothing about whether the operation
 #: applied — worth exactly one retry with the same uuid + sequence (§3.2).
-#: ``HTTPErrorWithBody`` is a subclass of ``URLError`` (→ HTTPError →
-#: URLError) and is classified BEFORE this tuple in ``_execute``, so an
-#: edge/gateway error never lands here.
-_TRANSIENT_NETWORK_ERRORS: tuple[type[BaseException], ...] = (
-    urllib.error.URLError, TimeoutError, ConnectionError)
+#: The RULE is ``nemo.http_retry.is_transient`` (shared with nemo-search and
+#: nemo-vision): the egress proxy cuts response bodies short, which urllib
+#: reports as ``http.client.IncompleteRead`` — an ``HTTPException``, NOT a
+#: ``URLError`` — so a local tuple of URLError/TimeoutError/ConnectionError
+#: would let a cut card PATCH escape un-retried. That matters most for an
+#: ``append`` plan: the server may have applied it while the response died,
+#: and the channel never registers the new child, so the next render appends
+#: the same step again. ``HTTPErrorWithBody`` is classified BEFORE this in
+#: ``_execute``, so an edge/gateway error never reaches the retry rule.
 
 #: One retry, same uuid + same sequence. A second consecutive failure
 #: re-raises the original exception — loud, never a silent third attempt.
@@ -209,7 +213,11 @@ class CardEntity:
         # 300302 update_multi, ...). Every one of them means "this entity
         # cannot take this op" — degrade loudly with the code on record.
         self._degrade(f"unclassified CardKit error code={e.code}", e)
-      except _TRANSIENT_NETWORK_ERRORS as e:
+      except Exception as e:
+        # Last classification branch: anything the shared retry rule does
+        # not call transient re-raises untouched (a bug, a 401, a DNS miss).
+        if not is_transient(e):
+          raise
         transient_attempts += 1
         if transient_attempts > _MAX_TRANSIENT_ATTEMPTS:
           log.error("cardkit %s: transient network failure persisted after "
