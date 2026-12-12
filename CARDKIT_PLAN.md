@@ -428,16 +428,20 @@ class TextDeltaEvent:
 
 **不碰 SDK、不碰 turn 事件。** 在推送最终 `AnswerEvent` 时：
 
-1. `set_settings({"config":{"streaming_mode":true}})`。
-2. 把全文**切成递增前缀序列**逐次 `update_content("answer", prefix)`，间隔
-   默认 90ms（`NEMO_CARDKIT_STREAM_STEP_MS`），最多 12 步。
-3. `set_settings({"config":{"streaming_mode":false}})`。
-4. 推送最终 Done 卡（整卡 PUT）。
+1. `set_settings({"config":{"streaming_mode":true,"streaming_config":{…}}})`：
+   `print_strategy: "delay"`、`print_frequency_ms`/`print_step` 由目标时长反推。
+2. 一次 `update_content("answer", " " + 全文)`——内容以占位符 `" "` 开头的
+   **前缀扩展**。
+3. 等待平台按配置节奏把全文打完（`~NEMO_CARDKIT_STREAM_SECONDS`，默认 4s）。
+4. `set_settings({"config":{"streaming_mode":false}})`。
+5. 推送最终 Done 卡（整卡 PUT）。
 
 平台只对**前缀扩展**做打字机动画（"当新旧文本前缀不同时，全量文本将直接
-上屏输出，无打字机效果"）。answer 元素初始是 `" "` 占位符，不是任何回答的
-前缀，因此**一次全量更新不会产生任何动画**——必须用递增前缀（首帧落种子，
-后续每帧动画新增尾巴）。整个揭示过程 ≤ ~1s，不阻塞 Done。
+上屏输出，无打字机效果"），且默认 `print_strategy: "fast"` 会在下一条更新到达时
+把未上屏的积压**立即全量上屏**（"未上屏的部分将立即全部上屏"）。所以逐帧推送
+前缀会被下一帧冲掉——2026-12-12 实测 12 帧 / 90ms 无任何打字机效果。结论：
+**一次前缀扩展 + `delay` 策略 + 按目标时长配置打印节奏 + Done 等它打完**。
+Done 是整卡 PUT，会瞬间替换卡片，提前返回就等于把动画截断（"一次性出来"）。
 该阶段独立开关 `NEMO_CARDKIT_STREAM=0`。
 
 **风险与规则**
@@ -505,7 +509,8 @@ class TextDeltaEvent:
 | --- | --- | --- |
 | `NEMO_CARDKIT` | `0` 强制全量 legacy（含不启用流式） | `1` |
 | `NEMO_CARDKIT_STREAM` | Stage B 打字机 | `1`（Stage B 上线后） |
-| `NEMO_CARDKIT_STREAM_STEP_MS` | Stage B 前缀帧间隔（毫秒，≤12 帧） | `90` |
+| `NEMO_CARDKIT_STREAM_SECONDS` | Stage B 打字目标总时长（秒），Done 等它打完 | `4` |
+| `NEMO_CARDKIT_STREAM_PRINT_MS` | 平台打印 tick（毫秒，默认即平台默认 70） | `70` |
 | `NEMO_STREAM_ANSWER` | Stage C token 级流式 | `0`（灰度后开） |
 | `NEMO_CARDKIT_CHATS` | 允许使用 CardKit 的 chat 白名单（金丝雀） | 空 = 全部 |
 | `NEMO_CARDKIT_MIN_INTERVAL` | 元素级节流（秒） | `0.25` |

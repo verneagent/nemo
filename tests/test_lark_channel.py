@@ -1636,6 +1636,8 @@ def test_entity_working_card_has_a_blank_answer_element():
 
 
 def test_stream_turn_answer_enables_streams_then_disables_in_that_order():
+  from nemo.lark_channel import _stream_print_ms, _stream_print_step
+
   ch = _entity_channel()
   ref, entity = _register_entity_card(ch, _work_card())
   entity.reset_mock()
@@ -1645,42 +1647,51 @@ def test_stream_turn_answer_enables_streams_then_disables_in_that_order():
     out = asyncio.run(ch.stream_turn_answer(ref, "final answer"))
 
   assert out is ref
-  names = [c[0] for c in entity.method_calls]
-  assert names[0] == "set_settings"
-  assert set(names[1:-1]) == {"update_content"}
-  assert names[-1] == "set_settings"
-  assert entity.method_calls[0].args == ({"config": {"streaming_mode": True}},)
+  assert [c[0] for c in entity.method_calls] == [
+    "set_settings", "update_content", "set_settings"]
+  on = entity.method_calls[0].args[0]["config"]
+  assert on["streaming_mode"] is True
+  # delay: the typewriter runs to completion instead of having the backlog
+  # flushed the moment a later update arrives (the "fast" default).
+  sc = on["streaming_config"]
+  assert sc["print_strategy"] == "delay"
+  assert sc["print_frequency_ms"]["default"] == _stream_print_ms()
+  assert sc["print_step"]["default"] == _stream_print_step(
+    len("final answer"), _stream_print_ms())
+  # ONE prefix extension of the blank placeholder — never a replacement.
+  assert entity.method_calls[1].args == ("answer", " final answer")
   assert entity.method_calls[-1].args == (
     {"config": {"streaming_mode": False}},)
-  # Growing prefixes: Lark animates ONLY a prefix extension, and the blank
-  # " " placeholder is nobody's prefix — one full-text update would render
-  # instantly with no typewriter at all.
-  contents = [c.args[1] for c in entity.method_calls[1:-1]]
-  assert contents == ["fina", "final an", "final answer"]
   # The local snapshot is no longer allowed to believe the answer is blank.
   assert _answer_element(
-    ch._cardkit_entities["om_e1"][1])["content"] == "final answer"
+    ch._cardkit_entities["om_e1"][1])["content"] == " final answer"
   assert ch._cardkit_streaming == set()
 
 
-def test_stream_prefix_lengths_are_ascending_and_cover_the_text():
-  from nemo.lark_channel import _STREAM_MAX_STEPS, _stream_prefix_lengths
+def test_stream_print_step_reveals_in_about_the_target_seconds():
+  from nemo.lark_channel import (
+    _STREAM_TARGET_SECONDS,
+    _stream_print_step,
+    _stream_reveal_seconds,
+  )
 
-  assert _stream_prefix_lengths(0) == []
-  assert _stream_prefix_lengths(1) == [1]
-  for length in (2, 7, 40, 500, 100_000):
-    ends = _stream_prefix_lengths(length)
-    assert ends == sorted(set(ends)), ends
-    assert ends[0] >= 1
-    assert ends[-1] == length
-    assert len(ends) <= _STREAM_MAX_STEPS
+  assert _stream_print_step(0, freq_ms=70) == 1
+  assert _stream_reveal_seconds(0, 1, freq_ms=70) == 0.0
+  for chars in (1, 10, 200, 700, 5000, 100_000):
+    step = _stream_print_step(chars, freq_ms=70)
+    assert step >= 1
+    seconds = _stream_reveal_seconds(chars, step, freq_ms=70)
+    # At most one tick over the target, never far under it for long text.
+    assert seconds <= _STREAM_TARGET_SECONDS + 0.07
+    if chars >= 200:
+      assert seconds >= _STREAM_TARGET_SECONDS * 0.75
 
 
-def test_stream_turn_answer_paces_the_reveal_between_updates():
-  """One update per prefix, one sleep BETWEEN consecutive updates (never
-  before the first or after the last) — the backlog drains per update, so
-  the sleep is what the animation's speed actually is."""
-  from nemo.lark_channel import _stream_prefix_lengths
+def test_stream_turn_answer_waits_out_the_typewriter_before_returning():
+  """The sleep IS the animation: the Done PUT that follows replaces the card
+  instantly, so returning before the platform finished typing is precisely
+  the "answer appears all at once" defect."""
+  from nemo.lark_channel import _stream_print_step, _stream_reveal_seconds
 
   ch = _entity_channel()
   ref, entity = _register_entity_card(ch, _work_card())
@@ -1690,38 +1701,29 @@ def test_stream_turn_answer_paces_the_reveal_between_updates():
   async def record(delay: float) -> None:
     delays.append(delay)
 
-  text = "a fifteen char" * 5
+  text = "a" * 700
   p1, p2, p3 = _stage_b_patches()
   with p1, p2, p3, \
-       mock.patch("nemo.lark_channel.asyncio.sleep", new=record), \
-       mock.patch("nemo.lark_channel._STREAM_STEP_DELAY", 0.05):
+       mock.patch("nemo.lark_channel.asyncio.sleep", new=record):
     asyncio.run(ch.stream_turn_answer(ref, text))
 
   updates = [c.args[1] for c in entity.method_calls
              if c[0] == "update_content"]
-  assert len(updates) == len(_stream_prefix_lengths(len(text)))
-  assert delays == [0.05] * (len(updates) - 1)
-  assert [len(u) for u in updates] == _stream_prefix_lengths(len(text))
-  assert updates[-1] == text
+  assert updates == [" " + text]  # one prefix extension of the placeholder
+  expected = _stream_reveal_seconds(700, _stream_print_step(700, 70), 70)
+  assert delays == [pytest.approx(expected)]
+  assert expected > 3.0  # the reveal is actually waited out
 
 
-def test_control_one_full_text_update_is_the_shape_lark_cannot_animate():
-  """The defect this replaced: collapsing the reveal to a single full-text
-  update. Lark only animates a PREFIX EXTENSION, so that shape renders
-  instantly — if the chunking is ever removed, this control keeps passing
-  while the pinning test above fails, which is what makes the pin meaningful."""
-  ch = _entity_channel()
-  ref, entity = _register_entity_card(ch, _work_card())
-  entity.reset_mock()
-  p1, p2, p3 = _stage_b_patches()
-  with p1, p2, p3, \
-       mock.patch("nemo.lark_channel._stream_prefix_lengths",
-                  new=lambda n: [n]):
-    asyncio.run(ch.stream_turn_answer(ref, "final answer"))
-
-  updates = [c.args[1] for c in entity.method_calls
-             if c[0] == "update_content"]
-  assert updates == ["final answer"]  # one jump, no incremental prefix
+def test_control_without_the_placeholder_prefix_the_update_is_not_an_extension():
+  """Lark types only a prefix EXTENSION ("当新旧文本前缀不同时，全量文本将直接
+  上屏输出"). The answer element starts as a single space; sending the bare
+  text would be a full replacement rendered instantly. This control keeps
+  the "streamed content starts with the placeholder" pin meaningful."""
+  placeholder = _answer_element(_work_card())["content"]
+  assert placeholder == " "
+  assert not "final answer".startswith(placeholder)
+  assert (" " + "final answer").startswith(placeholder)
 
 
 def test_stream_turn_answer_is_a_noop_for_a_legacy_ref():
@@ -1866,12 +1868,11 @@ def test_stream_turn_answer_retries_after_a_lark_token_error():
   assert out is ref
   invalidate.assert_called_once()
   assert entity.refresh_token.call_count == 1
-  # The retried ON succeeded, so the whole reveal ran: every update is a
-  # prefix of the answer, the LAST one is the full text.
+  # The retried ON succeeded, so the reveal ran: one prefix extension of
+  # the blank placeholder.
   contents = [c.args[1] for c in entity.method_calls
               if c[0] == "update_content"]
-  assert contents and all("text".startswith(c) for c in contents)
-  assert contents[-1] == "text"
+  assert contents == [" text"]
   assert entity.method_calls[-1].args == (
     {"config": {"streaming_mode": False}},)
   assert ch._cardkit_streaming == set()

@@ -60,34 +60,44 @@ _CARDKIT_REGISTRY_KEEP = 8
 #: the card. The Done path already has a file fallback for huge bodies.
 _MAX_STREAM_TEXT_CHARS = 100_000
 
-#: Stage B reveal granularity. The platform only animates a PREFIX
-#: EXTENSION — "当新旧文本前缀不同时，全量文本将直接上屏输出，无打字机效果"
-#: (cardkit-v1 streaming overview) — and our answer element starts as the
-#: blank " " placeholder, which is not a prefix of any answer. So one
-#: full-text update renders instantly with NO animation; the answer must be
-#: revealed as a sequence of growing prefixes: the first seeds the element,
-#: every later one animates the added tail. Bounded so the Done PUT never
-#: waits more than ~1s (NEMO_CARDKIT_STREAM_STEP_MS is a live tuning knob).
-_STREAM_CHARS_PER_STEP = 24
-_STREAM_MAX_STEPS = 12
-_STREAM_STEP_DELAY = float(
-  os.environ.get("NEMO_CARDKIT_STREAM_STEP_MS", "90")) / 1000.0
+#: Stage B reveal speed. The platform types streaming text out at
+#: ``print_step`` chars every ``print_frequency_ms`` (defaults: 1 char /
+#: 70 ms) and — with the default ``print_strategy: "fast"`` — the moment a
+#: newer update arrives, any unprinted backlog is flushed to the screen
+#: instantly ("未上屏的部分将立即全部上屏", cardkit-v1 streaming overview).
+#: Pushing a sequence of growing prefixes faster than the platform prints
+#: therefore renders as jumps, not typing (observed live 2026-12-12: 12
+#: frames 90 ms apart showed no typewriter at all — each frame flushed the
+#: previous one). So the answer goes out as ONE prefix extension of the
+#: placeholder under ``print_strategy: "delay"`` (the backlog keeps typing),
+#: with the print cadence tuned so the whole reveal takes ~
+#: ``_STREAM_TARGET_SECONDS`` — and the Done PUT waits exactly that long
+#: before replacing the card. Both knobs are live env-tunable.
+_STREAM_TARGET_SECONDS = float(
+  os.environ.get("NEMO_CARDKIT_STREAM_SECONDS", "4"))
 
 
-def _stream_prefix_lengths(length: int) -> list[int]:
-  """Ascending prefix lengths that reveal ``length`` chars (last == length)."""
-  if length <= 0:
-    return []
-  steps = min(_STREAM_MAX_STEPS,
-              max(3, -(-length // _STREAM_CHARS_PER_STEP)))
-  ends: list[int] = []
-  for i in range(1, steps + 1):
-    end = max(1, round(length * i / steps))
-    if not ends or end > ends[-1]:
-      ends.append(end)
-  if ends[-1] != length:
-    ends.append(length)
-  return ends
+def _stream_print_ms() -> int:
+  """Platform print tick in ms (read per call so tests can patch it)."""
+  return max(1, int(os.environ.get("NEMO_CARDKIT_STREAM_PRINT_MS", "70")))
+
+
+def _stream_print_step(chars: int, freq_ms: int | None = None) -> int:
+  """Chars per print tick so ``chars`` reveals in ~_STREAM_TARGET_SECONDS."""
+  freq = _stream_print_ms() if freq_ms is None else freq_ms
+  if chars <= 0:
+    return 1
+  ticks = max(1, round(_STREAM_TARGET_SECONDS * 1000 / freq))
+  return max(1, -(-chars // ticks))
+
+
+def _stream_reveal_seconds(chars: int, step: int,
+                           freq_ms: int | None = None) -> float:
+  """How long the platform will take to type ``chars`` at ``step``/tick."""
+  freq = _stream_print_ms() if freq_ms is None else freq_ms
+  if chars <= 0 or step <= 0:
+    return 0.0
+  return chars * freq / step / 1000.0
 
 
 def _strip_element_ids(card: JsonObject) -> JsonObject:
@@ -938,27 +948,44 @@ class LarkChannel(Channel):
       log.warning("answer stream failed (%s: %s) — Done still follows",
                   type(e).__name__, e)
       return ref
-    self._cardkit_set_answer_snapshot(stored, text)
+    self._cardkit_set_answer_snapshot(stored, " " + text)
     return ref
 
   async def _cardkit_stream_answer_ops(
       self, entity: CardEntity, text: str) -> None:
-    """The ON → growing-prefix content updates → OFF sequence.
+    """Stream the answer as ONE prefix extension; wait out the typing.
 
-    OFF is attempted on every path. The prefixes (not one full-text update)
-    are what actually produce the typewriter: the platform animates only a
-    prefix extension (see ``_STREAM_CHARS_PER_STEP``), and a click may close
-    the stream mid-reveal — the next update then raises 300309, which is
-    classified as non-degrading, and Done renders the card in place.
+    The sent content is ``" " + text``: the answer element's placeholder is
+    a single space, and the platform animates ONLY a prefix extension
+    ("当新旧文本前缀不同时，全量文本将直接上屏输出"), so the leading space is
+    what makes the update animate at all. ``print_strategy: "delay"`` lets
+    the typewriter run to completion instead of flushing the backlog when
+    a later update arrives, and the print cadence is chosen so the whole
+    reveal takes ~``_STREAM_TARGET_SECONDS``. The sleep is the point: the
+    Done PUT that follows replaces the card instantly, so sending Done
+    before the animation finishes would cut it short — exactly the
+    "appears all at once" symptom this replaces. OFF is attempted on every
+    path, and the sleep is bounded, so a click or error can never strand
+    the turn.
     """
-    entity.set_settings({"config": {"streaming_mode": True}})
+    freq = _stream_print_ms()
+    step = _stream_print_step(len(text), freq)
+    content = " " + text
+    entity.set_settings({"config": {
+      "streaming_mode": True,
+      "streaming_config": {
+        "print_frequency_ms": {"default": freq},
+        "print_step": {"default": step},
+        "print_strategy": "delay",
+      },
+    }})
     self._cardkit_streaming.add(entity.card_id)
     try:
-      ends = _stream_prefix_lengths(len(text))
-      for index, end in enumerate(ends):
-        entity.update_content(ANSWER_ELEMENT_ID, text[:end])
-        if index + 1 < len(ends):
-          await asyncio.sleep(_STREAM_STEP_DELAY)
+      entity.update_content(ANSWER_ELEMENT_ID, content)
+      delay = _stream_reveal_seconds(len(text), step, freq)
+      log.info("answer stream: %d chars at %d chars/%dms, typing ~%.1fs "
+               "before the Done PUT", len(text), step, freq, delay)
+      await asyncio.sleep(delay)
     finally:
       try:
         entity.set_settings({"config": {"streaming_mode": False}})
