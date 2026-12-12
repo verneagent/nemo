@@ -3692,8 +3692,9 @@ async def main_loop(
               _sdk_session_id, response.split(":", 1)[1]))
           _btw_tasks.add(_idle_btw)
           _idle_btw.add_done_callback(_btw_tasks.discard)
-        elif response and (response.startswith("__fork__:")
-                           or response.startswith("__consult__:")):
+        elif response and response.startswith(
+            ("__fork__:", "__consult__:",
+             "__fork_fresh__:", "__consult_fresh__:")):
           # Fire-and-forget: opening a branch starts a separate SDK subprocess
           # (seconds) and must not block the main loop. ForkManager.open is
           # self-contained — it posts its own decline/status messages.
@@ -3701,7 +3702,9 @@ async def main_loop(
           _spawn_fork(fork_mgr.open(
             main_agent=coding_agent, anchor_msg_id=reply.message_id,
             parent_sid=_sdk_session_id, project_dir=project_dir,
-            model=model, prompt=fork_prompt, writable=kind == "__fork__"))
+            model=model, prompt=fork_prompt,
+            writable=kind in ("__fork__", "__fork_fresh__"),
+            fresh=kind.endswith("_fresh__")))
         elif response == "__fork_close__":
           # A live branch intercepts close before dispatch, so reaching here
           # means the main chat — or a thread whose branch already ended. The
@@ -4405,18 +4408,21 @@ async def main_loop(
                 channel, chat_id, coding_agent, _sdk_session_id, btw_q))
             _btw_tasks.add(btw_task)
             btw_task.add_done_callback(_btw_tasks.discard)
-          elif response and (response.startswith("__fork__:")
-                             or response.startswith("__consult__:")):
+          elif response and response.startswith(
+              ("__fork__:", "__consult__:",
+               "__fork_fresh__:", "__consult_fresh__:")):
             # Open a branch mid-turn: spawned so the signal watcher keeps
             # reacting to esc/stop and the main turn is never touched. It runs
             # concurrently on its own SDK subprocess. `__fork__` = writable
-            # (git worktree), `__consult__` = the read-only branch.
+            # (git worktree), `__consult__` = the read-only branch, and the
+            # `_fresh__` kinds start with NO parent transcript.
             kind, fork_prompt = response.split(":", 1)
             _spawn_fork(fork_mgr.open(
               main_agent=coding_agent, anchor_msg_id=msg.message_id,
               parent_sid=_sdk_session_id, project_dir=project_dir,
               model=model, prompt=fork_prompt,
-              writable=kind == "__fork__"))
+              writable=kind in ("__fork__", "__fork_fresh__"),
+              fresh=kind.endswith("_fresh__")))
           elif response == "__fork_close__":
             await _send_response(
               channel, chat_id,

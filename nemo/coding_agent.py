@@ -255,12 +255,14 @@ class CodingAgent(ABC):
 
     The returned agent is started and ready to ``run_turn``: it branches
     from ``parent_session_id`` (so it sees the current context, ephemeral —
-    nothing written back) and gets tools. ``workspace`` decides write
-    access: when given, the fork runs with that path as its cwd and may edit
-    there (the project directory itself stays read-only); when ``None`` it
-    is sandboxed read-only against the project. Returns ``None`` when
-    unsupported. Caller owns the lifecycle, must ``stop()`` the fork, and
-    owns the workspace's commit/cleanup.
+    nothing written back) and gets tools. An EMPTY ``parent_session_id``
+    means the caller asked for a clean-context branch (`/fork --fresh`): the
+    fork starts a new session with no parent transcript. ``workspace``
+    decides write access: when given, the fork runs with that path as its cwd
+    and may edit there (the project directory itself stays read-only); when
+    ``None`` it is sandboxed read-only against the project. Returns ``None``
+    when unsupported. Caller owns the lifecycle, must ``stop()`` the fork,
+    and owns the workspace's commit/cleanup.
     """
     del parent_session_id, project_dir, model, workspace
     return None

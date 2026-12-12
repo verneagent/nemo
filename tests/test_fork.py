@@ -347,6 +347,49 @@ def test_open_gives_each_fork_its_own_writable_workspace(tmp_path):
   asyncio.run(_run())
 
 
+def test_a_fresh_branch_starts_with_no_parent_session(tmp_path):
+  """`/fork --fresh` still gets a workspace, but NO parent transcript: the
+  adapter must be asked to fork from an empty session id (Claude then starts
+  a new transcript instead of branching the parent's)."""
+  async def _run():
+    ch = _ThreadChannel()
+    main = _FakeMainAgent()
+    notes = []
+    mgr = _mgr(ch, notes, tmp_path)
+    project = _proj(tmp_path)
+    await mgr.open(main_agent=main, anchor_msg_id="om_fresh",
+                   parent_sid="psid", project_dir=project, model="m",
+                   prompt="start from scratch", fresh=True)
+    assert main.fork_calls == [("", project, "m")], main.fork_calls
+    # The workspace (project snapshot) is still created — fresh context does
+    # not mean fresh files.
+    assert main.workspaces[0] is not None
+    assert os.path.isfile(os.path.join(main.workspaces[0].path, "app.py"))
+    # The thread's opening card says so, so the user is not surprised when
+    # the branch asks what they are talking about.
+    assert "Clean context" in repr(ch.thread_cards[0][1])
+    await asyncio.gather(*list(mgr._tasks))
+    assert notes == []
+  asyncio.run(_run())
+
+
+def test_a_normal_branch_still_inherits_the_parent_session(tmp_path):
+  """Control: the default branch keeps the parent context (`--fresh` must be
+  opt-in, not a change of /fork's semantics)."""
+  async def _run():
+    ch = _ThreadChannel()
+    main = _FakeMainAgent()
+    mgr = _mgr(ch, [], tmp_path)
+    project = _proj(tmp_path)
+    await mgr.open(main_agent=main, anchor_msg_id="om_inh",
+                   parent_sid="psid", project_dir=project, model="m",
+                   prompt="continue what we discussed")
+    assert main.fork_calls == [("psid", project, "m")]
+    assert "Shares" in repr(ch.thread_cards[0][1])
+    await asyncio.gather(*list(mgr._tasks))
+  asyncio.run(_run())
+
+
 def test_a_non_git_project_is_refused_and_points_at_consult(tmp_path):
   """`/fork` is writable and works on a git branch. A non-git project has no
   branch to review or merge back from, so it is REFUSED (not silently made

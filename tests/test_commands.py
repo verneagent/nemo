@@ -170,6 +170,40 @@ def test_fork_no_arg_shows_usage():
   assert "/consult" in resp, "the read-only alternative must be named"
 
 
+def test_fork_fresh_starts_a_clean_context_branch():
+  """`--fresh` must be a distinct kind so the daemon passes NO parent session."""
+  handled, resp = try_dispatch("/fork --fresh investigate the auth flow",
+                               _ctx())
+  assert handled
+  assert resp == "__fork_fresh__:investigate the auth flow"
+  assert is_inline_safe(resp)
+
+
+def test_consult_fresh_and_clean_are_the_same_clean_context_branch():
+  handled, resp = try_dispatch("/consult --clean review the diff", _ctx())
+  assert handled
+  assert resp == "__consult_fresh__:review the diff"
+  handled, resp = try_dispatch("/consult --fresh review the diff", _ctx())
+  assert resp == "__consult_fresh__:review the diff"
+
+
+def test_a_fresh_flag_with_no_prompt_is_a_usage_error_not_a_prompt():
+  handled, resp = try_dispatch("/fork --fresh", _ctx())
+  assert handled
+  assert resp is not None
+  assert not resp.startswith("__fork")
+  assert "Usage:" in resp
+
+
+def test_a_prompt_that_merely_starts_with_fresh_is_not_a_flag():
+  """`fresh` as a word is common prose; only the leading `--fresh` counts."""
+  handled, resp = try_dispatch("/fork fresh look at the parser", _ctx())
+  assert handled
+  assert resp == "__fork__:fresh look at the parser"
+  handled, resp = try_dispatch("/fork take a fresh look at the parser", _ctx())
+  assert resp == "__fork__:take a fresh look at the parser"
+
+
 def test_consult_is_the_read_only_branch():
   handled, resp = try_dispatch("/consult review the diff", _ctx())
   assert handled

@@ -193,9 +193,9 @@ _BTW_DIRECTIVE = (
 # model still needs to be told where the project is and that it is read-only,
 # otherwise it operates in the empty scratch dir.
 _FORK_DIRECTIVE = (
-  "FORK MODE — read-only branch. You are a forked side-conversation that "
-  "branched from the main session's context; it is ephemeral and nothing you "
-  "do is written back to the main conversation. The project under review is "
+  "FORK MODE — read-only branch. You are a forked side-conversation. "
+  "{context} This branch is ephemeral — nothing you do is written back to the "
+  "main conversation. The project under review is "
   "at {project} — treat it as STRICTLY READ-ONLY: you may read files, grep, "
   "and run read-only commands or tests, but you CANNOT modify any file there "
   "(an OS sandbox blocks all writes outside your scratch dir, so write "
@@ -209,8 +209,8 @@ _FORK_DIRECTIVE = (
 # nor an added writable dir), so the fork writes into its own snapshot —
 # `nemo.fork_workspace` builds it, the daemon commits and reports it.
 _FORK_WRITE_DIRECTIVE = (
-  "FORK MODE — writable isolated branch. You are a forked side-conversation "
-  "that branched from the main session's context. You MAY write files, run "
+  "FORK MODE — writable isolated branch. You are a forked "
+  "side-conversation. {context} You MAY write files, run "
   "tests and run builds — but ONLY inside your workspace at {workspace}, "
   "{tracking}. The project at {project} is STRICTLY READ-ONLY for you: an OS "
   "sandbox blocks every write there, so read it with absolute paths for "
@@ -222,6 +222,14 @@ _FORK_WRITE_DIRECTIVE = (
   "commits the workspace when this branch closes and reports the branch to "
   "the user."
 )
+
+# What a fork is told about its context. A `--fresh` branch carries no parent
+# transcript, so telling it that it "branched from the main session's context"
+# would make it invent history it never saw.
+_FORK_CONTEXT_INHERITED = "You branched from the main session's context."
+_FORK_CONTEXT_FRESH = (
+  "You started with NO prior conversation — the task below is all the "
+  "context you have, so read the project to orient yourself.")
 
 # Tools every fork may use: everything investigative, plus Bash (the OS
 # sandbox is what limits writes, not the tool list, so a fork can still run
@@ -1855,6 +1863,11 @@ class ClaudeCodingAgent(CodingAgent):
     from claude_agent_sdk.types import PermissionMode
 
     writable = self._workspace is not None
+    # `resume` is the transcript this connect actually continues: empty for a
+    # `--fresh` branch (and for a branch `/clear`, which starts blank), the
+    # parent id on an inherited fork's first connect, the fork's own id after.
+    context = (_FORK_CONTEXT_INHERITED if (self._fork_parent_id and resume)
+               else _FORK_CONTEXT_FRESH)
     if self._workspace is not None:
       tracking = (
         f"on branch `{self._workspace.branch}`"
@@ -1862,10 +1875,10 @@ class ClaudeCodingAgent(CodingAgent):
         "(no git branch — this project is not a git repository)")
       fork_note = _FORK_WRITE_DIRECTIVE.format(
         project=project_dir, workspace=self._workspace.path,
-        tracking=tracking)
+        tracking=tracking, context=context)
     else:
       fork_note = _FORK_DIRECTIVE.format(
-        project=project_dir, scratch=self._scratch_dir)
+        project=project_dir, scratch=self._scratch_dir, context=context)
 
     agent_prompt = f"{self._build_agent_prompt()}\n\n{fork_note}"
 

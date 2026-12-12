@@ -355,6 +355,7 @@ def try_dispatch(text: str, ctx: AgentContext) -> tuple[bool, str | None]:
     arg = (fork_m.group(1) or "").strip()
     if arg.lower() == "close":
       return True, "__fork_close__"
+    fresh, arg = strip_fresh_flag(arg)
     if not arg:
       return True, (
         "Usage: `/fork <prompt>` — open a writable branch in a Lark "
@@ -364,9 +365,12 @@ def try_dispatch(text: str, ctx: AgentContext) -> tuple[bool, str | None]:
         "Changes stay on branch `nemo/fork-…` when you close it; nothing is "
         "merged automatically. Requires a git repository — use `/consult` "
         "for a read-only branch. `/fork close` ends it. Claude or Codex "
-        "agent."
+        "agent.\n\n"
+        "Prefix `--fresh` to start the branch from a CLEAN context — it gets "
+        "the project snapshot but none of this conversation."
       )
-    return True, f"__fork__:{arg}"
+    kind = "__fork_fresh__" if fresh else "__fork__"
+    return True, f"{kind}:{arg}"
 
   # /consult <prompt> — the read-only branch: same context, same tools, but
   # it can only READ the project (no edits, sandboxed). Useful for reviewing,
@@ -380,14 +384,17 @@ def try_dispatch(text: str, ctx: AgentContext) -> tuple[bool, str | None]:
     arg = (consult_m.group(1) or "").strip()
     if arg.lower() == "close":
       return True, "__fork_close__"
+    fresh, arg = strip_fresh_flag(arg)
     if not arg:
       return True, (
         "Usage: `/consult <prompt>` — open a READ-ONLY branch in a Lark "
         "sub-thread. It shares the current conversation context and has "
         "tools, but cannot modify project files (sandboxed). Multi-turn — "
         "keep replying in the thread. `/consult close` ends it. Claude or "
-        "Codex agent.")
-    return True, f"__consult__:{arg}"
+        "Codex agent. Prefix `--fresh` to start it from a clean context "
+        "instead of this conversation.")
+    kind = "__consult_fresh__" if fresh else "__consult__"
+    return True, f"{kind}:{arg}"
 
   # /esc — bare cancels the current turn; with trailing text, cancel then
   # send the text as a new message (case preserved from the original input).
@@ -524,11 +531,12 @@ def try_dispatch(text: str, ctx: AgentContext) -> tuple[bool, str | None]:
        "(incl. Bash), and works in its own git worktree of the project — it "
        "can edit/test there without touching your main workspace. Changes "
        "stay on branch `nemo/fork-…`; nothing is merged automatically. "
-       "Requires a git repo. Multi-turn; `/fork close` to end "
-       "(Claude/Codex)"),
+       "Requires a git repo. `/fork --fresh <prompt>` starts it with a clean "
+       "context. Multi-turn; `/fork close` to end (Claude/Codex)"),
       ("/consult <prompt>",
        "Open a **read-only** branch in a sub-thread: shares context and tools "
-       "but cannot modify project files. Multi-turn; `/consult close` to end "
+       "but cannot modify project files. `/consult --fresh <prompt>` starts "
+       "it with a clean context. Multi-turn; `/consult close` to end "
        "(Claude/Codex)"),
       ("/ping", "Status check"),
       ("/cost", "Session API cost"),
@@ -712,6 +720,24 @@ def try_dispatch(text: str, ctx: AgentContext) -> tuple[bool, str | None]:
 _NEEDS_SDK = ("__clear__", "__undo_clear__", "__esc__", "__queue__:",
               "__model__:", "__cd__:", "__agent__:",
               "__restart__", "__upgrade__")
+
+
+_FRESH_FLAG_RE = re.compile(
+  r"^--(?:fresh|clean)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+
+
+def strip_fresh_flag(arg: str) -> tuple[bool, str]:
+  """Split a leading `--fresh` / `--clean` from a branch prompt.
+
+  A clean-context branch starts with no parent transcript, so `/fork --fresh`
+  plus `/consult --fresh/--clean` are the two spellings. Only a LEADING flag
+  counts (a prompt may legitimately mention "fresh"), and the flag alone —
+  with no prompt — must read as a usage error, not as a one-word prompt.
+  """
+  m = _FRESH_FLAG_RE.match(arg.strip())
+  if not m:
+    return False, arg
+  return True, (m.group(1) or "").strip()
 
 
 def is_fork_close(text: str) -> bool:
