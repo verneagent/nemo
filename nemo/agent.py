@@ -3950,6 +3950,13 @@ async def main_loop(
       _turn_live_answer = ""
       _turn_live_sent = 0
       _turn_live_at = 0.0
+      # What the ⏱ answer line shows RIGHT NOW: the answer text as it
+      # streams, or — while the model is still reasoning — a grey tail of the
+      # newest thinking block (cards.thinking_preview). The answer stream, the
+      # thinking events and the elapsed clock all write through this one
+      # value, so the line always reflects the newest activity instead of
+      # freezing on an old narration while the Thinking panel grows.
+      _turn_preview = ""
       _turn_start = time.time()
       _turn_current_tool = ""
       # The tool shown in the status banner RIGHT NOW ("" once the turn moves
@@ -4213,7 +4220,7 @@ async def main_loop(
         return await channel.tick_entity_clock(
           ref,
           cards.entity_answer_content(
-            _turn_live_answer,
+            _turn_preview,
             elapsed=int(time.time() - _turn_start),
           ),
         )
@@ -4264,6 +4271,7 @@ async def main_loop(
         nonlocal _turn_rate_limit_notice, _turn_compact_notice
         nonlocal _turn_status_notice, _turn_saw_tool
         nonlocal _turn_live_answer, _turn_live_sent, _turn_live_at
+        nonlocal _turn_preview
 
         if isinstance(event, ProgressEvent):
           _turn_steps.append(cards.ThinkingStep(event.kind, event.summary))
@@ -4281,6 +4289,20 @@ async def main_loop(
             # so it doesn't linger behind the live progress.
             _turn_status_notice = ""
             _ensure_card()
+          if event.kind in ("thinking", "reasoning"):
+            # The ⏱ line follows the newest ACTIVITY text. A reasoning block
+            # produces no answer deltas, so without this the preview sat on
+            # an old narration (or stayed blank) while the Thinking panel
+            # kept growing — the card looked frozen although the model was
+            # working. Show the grey tail of the newest thinking instead; the
+            # next answer delta (or the clock) overwrites it.
+            preview = cards.thinking_preview(event.summary)
+            if preview:
+              _turn_preview = preview
+              if _turn_card_ref is not None:
+                _await_channel(channel.live_turn_answer(
+                  _turn_card_ref, preview,
+                  elapsed=int(time.time() - _turn_start)))
           # Progress refreshes coalesce (force=False); the first one paints the
           # card and must not be skipped.
           _update_working(
@@ -4316,6 +4338,7 @@ async def main_loop(
             _turn_live_answer = ""
             _turn_live_sent = 0
           _turn_live_answer += event.delta
+          _turn_preview = _turn_live_answer
           if _turn_card_ref is not None:
             now = time.monotonic()
             if (now - _turn_live_at >= 0.12
@@ -4323,7 +4346,7 @@ async def main_loop(
               _turn_live_sent = len(_turn_live_answer)
               _turn_live_at = now
               _await_channel(channel.live_turn_answer(
-                _turn_card_ref, _turn_live_answer,
+                _turn_card_ref, _turn_preview,
                 elapsed=int(time.time() - _turn_start)))
 
         elif isinstance(event, AnswerEvent):
@@ -4333,11 +4356,12 @@ async def main_loop(
           # once. A turn with narration before a tool call replaces the
           # narration with the newest complete message this way.
           _turn_live_answer = event.text
+          _turn_preview = _turn_live_answer
           _turn_live_sent = len(_turn_live_answer)
           _turn_live_at = time.monotonic()
           if _turn_card_ref is not None:
             _await_channel(channel.live_turn_answer(
-              _turn_card_ref, _turn_live_answer,
+              _turn_card_ref, _turn_preview,
               elapsed=int(time.time() - _turn_start)))
           # Don't create card for text-only responses — let them go as
           # plain text messages. Only update if card already exists.

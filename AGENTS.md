@@ -129,24 +129,51 @@ Lark-connected coding agent daemon. Repo focus:
   tapped-open panel; only a whole PUT does. So the live entity card renders
   the native panel `expanded: False` (the user taps it open), streams the
   answer into its own element and appends steps — and every mid-turn
-  whole-PUT trigger is removed: `build_entity_working_card`'s header title
-  is CONSTANT ("Working..."), not `_elapsed_title` (a header change can
-  only be a PUT), and the elapsed timer lives in the status element
-  (`entity_status_content(elapsed=…)`), which is patched in place.
+  whole-PUT trigger is removed: `build_entity_working_card` carries NO
+  header at all (the old grey "Working..." band repeated what the body
+  already shows, and a header can only change via a whole PUT), and the
+  elapsed timer lives on the answer element
+  (`entity_answer_content`), which is patched in place.
   Structural changes (an answered/pending question appearing) still PUT
   and do reset the panel — accepted. The legacy transport keeps
-  `expanded: True`: it is PATCHed whole on every refresh and has no click
-  route, so open is the least-bad state. A per-message `asyncio.Lock`
+  `expanded: True` AND its escalating header: it is PATCHed whole on every
+  refresh, has no click route, and its header is the only place its
+  elapsed time can live. A per-message `asyncio.Lock`
   serialises every entity write so CardKit's strictly-increasing
   `sequence` follows arrival order. An earlier design put a daemon-owned
   `think_toggle` BUTTON on the live card; it was reverted because Lark
   spins a loading indicator on every card-button click for the callback
   RTT (no property disables it) — the user rejected the spinner and the
-  delay. Pinned by `test_the_entity_header_title_never_escalates`,
+  delay. Pinned by `test_the_entity_working_card_has_no_header`,
   `test_the_elapsed_timer_never_costs_a_whole_put`,
   `test_the_entity_card_renders_the_native_thinking_panel_collapsed` and
   the permanent control `test_control_a_header_change_would_rebuild_the_card`.
-- **The elapsed clock ticks on a fixed cadence, and only the status
+- **The ⏱ line previews the NEWEST activity, not just the answer.** A
+  reasoning block emits no answer deltas, so a thinking-heavy turn used to
+  leave the preview frozen on an old narration (or blank) while the
+  Thinking panel grew — reported as "时间后面那个预览…Thinking 里边更新了很多，
+  但是预览好像不怎么变" (2026-12-12). A `ProgressEvent` of kind
+  thinking/reasoning now writes `cards.thinking_preview(event.summary)` to
+  the same answer element: the TAIL of the newest thinking, flattened to
+  one line, escaped, truncated (`THINKING_PREVIEW_CHARS`) and greyed so it
+  cannot read as the answer. Answer deltas / the completed answer replace
+  it, and the elapsed clock repaints `_turn_preview` (the single value all
+  three writers share) through silent stretches. Pinned by
+  `test_the_preview_follows_the_newest_thinking_while_reasoning`,
+  `test_thinking_preview_is_a_grey_one_line_tail`.
+- **Every tool call in one assistant message gets its own timeline line.**
+  `claude_turn` used to keep a single `tool_summary` overwritten per block,
+  so a batched Read+Grep+Bash rendered as one "Bash: …" line, and a message
+  that also carried text emitted no tool line at all — the panel then read
+  as if the model only ever ran Bash (2026-12-12, "工具调用总是 Bash").
+  `_message_tool_summaries` returns one summary per `ToolUseBlock`, in the
+  model's order, emitted AFTER any answer text while the text keeps
+  `last_emitted = "answer"` (the tools belong to the same message, so a
+  Result right after is still a completed answer, not an incomplete tail).
+  Pinned by `test_every_tool_call_in_one_message_gets_its_own_timeline_line`,
+  `test_a_message_with_text_and_a_tool_still_records_the_tool` + the
+  permanent control `test_control_last_tool_only_hides_the_rest_of_a_batch`.
+- **The elapsed clock ticks on a fixed cadence, and only the answer
   element.** The ⏱ line used to be repainted only when the turn emitted an
   event, so a silent stretch (a long tool call, a slow first token) froze
   the number and the next event LEAPT it 2–3 s forward — read by the user
@@ -155,7 +182,7 @@ Lark-connected coding agent daemon. Repo focus:
   within ~1 s). `_run_elapsed_clock` (agent, `CARDKIT_CLOCK_INTERVAL` =
   1.0 s, `NEMO_CARDKIT_CLOCK_INTERVAL`) calls
   `Channel.tick_entity_clock`, whose only write is a `patch_element` of
-  the status element — never a plan, a whole PUT or a replacement, so it
+  the answer element (the line it shares with the streaming text) — never a plan, a whole PUT or a replacement, so it
   cannot reset the tapped-open panel or resurrect a finished card. It is
   armed only when `cardkit_entity_ready` is true (the legacy card's ⏱ is
   in its header, so that transport has nothing element-shaped to tick —
@@ -167,13 +194,13 @@ Lark-connected coding agent daemon. Repo focus:
   marker) or replaces it after a degradation, and later ticks SKIP it —
   skip, not stop: a rollover freezes the old part with `force=True` in
   the MIDDLE of a turn, so "final card" must never end the clock (the
-  agent's cancel at the turn's end does). A live card with no status
+  agent's cancel at the turn's end does). A live card with no answer
   element (an interrupt card) has nothing to paint and ends it —
   patching a missing element is a business error, and an unclassified one
   degrades a healthy entity — pinned by
-  `test_the_elapsed_clock_patches_only_the_status_element`,
-  `test_the_clock_skips_a_card_without_a_status_element`,
-  `test_the_clock_skips_a_status_it_already_painted`,
+  `test_the_elapsed_clock_patches_only_the_answer_element`,
+  `test_the_clock_skips_a_card_without_an_answer_element`,
+  `test_the_clock_skips_an_answer_it_already_painted`,
   `test_the_clock_never_repaints_a_final_card`,
   `test_the_clock_ignores_a_legacy_card`, the agent-side
   `test_the_elapsed_clock_ticks_through_a_silent_turn` and the permanent

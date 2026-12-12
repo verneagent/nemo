@@ -856,8 +856,9 @@ class LarkChannel(Channel):
     The working card's Thinking panel needs no special handling: it is the
     native collapsible_panel and its client-local open state survives every
     op this path can emit for it (status / answer element PATCHes and
-    timeline appends). ``build_entity_working_card`` keeps the header title
-    constant precisely so no whole PUT is emitted mid-turn.
+    timeline appends). ``build_entity_working_card`` carries NO header
+    precisely so no whole PUT is emitted mid-turn (a header can only change
+    via a whole PUT, and that collapses the panel).
     """
     if not ref.card_id:
       # Legacy transport. Strip CardKit's element ids exactly like the
@@ -1026,8 +1027,8 @@ class LarkChannel(Channel):
 
     Deliberately narrow — it never builds a card, never plans, and never
     replaces one. The elapsed line is cosmetic, so it must be incapable of
-    the two things a stray tick could do to a finished card: PUT it back to
-    "Working..." or degrade its entity. An answer element that is gone (the
+    the two things a stray tick could do to a finished card: PUT the working
+    card back or degrade its entity. An answer element that is gone (the
     Done card, the frozen rollover part, an interrupt card — none of them
     has one) is skipped, never patched.
     """

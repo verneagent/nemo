@@ -1488,7 +1488,7 @@ def test_a_legacy_turn_card_update_strips_element_ids():
 
   sent = progress.call_args[0][1]
   assert "element_id" not in json.dumps(sent)
-  assert sent["header"]["title"]["content"] == "Working..."
+  assert sent["body"]["elements"][1]["content"] == "`Read`"
   # The caller's render is untouched (the strip is a copy).
   assert any("element_id" in el for el in entity_card["body"]["elements"])
 

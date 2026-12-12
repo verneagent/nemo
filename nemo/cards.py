@@ -1855,9 +1855,9 @@ def _working_elements(
 #
 # Everything else (answered/pending questions, stop button) is structural:
 # when it changes, the card is rebuilt wholesale (build_entity_working_card
-# → PUT). The header title is deliberately CONSTANT here, unlike the legacy
-# card's escalating one: a header change is a whole-card PUT, and a PUT
-# resets the collapsible_panel's client-local open state — see
+# → PUT). The card carries NO header at all, unlike the legacy working
+# card: a header can only change via a whole PUT, and a PUT resets the
+# collapsible_panel's client-local open state — see
 # build_entity_working_card. The DONE card always goes through the
 # canonical build_turn_card, so the FINAL card is byte-identical to the
 # legacy transport's regardless of how the working phase was rendered.
@@ -1964,6 +1964,34 @@ def entity_answer_content(answer: str = "", *, elapsed: int = 0) -> str:
   return f"{time_prefix}  {answer}"
 
 
+#: How much of the newest thinking text the ⏱ preview line carries. One
+#: glanceable line on a phone; the timeline holds the full text.
+THINKING_PREVIEW_CHARS = 160
+
+
+def thinking_preview(summary: str, limit: int = THINKING_PREVIEW_CHARS) -> str:
+  """One grey line previewing the newest thinking, for the ⏱ answer line.
+
+  While the model reasons there are no answer deltas, so the live answer
+  element used to sit on an old narration (or stay blank) even though the
+  Thinking panel kept growing. This puts the TAIL of the newest thinking
+  block there instead — the end of a thought is what the model is currently
+  on — flattened to one line, escaped (thinking is plain text, not the
+  user's markdown) and wrapped in a grey ``<font>`` so it never reads as
+  the answer itself.
+
+  Returns "" for blank input (the caller then leaves the line alone). The
+  caller overwrites the preview with the answer text as soon as deltas
+  arrive, so this is only ever the "no answer yet" state.
+  """
+  text = " ".join(_sanitize_markdown(summary).split())
+  if not text:
+    return ""
+  if len(text) > limit:
+    text = "…" + text[-limit:]
+  return f"<font color='grey'>{_escape_md(text)}</font>"
+
+
 def entity_step_element(index: int, step: ThinkingStep) -> JsonObject:
   """Render ONE timeline step as an append-only child of the timeline.
 
@@ -2039,14 +2067,16 @@ def build_entity_working_card(
   Phase mirror of ``build_turn_card(phase="working")``: same stop button,
   same answered/pending renderers. Two deliberate differences:
 
-  * The header title is CONSTANT ("Working..."), not the legacy escalating
-    ``_elapsed_title``. A header change is a whole-card PUT (CardKit can
-    only rewrite elements), and a PUT rebuilds the card server-side, which
-    resets the Thinking panel's CLIENT-local open state — the user's tap
-    would be undone by Lark itself. The elapsed time lives on the answer
-    element (``entity_answer_content``), which is patched in place and
-    never disturbs the panel. Pinned by
-    ``test_the_entity_header_title_never_escalates``.
+  * The card carries NO header. The old grey "Working..." band only repeated
+    what the body already shows (the ⏱ clock, the current-tool line, the stop
+    button), and any header is a whole-card PUT to change — a PUT rebuilds
+    the card server-side and resets the Thinking panel's CLIENT-local open
+    state, so the header could never carry live information without
+    collapsing the panel under the user's finger. With no header there is no
+    title to keep constant and that risk class is gone entirely; the state
+    signal lives on the DONE card's green "Done ✓" header, which is a final
+    replacement anyway. Pinned by
+    ``test_the_entity_working_card_has_no_header``.
   * The timeline header carries NO group count (legacy shows
     "Thinking (N)"): the header cannot change on an append without an
     extra op per group boundary, and the Done card shows the canonical
@@ -2099,12 +2129,8 @@ def build_entity_working_card(
   elements.append(_stop_button(chat_id, stop_action))
   return {
     "schema": "2.0",
-    "header": {
-      # Constant on purpose — see the docstring: a header change is a whole
-      # PUT and would collapse the panel under the user's finger.
-      "title": {"tag": "plain_text", "content": "Working..."},
-      "template": "grey",
-    },
+    # No header on purpose — see the docstring: a header can only change via
+    # a whole PUT, and a PUT collapses the Thinking panel the user opened.
     "body": {"direction": "vertical", "elements": elements},
     "config": _card_config(elements),
   }

@@ -16,6 +16,7 @@ from nemo.cards import (
   _usage_text,
   _collapsible_thinking, _render_tool_lines,
   build_entity_working_card, entity_status_content, entity_answer_content,
+  thinking_preview,
   entity_step_element, entity_step_id, entity_timeline_children,
   ANSWER_ELEMENT_ID, STATUS_ELEMENT_ID, TIMELINE_ELEMENT_ID,
   LARK_CARD_BYTE_LIMIT, TIMELINE_CHAR_BUDGET, MAX_CHARTS_PER_CARD,
@@ -2751,6 +2752,27 @@ def test_entity_answer_content_keeps_a_block_leading_answer_on_its_own_line():
     "<font color='grey'>⏱ 1s</font>  \n- one\n- two")
 
 
+def test_thinking_preview_is_a_grey_one_line_tail():
+  """The ⏱ line previews the NEWEST thinking while no answer streams.
+
+  Thinking is not the user's markdown: it is flattened to one line, escaped
+  (a stray ``<``/``*`` must not leak formatting onto the card) and greyed so
+  it cannot be mistaken for the answer. The TAIL is kept — the end of a
+  thought is what the model is currently on.
+  """
+  assert thinking_preview("") == ""
+  assert thinking_preview("  \n ") == ""
+  assert thinking_preview("looking at `a.py` <b>") == (
+    "<font color='grey'>looking at `a.py` ‹b›</font>")
+  # Newlines collapse: the preview is one line, never a second paragraph.
+  assert "\n" not in thinking_preview("line one\n\nline two")
+  long = "head " * 100 + "TAIL"
+  out = thinking_preview(long)
+  assert out.startswith("<font color='grey'>… head")
+  assert out.endswith("TAIL</font>")
+  assert len(out) <= len("<font color='grey'></font>") + 1 + 160
+
+
 def test_entity_step_ids_are_positional():
   assert entity_step_id(0) == "step_0"
   assert entity_step_id(42) == "step_42"
@@ -2825,11 +2847,10 @@ def test_build_entity_working_card_structure():
   card = build_entity_working_card(
     steps=[], current_tool="Bash", chat_id="oc_1")
   assert card["schema"] == "2.0"
-  assert card["header"]["template"] == "grey"
-  # Constant title (a header change would be a whole PUT — see
-  # test_the_entity_header_title_never_escalates); the timer is on the
-  # answer line, written directly by the elapsed clock.
-  assert card["header"]["title"]["content"] == "Working..."
+  # No header: the old grey "Working..." band repeated what the body shows,
+  # and a header can only change via a whole PUT (which collapses the
+  # Thinking panel). See test_the_entity_working_card_has_no_header.
+  assert "header" not in card
   elements = card["body"]["elements"]
   # The answer element comes FIRST so ``⏱ 12s  <answer>`` sits above the
   # current-tool line (the status element).
@@ -2867,10 +2888,9 @@ def test_build_entity_working_card_carries_steps_and_questions():
     "action": "fork_stop:t1", "chat_id": "oc_1"}
 
 
-def test_entity_card_shares_the_stop_button_and_template_with_legacy():
+def test_entity_card_shares_the_stop_button_with_legacy():
   entity = build_entity_working_card(chat_id="oc_1")
   legacy = build_turn_card("working", elapsed=5, chat_id="oc_1")
-  assert entity["header"]["template"] == legacy["header"]["template"]
   e_stop = [el for el in entity["body"]["elements"]
             if el["tag"] == "column_set"][0]
   l_stop = [el for el in legacy["body"]["elements"]
@@ -2878,20 +2898,22 @@ def test_entity_card_shares_the_stop_button_and_template_with_legacy():
   assert e_stop == l_stop
 
 
-def test_the_entity_header_title_never_escalates():
-  """A header change is a whole-card PUT, and a PUT resets the Thinking
-  panel's client-local open state. The entity card therefore keeps a
-  constant title; the elapsed time lives in the ANSWER element, the only
-  element the clock patches. The LEGACY card (never updated element-wise)
-  keeps the escalating title."""
-  assert build_entity_working_card()["header"]["title"]["content"] == (
-    "Working...")
-  # The clock's value never reaches the header — it goes to the answer line.
-  assert "1m 35s" in entity_answer_content("", elapsed=95)
-  assert entity_answer_content("", elapsed=95) != entity_answer_content(
-    "", elapsed=5)
-  # Control: the legacy title really does change across those values — so a
-  # shared implementation would have escalated the entity card too.
+def test_the_entity_working_card_has_no_header():
+  """The working card carries no header at all.
+
+  The grey "Working..." title was information-free (the ⏱ clock, current-tool
+  line and stop button already say it) and could never carry live text: a
+  header change is a whole-card PUT, and a PUT resets the Thinking panel's
+  CLIENT-local open state. Removing the header removes that whole risk class
+  — there is no title left to escalate. The state signal stays on the DONE
+  card's green "Done ✓" header, which is a final replacement anyway.
+  """
+  assert "header" not in build_entity_working_card()
+  # The DONE card keeps its completion header (color + state word), and the
+  # LEGACY working card keeps its escalating one: that card's elapsed time
+  # lives in the header (it has no element transport to patch).
+  assert build_turn_card("done", body="x")["header"]["title"]["content"] == (
+    "Done ✓")
   assert len({_elapsed_title(e) for e in (0, 25, 65)}) == 3
 
 

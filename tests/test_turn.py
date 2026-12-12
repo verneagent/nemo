@@ -429,6 +429,89 @@ def test_tool_use_turn():
   assert tool_events[1].first is False
 
 
+def test_every_tool_call_in_one_message_gets_its_own_timeline_line():
+  """A batched message must show ALL of its tool calls, not just the last.
+
+  The old code kept a single ``tool_summary`` and overwrote it per block, so a
+  Read+Grep+Bash batch rendered as one "Bash: …" line — the reason the live
+  card looked like the model only ever ran Bash.
+  """
+  messages = [
+    FakeAssistantMessage(content=[
+      FakeToolUseBlock(name="Read", input={"file_path": "/a/b.py"}, id="t1"),
+      FakeToolUseBlock(name="Grep", input={"pattern": "needle"}, id="t2"),
+      FakeToolUseBlock(name="Bash",
+                       input={"command": "ls", "description": "list"}, id="t3"),
+    ]),
+    FakeAssistantMessage(content=[FakeTextBlock(text="done")]),
+    FakeResultMessage(),
+  ]
+  events = []
+  async def _run():
+    with mock.patch.dict("sys.modules", _sdk_modules()):
+      await run_turn(FakeClient(messages), "q", events.append)
+  asyncio.run(_run())
+  tools = [e for e in events
+           if isinstance(e, ProgressEvent) and e.kind == "tool"]
+  assert [e.summary for e in tools] == [
+    "Read: b.py", "Grep: needle", "Bash: list"]
+  assert [e.first for e in tools] == [True, False, False]
+
+
+def test_a_message_with_text_and_a_tool_still_records_the_tool():
+  """Text in the same message must not swallow the tool line — and the turn
+  still counts as ANSWERED (the text keeps ``last_emitted``), so a Result
+  right after does not raise IncompleteTurnError."""
+  messages = [
+    FakeAssistantMessage(content=[
+      FakeTextBlock(text="Let me check."),
+      FakeToolUseBlock(name="Read", input={"file_path": "/a/b.py"}, id="t1"),
+    ]),
+    FakeAssistantMessage(content=[FakeTextBlock(text="done")]),
+    FakeResultMessage(),
+  ]
+  events = []
+  async def _run():
+    with mock.patch.dict("sys.modules", _sdk_modules()):
+      await run_turn(FakeClient(messages), "q", events.append)
+  asyncio.run(_run())
+  assert any(isinstance(e, AnswerEvent) and e.text == "Let me check."
+             for e in events)
+  assert any(isinstance(e, ProgressEvent) and e.kind == "tool"
+             and e.summary == "Read: b.py" for e in events)
+  assert any(isinstance(e, DoneEvent) for e in events)
+
+
+def test_control_last_tool_only_hides_the_rest_of_a_batch():
+  """Permanent control: the old last-block-only rule emits ONE line for the
+  same three-call message — the regression the fix removed."""
+  from nemo.cards import tool_use_summary
+
+  messages = [
+    FakeAssistantMessage(content=[
+      FakeToolUseBlock(name="Read", input={"file_path": "/a/b.py"}, id="t1"),
+      FakeToolUseBlock(name="Grep", input={"pattern": "needle"}, id="t2"),
+      FakeToolUseBlock(name="Bash",
+                       input={"command": "ls", "description": "list"}, id="t3"),
+    ]),
+    FakeAssistantMessage(content=[FakeTextBlock(text="done")]),
+    FakeResultMessage(),
+  ]
+  events = []
+  async def _run():
+    with mock.patch.dict("sys.modules", _sdk_modules()), \
+         mock.patch(
+           "nemo.claude_turn._message_tool_summaries",
+           lambda blocks: (
+             [tool_use_summary(blocks[-1].name, blocks[-1].input)]
+             if blocks else [])):
+      await run_turn(FakeClient(messages), "q", events.append)
+  asyncio.run(_run())
+  tools = [e for e in events
+           if isinstance(e, ProgressEvent) and e.kind == "tool"]
+  assert [e.summary for e in tools] == ["Bash: list"]
+
+
 def test_task_lifecycle():
   """TaskStarted and TaskNotification should emit corresponding events."""
   messages = [

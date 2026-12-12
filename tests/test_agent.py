@@ -1234,6 +1234,60 @@ def test_the_live_preview_restarts_at_each_assistant_message(tmp_path):
   assert channel.live[-1] == "The answer is here: " * 3 + " Done."
 
 
+class _ThinkingAgent(_FakeAgent):
+  """A thinking block, a silent stretch, then the final answer."""
+
+  async def run_turn(self, _prompt, on_event):
+    def _think():
+      on_event(ProgressEvent(
+        kind="thinking",
+        summary="先确认 header 有没有意义。" * 12 + " 正在检查 cards.py 的预览",
+        first=True))
+
+    def _rest():
+      on_event(AnswerEvent("final"))
+      on_event(DoneEvent(cost=0.0, usage={"input_tokens": 1}))
+
+    await asyncio.to_thread(_think)
+    await asyncio.sleep(0.2)
+    await asyncio.to_thread(_rest)
+    return 0.0, {"input_tokens": 1}
+
+
+def test_the_preview_follows_the_newest_thinking_while_reasoning(tmp_path):
+  """The ⏱ line must track THINKING, not freeze on an old answer.
+
+  A reasoning block produces no answer deltas, so the preview used to sit on
+  an old narration (or stay blank) while the Thinking panel grew — the user
+  read it as "preview doesn't change even though thinking updates a lot".
+  The newest thinking's TAIL now owns the line (grey, so it never reads as
+  the answer), and the elapsed clock keeps repainting it through a silent
+  stretch. The next answer delta replaces it.
+  """
+
+  class _PreviewChannel(_ClockChannel):
+    def __init__(self):
+      super().__init__()
+      self.live: list[str] = []
+
+    async def live_turn_answer(self, _ref, text, *, elapsed=0):
+      self.live.append(text)
+
+  channel = _PreviewChannel()
+  _run_clock_turn(tmp_path, channel, agent=_ThinkingAgent())
+
+  # The thinking block was pushed onto the ⏱ line, grey + tail-truncated.
+  assert channel.live
+  first = channel.live[0]
+  assert first.startswith("<font color='grey'>")
+  assert "正在检查 cards.py" in first
+  assert "先确认 header 有没有意义" * 12 not in first  # head was elided
+  # The clock repaints that same preview while the model is silent.
+  assert any("<font color='grey'>" in tick for tick in channel.ticks)
+  # The answer replaces the thinking preview once it arrives.
+  assert channel.live[-1] == "final"
+
+
 class _ClockChannel(_QueuedChannel):
   """Entity-ready fake that records every elapsed-clock repaint."""
 

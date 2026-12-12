@@ -292,6 +292,21 @@ _EMPTY_RESPONSE_PLACEHOLDERS: frozenset[str] = frozenset({
 })
 
 
+def _message_tool_summaries(blocks: list[object]) -> list[str]:
+  """One summary per tool call in ONE assistant message, in the model's order.
+
+  Every ToolUseBlock is kept. Keeping only the last one hid a batched
+  Read+Grep+Bash down to its final call, which made the live card look like
+  the model only ever ran Bash (2026-12-12, "工具调用总是 Bash").
+  """
+  from claude_agent_sdk import ToolUseBlock
+  return [
+    tool_use_summary(b.name, b.input)
+    for b in blocks
+    if isinstance(b, ToolUseBlock)
+  ]
+
+
 def _is_empty_response_text(text: str) -> bool:
   """True when text is the CLI's empty-completion placeholder, not an answer.
 
@@ -1133,14 +1148,14 @@ async def _single_turn(
     if isinstance(message, AssistantMessage):
       text_parts: list[str] = []
       thinking_parts: list[str] = []
-      tool_summary = ""
+      tool_blocks: list[object] = []
       for block in message.content:
         if isinstance(block, ThinkingBlock) and block.thinking:
           thinking_parts.append(block.thinking)
         elif isinstance(block, TextBlock) and block.text:
           text_parts.append(block.text)
         elif isinstance(block, ToolUseBlock):
-          tool_summary = tool_use_summary(block.name, block.input)
+          tool_blocks.append(block)
           tool_names[block.id] = block.name
           if block.name == "Monitor":
             monitor_inputs[block.id] = block.input
@@ -1154,13 +1169,7 @@ async def _single_turn(
         last_thinking = thinking_text
 
       text = "\n".join(text_parts)
-      if not text and message.content:
-        if tool_summary:
-          is_first = not progress_started
-          progress_started = True
-          on_event(ProgressEvent(kind="tool", summary=tool_summary, first=is_first))
-          last_emitted = "progress"
-      elif text:
+      if text:
         if _is_empty_response_text(text):
           # The CLI's empty-completion placeholder ("No response
           # requested.") — not a real answer. Skip it: emitting it would
@@ -1197,6 +1206,23 @@ async def _single_turn(
             pending_tasks=len(pending_tasks),
           ))
           last_emitted = "answer"
+
+      # EVERY tool call gets its own timeline line, in the order the model
+      # issued them. Keeping only the LAST ToolUseBlock of a message hid a
+      # batched Read+Grep+Bash down to its final call, and skipping the tools
+      # entirely when the same message also carried text meant a message with
+      # an explanation could show no tool at all — the panel then read as if
+      # the model only ever ran Bash (2026-12-12, oc_…: "工具调用总是 Bash").
+      # Emitted after the text so the timeline keeps the model's order. The
+      # text keeps ``last_emitted = "answer"``: the tools belong to the same
+      # assistant message, so a turn that ends right there is still a
+      # completed answer, not an incomplete thinking/tool tail.
+      for summary in _message_tool_summaries(tool_blocks):
+        is_first = not progress_started
+        progress_started = True
+        on_event(ProgressEvent(kind="tool", summary=summary, first=is_first))
+      if tool_blocks and last_emitted != "answer":
+        last_emitted = "progress"
 
     elif isinstance(message, TaskStartedMessage):
       pending_tasks.add(message.task_id)
