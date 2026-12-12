@@ -242,8 +242,16 @@ def _format_token_snapshot(ctx: AgentContext) -> str:
 # Special responses starting with __ are action codes handled by agent.py.
 
 
-def try_dispatch(text: str, ctx: AgentContext) -> tuple[bool, str | None]:
-  """Check text against all commands. Returns (handled, response)."""
+def try_dispatch(
+  text: str, ctx: AgentContext, *, internal: bool = False,
+) -> tuple[bool, str | None]:
+  """Check text against all commands. Returns (handled, response).
+
+  ``internal`` marks a message the daemon synthesised itself (the /model
+  and /agent pickers push an internal ``/model <name>`` back into the
+  loop after Submit). Only an internal ``/model <name>`` is a *selection*;
+  a user typing ``/model <text>`` means "filter the picker".
+  """
   t = text.strip().lower()
   if not t.startswith("/"):
     return False, None
@@ -263,15 +271,23 @@ def try_dispatch(text: str, ctx: AgentContext) -> tuple[bool, str | None]:
     from .agent_factory import is_model_compatible, model_catalog_for_agent
     parts = text.strip().split(None, 1)
     if len(parts) >= 2:
-      new_model = parts[1].strip()
-      if not is_model_compatible(ctx.agent, new_model, ctx.project_dir):
+      arg = parts[1].strip()
+      if not internal:
+        # Trailing text is a FILTER, not a selection: it narrows the
+        # picker to matching models instead of switching outright. A
+        # partial name used to be rejected as "Unknown model"; now it
+        # opens the picker showing what it matches.
+        return True, f"__model_picker__:{arg}"
+      # Internal synthetic message from the picker's Submit handler —
+      # this one really is a selection.
+      if not is_model_compatible(ctx.agent, arg, ctx.project_dir):
         catalog = model_catalog_for_agent(ctx.agent, ctx.project_dir)
         listing = _format_model_catalog(catalog)
         return True, (
-          f"Unknown model `{new_model}` for agent **{ctx.agent}**.\n\n"
+          f"Unknown model `{arg}` for agent **{ctx.agent}**.\n\n"
           f"{listing}"
         )
-      return True, f"__model__:{new_model}"
+      return True, f"__model__:{arg}"
     # No argument — emit an interactive picker card. The main loop
     # builds the option list (so the card stays in sync with whatever
     # model_catalog_for_agent returns at click time) and sends the
@@ -508,8 +524,8 @@ def try_dispatch(text: str, ctx: AgentContext) -> tuple[bool, str | None]:
     from .agent_factory import AGENT_KINDS
     _agent_opts = "\\|".join(sorted(AGENT_KINDS))
     rows = [
-      ("/model", "Show current model"),
-      ("/model <name>", "Switch model"),
+      ("/model", "Pick a model"),
+      ("/model <filter>", "Pick a model matching <filter>"),
       ("/agent", "Show current agent"),
       (f"/agent <{_agent_opts}>",
        "Switch coding agent (resets to its default model)"),

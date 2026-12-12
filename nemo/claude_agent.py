@@ -1700,7 +1700,7 @@ class ClaudeCodingAgent(CodingAgent):
       "- /norm remove <name> — remove a norm\n"
       "- /mention on|off — toggle @mention requirement\n"
       "- /name <name> — rename the current group\n"
-      "- /model <name> — switch model\n"
+      "- /model [filter] — pick a model (text filters the list)\n"
       "When users ask to do these things in natural language, tell them "
       "the exact slash command to use. Do NOT try to execute them yourself.\n\n"
       "Chat history is stored in a SQLite DB. To find past messages:\n"

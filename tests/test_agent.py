@@ -2553,7 +2553,9 @@ def test_model_switch_to_preset_sets_endpoint_and_remote_name(tmp_path):
     IncomingMessage(
       event_type="im.message.receive_v1", chat_id="oc_test",
       sender_id="ou_user", message_id="om_switch", msg_type="text",
-      text="/model deepseek-v4-pro", create_time="1",
+      # Internal = the picker's Submit route: a user-typed `/model <text>`
+      # is a filter, so a real selection arrives synthesised like this.
+      text="/model deepseek-v4-pro", create_time="1", is_internal=True,
     ),
     IncomingMessage(
       event_type="im.message.receive_v1", chat_id="oc_test",
@@ -2639,12 +2641,12 @@ def test_model_switch_isolates_session_per_endpoint(tmp_path):
     IncomingMessage(
       event_type="im.message.receive_v1", chat_id="oc_test",
       sender_id="ou_user", message_id="om_to_deepseek", msg_type="text",
-      text="/model deepseek-v4-pro", create_time="1",
+      text="/model deepseek-v4-pro", create_time="1", is_internal=True,
     ),
     IncomingMessage(
       event_type="im.message.receive_v1", chat_id="oc_test",
       sender_id="ou_user", message_id="om_back_to_opus", msg_type="text",
-      text="/model claude-opus-4-7", create_time="2",
+      text="/model claude-opus-4-7", create_time="2", is_internal=True,
     ),
     IncomingMessage(
       event_type="im.message.receive_v1", chat_id="oc_test",
@@ -2727,12 +2729,12 @@ def test_model_swap_within_same_endpoint_keeps_session(tmp_path):
     IncomingMessage(
       event_type="im.message.receive_v1", chat_id="oc_test",
       sender_id="ou_user", message_id="om_to_sonnet", msg_type="text",
-      text="/model claude-sonnet-4-6", create_time="1",
+      text="/model claude-sonnet-4-6", create_time="1", is_internal=True,
     ),
     IncomingMessage(
       event_type="im.message.receive_v1", chat_id="oc_test",
       sender_id="ou_user", message_id="om_to_haiku", msg_type="text",
-      text="/model claude-haiku-4-5", create_time="2",
+      text="/model claude-haiku-4-5", create_time="2", is_internal=True,
     ),
     IncomingMessage(
       event_type="im.message.receive_v1", chat_id="oc_test",
@@ -2968,6 +2970,106 @@ def test_model_picker_submit_switches_model(tmp_path):
   assert "claude-sonnet-4-6" in blob
 
 
+def test_model_filter_narrows_the_picker_options():
+  """`/model opus` filters the dropdown. Matching legacy slugs stay
+  reachable through the filter (they are omitted from the unfiltered
+  picker), and matching is a case-insensitive substring over both the
+  label and the canonical name."""
+  from nemo.agent import _model_picker_options
+
+  with mock.patch("nemo.presets.load_presets", return_value={}):
+    narrowed = _model_picker_options("claude", "", "OPUS")
+    everything = _model_picker_options("claude", "", "")
+
+  names = [name for _label, name in narrowed]
+  assert names, narrowed
+  assert all("opus" in name for name in names), narrowed
+  # Alias + visible family + legacy legacy slugs matching the filter.
+  assert "opus" in names
+  assert "claude-opus-5" in names
+  assert "claude-opus-4-7" in names
+  # …but the unfiltered picker still hides legacy slugs.
+  assert "claude-opus-4-7" not in [name for _l, name in everything]
+
+
+def test_model_filter_label_neutralizes_card_markup():
+  """The filter is arbitrary user text echoed into the card — it must
+  not smuggle a tag or a code-span terminator in, and it is capped."""
+  from nemo.agent import _model_filter_label
+
+  assert _model_filter_label("<font color='red'>x</font>") \
+    == "‹font color='red'›x‹/font›"
+  assert "`" not in _model_filter_label("a`b")
+  assert len(_model_filter_label("x" * 100)) == 61  # 60 + ellipsis
+
+
+def test_send_model_picker_narrows_the_dropdown():
+  """`_send_model_picker(filter_text=…)` renders a card whose dropdown
+  holds only the matches, and says so in the footer hint."""
+  from nemo.agent import _send_model_picker
+  from nemo.commands import AgentContext
+
+  class _CardChannel:
+    token = "tok"
+
+    def __init__(self):
+      self.cards: list[object] = []
+
+    async def send_card(self, _chat_id, card):
+      self.cards.append(card)
+      return "om_card"
+
+  ch = _CardChannel()
+  ctx = AgentContext(model="claude-opus-5", project_dir="", start_time=0)
+  ctx.agent = "claude"
+  db = _FakeDB("")
+  with mock.patch("nemo.presets.load_presets", return_value={}):
+    asyncio.run(_send_model_picker(
+      ch, "oc_test", "", ctx, db, filter_text="haiku"))
+
+  assert len(ch.cards) == 1
+  card = ch.cards[0]
+  form = next(e for e in card["body"]["elements"] if e["tag"] == "form")
+  select = next(e for e in form["elements"] if e["tag"] == "select_static")
+  values = {o["value"] for o in select["options"]}
+  assert values == {"model_switch:claude-haiku-4-5", "model_switch:haiku"}
+  blob = json.dumps(card)
+  assert "matching `haiku`" in blob
+
+
+def test_send_model_picker_reports_a_filter_with_no_matches():
+  """A filter that matches nothing must say so and list the catalog —
+  never send an empty dropdown."""
+  from nemo.agent import _send_model_picker
+  from nemo.commands import AgentContext
+
+  class _CardChannel:
+    token = "tok"
+
+    def __init__(self):
+      self.cards: list[object] = []
+
+    async def send_card(self, _chat_id, card):
+      self.cards.append(card)
+      return "om_card"
+
+  ch = _CardChannel()
+  ctx = AgentContext(model="claude-opus-5", project_dir="", start_time=0)
+  ctx.agent = "claude"
+  db = _FakeDB("")
+  send = mock.AsyncMock()
+  with mock.patch("nemo.presets.load_presets", return_value={}), \
+       mock.patch("nemo.agent._send_response", new=send):
+    asyncio.run(_send_model_picker(
+      ch, "oc_test", "", ctx, db, filter_text="no-such-model"))
+
+  assert ch.cards == []
+  send.assert_awaited_once()
+  body = send.await_args.args[2]
+  assert "No model matches `no-such-model`" in body
+  assert "claude-opus-5" in body  # catalog listing still shown
+
+
 def test_model_picker_submit_unauthorized_is_ignored(tmp_path):
   """A submit from a sender who is not the operator/coowner/guest must
   NOT swap the model — otherwise any chat member could hijack /model
@@ -3115,8 +3217,10 @@ def test_codex_agent_rejects_claude_model_switch(tmp_path):
       sender_id="ou_user",
       message_id="om_model",
       msg_type="text",
+      # Internal selection (a stale picker submitted after /agent codex).
       text="/model claude-sonnet-4-6",
       create_time="1",
+      is_internal=True,
     ),
     IncomingMessage(
       event_type="im.message.receive_v1",
@@ -4475,7 +4579,7 @@ def test_ctx_model_holds_display_name_so_model_commands_distinguish(tmp_path):
     IncomingMessage(
       event_type="im.message.receive_v1", chat_id="oc_test",
       sender_id="ou_user", message_id="om_to_oc", msg_type="text",
-      text="/model oc-deepseek-v4-flash", create_time="1",
+      text="/model oc-deepseek-v4-flash", create_time="1", is_internal=True,
     ),
     IncomingMessage(
       event_type="im.message.receive_v1", chat_id="oc_test",
@@ -4485,7 +4589,7 @@ def test_ctx_model_holds_display_name_so_model_commands_distinguish(tmp_path):
     IncomingMessage(
       event_type="im.message.receive_v1", chat_id="oc_test",
       sender_id="ou_user", message_id="om_to_official", msg_type="text",
-      text="/model deepseek-v4-flash", create_time="3",
+      text="/model deepseek-v4-flash", create_time="3", is_internal=True,
     ),
     IncomingMessage(
       event_type="im.message.receive_v1", chat_id="oc_test",
