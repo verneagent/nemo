@@ -81,8 +81,15 @@ class AnswerDeltaEvent:
 
   Never appended to the turn timeline: it is the same text the following
   ``AnswerEvent`` carries in full.
+
+  ``reset`` marks the first delta of a NEW assistant message: the live
+  buffer must be cleared before it is appended to. Without it the previous
+  message — usually narration before a tool call — stays glued to the front
+  of the answer for as long as the answer streams, and the card shows
+  "I'll read the file.The answer is…" until the completed message arrives.
   """
   delta: str
+  reset: bool = False
 
 
 @dataclass

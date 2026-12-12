@@ -1847,6 +1847,87 @@ def test_control_without_injection_a_refresh_wipes_the_answer():
   assert _answer_element(wiped)["content"] == " "
 
 
+def test_a_card_update_waits_for_the_live_patch_in_flight():
+  """ONE writer per entity: CardKit's ``sequence`` must arrive strictly
+  increasing (300317 otherwise) and the conflict REPLACES the card. The live
+  answer runs in a worker thread, so a progress refresh must wait for it
+  instead of carrying a newer sequence past it."""
+  from nemo.channel import AnsweredQuestion
+
+  ch = _entity_channel()
+  ref, entity = _register_entity_card(ch, _work_card())
+  entity.reset_mock()
+  order: list[str] = []
+  gate = asyncio.Event()
+
+  async def worker(state):
+    await gate.wait()
+    order.append("live")
+
+  def whole(_card):
+    order.append("whole")
+
+  entity.update_whole.side_effect = whole
+  incoming = build_entity_working_card(answered_questions=[
+    AnsweredQuestion(header="Q", question="pick one", answer="A")])
+  p1, p2, p3 = _stage_c_patches()
+  # NOTE: never freeze nemo.lark_channel.time.monotonic here — the event
+  # loop's own clock is the same module attribute, so asyncio.sleep stops
+  # expiring and the test hangs instead of failing.
+  with p1, p2, p3:
+    async def scenario() -> None:
+      with mock.patch.object(ch, "_flush_live_answer", new=worker):
+        await ch.live_turn_answer(ref, "typing")
+        update = asyncio.create_task(ch.update_turn_card(ref, incoming))
+        await asyncio.sleep(0.05)
+        assert not update.done(), "the refresh overtook the live PATCH"
+        gate.set()
+        await update
+    asyncio.run(scenario())
+  assert order == ["live", "whole"]
+
+
+def test_control_without_the_drain_the_update_overtakes_the_live_patch():
+  """Permanent control: with the drain disabled the SAME refresh completes
+  while the live PATCH is still blocked — an out-of-order sequence pair that
+  would degrade the entity in production."""
+  from nemo.channel import AnsweredQuestion
+
+  ch = _entity_channel()
+  ref, entity = _register_entity_card(ch, _work_card())
+  entity.reset_mock()
+  order: list[str] = []
+  gate = asyncio.Event()
+
+  async def worker(state):
+    await gate.wait()
+    order.append("live")
+
+  async def no_drain(_message_id):
+    return None
+
+  def whole(_card):
+    order.append("whole")
+
+  entity.update_whole.side_effect = whole
+  incoming = build_entity_working_card(answered_questions=[
+    AnsweredQuestion(header="Q", question="pick one", answer="A")])
+  p1, p2, p3 = _stage_c_patches()
+  # (No monotonic patch: see the note above — it freezes asyncio's clock.)
+  with p1, p2, p3:
+    async def scenario() -> None:
+      with mock.patch.object(ch, "_flush_live_answer", new=worker), \
+           mock.patch.object(ch, "_drain_live_answer", new=no_drain):
+        await ch.live_turn_answer(ref, "typing")
+        update = asyncio.create_task(ch.update_turn_card(ref, incoming))
+        await asyncio.sleep(0.05)
+        assert update.done()
+        gate.set()
+        await update
+    asyncio.run(scenario())
+  assert order == ["whole", "live"]
+
+
 def test_control_without_the_placeholder_prefix_content_is_not_an_extension():
   """The answer element starts as a single space (Lark rejects empty markdown
   content), so every write keeps that leading space — including the Done-time

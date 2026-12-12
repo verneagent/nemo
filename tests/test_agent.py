@@ -40,7 +40,8 @@ from nemo.agent import (
 )
 from nemo.channel import CardRef, Channel, IncomingMessage
 from nemo.turn import (
-  AnswerEvent, BackgroundTaskDoneEvent, BackgroundTurnDoneEvent,
+  AnswerDeltaEvent, AnswerEvent, BackgroundTaskDoneEvent,
+  BackgroundTurnDoneEvent,
   CompactNoticeEvent, CompactStartedEvent, DoneEvent,
   ProgressEvent, RateLimitNoticeEvent, TaskDoneEvent, TaskStartedEvent,
 )
@@ -908,6 +909,176 @@ def test_done_card_thinking_preserves_working_answer_steps(tmp_path):
   assert panel["header"]["title"]["content"] == "Thinking (3)"
   assert "First visible draft" in repr(panel)
   assert "Final visible answer" in repr(panel)
+
+
+def test_the_live_preview_restarts_at_each_assistant_message(tmp_path):
+  """A delta that carries ``reset`` (the first of a new assistant message)
+  REPLACES the preview. Without it the narration emitted before a tool call
+  stays glued to the front of the streamed answer, and the user watches a
+  sentence the model never wrote while the real answer streams."""
+
+  class _LiveChannel(_QueuedChannel):
+    def __init__(self):
+      super().__init__("oc_test", [
+        IncomingMessage(
+          event_type="im.message.receive_v1",
+          chat_id="oc_test",
+          sender_id="ou_user",
+          message_id="om_work",
+          msg_type="text",
+          text="work",
+          create_time="1",
+        ),
+        IncomingMessage(
+          event_type="im.message.receive_v1",
+          chat_id="oc_test",
+          sender_id="ou_user",
+          message_id="om_exit",
+          msg_type="text",
+          text="/exit",
+          create_time="2",
+        ),
+      ])
+      self.live: list[str] = []
+      self._done_rendered = False
+
+    async def receive(self, timeout=300):
+      if self._messages and self._messages[0].text == "/exit":
+        for _ in range(300):
+          if self._done_rendered:
+            break
+          await asyncio.sleep(0.01)
+      return await super().receive(timeout)
+
+    async def send_card(self, _chat_id, _card):
+      return "om_card"
+
+    async def update_card(self, card_id, card):
+      if card.get("header", {}).get("template") == "green":
+        self._done_rendered = True
+      return card_id
+
+    async def live_turn_answer(self, _ref, text):
+      self.live.append(text)
+
+  class _DeltaAgent(_FakeAgent):
+    async def run_turn(self, _prompt, on_event):
+      def _emit():
+        on_event(ProgressEvent(kind="tool", summary="Read: a.py", first=True))
+        on_event(AnswerDeltaEvent(delta="I'll read it.", reset=True))
+        on_event(AnswerEvent("I'll read it."))
+        on_event(ProgressEvent(kind="tool", summary="Edit: b.py"))
+        # >= 40 new chars, so the agent's throttle forwards it regardless
+        # of timing — the assertion must not depend on the wall clock.
+        huge = "The answer is here: " * 3
+        on_event(AnswerDeltaEvent(delta=huge, reset=True))
+        on_event(AnswerDeltaEvent(delta=" Done."))
+        on_event(AnswerEvent((huge + " Done.").strip()))
+        on_event(DoneEvent(cost=0.0, usage={"input_tokens": 1}))
+
+      await asyncio.to_thread(_emit)
+      return 0.0, {"input_tokens": 1}
+
+  channel = _LiveChannel()
+  with mock.patch("nemo.agent.load_credentials", return_value={
+    "app_id": "app_id",
+    "app_secret": "app_secret",
+    "email": "user@example.com",
+  }), \
+       mock.patch("nemo.agent.Database", _FakeDB), \
+       mock.patch("nemo.agent.LarkChannel", return_value=channel), \
+       mock.patch("nemo.agent.build_coding_agent", return_value=_DeltaAgent()), \
+       mock.patch("nemo.group_config.load_config", return_value={}), \
+       mock.patch("nemo.config.load_relay_config", return_value=("", "")), \
+       mock.patch("signal.signal"):
+    result = asyncio.run(main_loop("oc_test", str(tmp_path), "claude-opus-4-6"))
+
+  assert result == 0
+  # No frame ever contains the previous message glued to the new one.
+  assert channel.live
+  assert not any("I'll read it.The answer" in text for text in channel.live)
+  assert channel.live[-1] == "The answer is here: " * 3 + " Done."
+
+
+def test_control_without_the_reset_the_preview_is_glued(tmp_path):
+  """Permanent control: the SAME deltas with ``reset`` cleared produce the
+  glued prefix — the failure this pins. (The control emits the deltas the
+  way a stream WITHOUT message boundaries would: one continuous buffer.)"""
+
+  class _LiveChannel(_QueuedChannel):
+    def __init__(self):
+      super().__init__("oc_test", [
+        IncomingMessage(
+          event_type="im.message.receive_v1",
+          chat_id="oc_test",
+          sender_id="ou_user",
+          message_id="om_work",
+          msg_type="text",
+          text="work",
+          create_time="1",
+        ),
+        IncomingMessage(
+          event_type="im.message.receive_v1",
+          chat_id="oc_test",
+          sender_id="ou_user",
+          message_id="om_exit",
+          msg_type="text",
+          text="/exit",
+          create_time="2",
+        ),
+      ])
+      self.live: list[str] = []
+      self._done_rendered = False
+
+    async def receive(self, timeout=300):
+      if self._messages and self._messages[0].text == "/exit":
+        for _ in range(300):
+          if self._done_rendered:
+            break
+          await asyncio.sleep(0.01)
+      return await super().receive(timeout)
+
+    async def send_card(self, _chat_id, _card):
+      return "om_card"
+
+    async def update_card(self, card_id, card):
+      if card.get("header", {}).get("template") == "green":
+        self._done_rendered = True
+      return card_id
+
+    async def live_turn_answer(self, _ref, text):
+      self.live.append(text)
+
+  class _NoResetAgent(_FakeAgent):
+    async def run_turn(self, _prompt, on_event):
+      def _emit():
+        on_event(ProgressEvent(kind="tool", summary="Read: a.py", first=True))
+        huge = "The answer is here: " * 3
+        on_event(AnswerDeltaEvent(delta="I'll read it.", reset=False))
+        on_event(AnswerDeltaEvent(delta=huge, reset=False))
+        on_event(AnswerEvent(huge.strip()))
+        on_event(DoneEvent(cost=0.0, usage={"input_tokens": 1}))
+
+      await asyncio.to_thread(_emit)
+      return 0.0, {"input_tokens": 1}
+
+  channel = _LiveChannel()
+  with mock.patch("nemo.agent.load_credentials", return_value={
+    "app_id": "app_id",
+    "app_secret": "app_secret",
+    "email": "user@example.com",
+  }), \
+       mock.patch("nemo.agent.Database", _FakeDB), \
+       mock.patch("nemo.agent.LarkChannel", return_value=channel), \
+       mock.patch("nemo.agent.build_coding_agent",
+                  return_value=_NoResetAgent()), \
+       mock.patch("nemo.group_config.load_config", return_value={}), \
+       mock.patch("nemo.config.load_relay_config", return_value=("", "")), \
+       mock.patch("signal.signal"):
+    result = asyncio.run(main_loop("oc_test", str(tmp_path), "claude-opus-4-6"))
+
+  assert result == 0
+  assert any("I'll read it.The answer" in text for text in channel.live)
 
 
 def test_fork_command_during_turn_opens_fork(tmp_path):

@@ -1413,7 +1413,9 @@ def timeline_overflows(steps: list[ThinkingStep]) -> bool:
   return omitted > 0
 
 
-def _collapsible_thinking(steps: list[ThinkingStep]) -> JsonObject:
+def _collapsible_thinking(
+  steps: list[ThinkingStep], *, expanded: bool = False,
+) -> JsonObject:
   """Build a collapsible_panel with grouped narrative text + tool lines.
 
   Steps are split into groups at each text step. Each group shows:
@@ -1471,7 +1473,7 @@ def _collapsible_thinking(steps: list[ThinkingStep]) -> JsonObject:
 
   return {
     "tag": "collapsible_panel",
-    "expanded": False,
+    "expanded": expanded,
     "header": {
       "title": {
         "tag": "plain_text",
@@ -1794,6 +1796,7 @@ def _working_elements(
   compact_notice: str = "",
   answered_questions: list["AnsweredQuestion"] | None = None,
   pending_question: "PendingQuestion | None" = None,
+  thinking_expanded: bool = False,
 ) -> list[JsonObject]:
   """Build the shared body for working/stopping/stopped phases."""
   elements: list[JsonObject] = []
@@ -1830,7 +1833,7 @@ def _working_elements(
   if current_tool:
     elements.append({"tag": "markdown", "content": f"`{current_tool}`"})
   if steps:
-    elements.append(_collapsible_thinking(steps))
+    elements.append(_collapsible_thinking(steps, expanded=thinking_expanded))
   if include_stop_button:
     elements.append(_stop_button(chat_id, stop_action))
   return elements
@@ -2014,7 +2017,12 @@ def build_entity_working_card(
   elements.append({
     "tag": "collapsible_panel",
     "element_id": TIMELINE_ELEMENT_ID,
-    "expanded": False,
+    # Open for as long as the card is live. Lark rebuilds the card
+    # server-side on every update and the panel's open/closed state is
+    # client-local, so a collapsed panel is not merely hard to open while
+    # the answer streams — it snaps shut on the next element PATCH. The
+    # terminal cards (done/error) stay collapsed.
+    "expanded": True,
     "header": {"title": {"tag": "plain_text", "content": "Thinking"}},
     "vertical_spacing": "4px",
     "elements": entity_timeline_children(steps),
@@ -2092,6 +2100,13 @@ def build_turn_card(
       compact_notice=compact_notice,
       answered_questions=answered_questions,
       pending_question=pending_question,
+      # The LIVE working card is PATCHed (and, on the entity transport, has
+      # its answer element rewritten) several times a second. Lark rebuilds
+      # the card server-side on every update and the collapsible_panel's
+      # open/closed state is client-local, so a collapsed panel snaps shut
+      # before the user can read it. Declare it open for the live phase;
+      # the terminal cards (done/error) stay collapsed.
+      thinking_expanded=True,
     )
     title = _elapsed_title(elapsed)
     header: JsonObject | None = {

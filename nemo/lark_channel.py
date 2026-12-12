@@ -849,6 +849,14 @@ class LarkChannel(Channel):
       log.debug("entity card refresh skipped: edge-403 park on %s",
                 ref.message_id)
       return ref
+    # ONE writer in flight per entity. CardKit enforces a strictly
+    # increasing sequence per card (300317 on an out-of-order op) and that
+    # is a business error — it degrades the entity and REPLACES the card.
+    # The live answer PATCH runs in a worker thread, so without waiting for
+    # it here a progress refresh could carry a newer sequence and land
+    # first. The agent handles turn events one at a time, so nothing can
+    # arm a new live PATCH while this method is running.
+    await self._drain_live_answer(ref.message_id)
     plan = plan_entity_update(stored, card)
     if plan["kind"] == "none":
       return ref
@@ -935,6 +943,24 @@ class LarkChannel(Channel):
         < _live_answer_tick_ms() / 1000):
       return
     state.task = asyncio.create_task(self._flush_live_answer(state))
+
+  async def _drain_live_answer(self, message_id: str) -> None:
+    """Wait for a live answer PATCH still in flight on ``message_id``.
+
+    CardKit's ``sequence`` must arrive strictly increasing per entity; two
+    concurrent writers can be reordered by the network and the loser is
+    degraded (300317) — which REPLACES the card. The live reveal writes
+    from a worker thread, so every other writer for that entity awaits it
+    first and stays the only op in flight.
+    """
+    live = self._live_answers.get(message_id)
+    if live is None or live.task is None or live.task.done():
+      return
+    try:
+      await live.task
+    except Exception as e:  # noqa: BLE001 - the worker reports its own errors
+      log.warning("live answer drain failed (%s: %s)",
+                  type(e).__name__, e)
 
   async def _flush_live_answer(self, state: _LiveAnswer) -> None:
     """Send the newest accumulated text as one element PATCH (never raises)."""

@@ -1286,6 +1286,10 @@ async def _handle_turn_error(
   display_message = _format_turn_error_message(message)
   try:
     if turn_card is not None:
+      # A live answer reveal may still be armed for this card; release it so
+      # a late partial PATCH cannot land on the error card (and so its state
+      # does not outlive the turn).
+      await channel.stop_turn_answer_stream(turn_card)
       elapsed = int(time.time() - turn_start)
       err_card = cards.build_turn_card(
         "error", body=f"**{display_message}**",
@@ -4137,6 +4141,13 @@ async def main_loop(
           # without a card (text-only reply) has nothing to grow. Without
           # deltas (any other adapter) this never fires and the answer lands
           # whole with Done, exactly as it arrived.
+          if event.reset:
+            # A new assistant message began. Its text REPLACES the preview:
+            # leaving the previous message (usually narration before a tool
+            # call) in the buffer glued it to the front of the streaming
+            # answer until the completed message arrived.
+            _turn_live_answer = ""
+            _turn_live_sent = 0
           _turn_live_answer += event.delta
           if _turn_card_ref is not None:
             now = time.monotonic()
@@ -4281,6 +4292,11 @@ async def main_loop(
           if _turn_card_ref is not None and final_text:
             _adopt_turn_card(_await_channel(
               channel.stream_turn_answer(_turn_card_ref, final_text)))
+          elif _turn_card_ref is not None:
+            # No answer text: nothing to write, but a live reveal may still
+            # be armed (an interrupted turn). Release it so the Done
+            # replacement is not raced by a late partial PATCH.
+            _await_channel(channel.stop_turn_answer_stream(_turn_card_ref))
           if _turn_card_ref is not None:
             prev_id = _turn_card_id
             _adopt_turn_card(_update_done_card_with_fallback(

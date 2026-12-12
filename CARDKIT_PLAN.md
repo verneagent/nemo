@@ -448,9 +448,12 @@ steer / 多段消息天然被覆盖，不需要 `query_seq`。
    SDK 把 `StreamEvent` 送进 `claude_turn` 的消息循环。
 2. `claude_turn._single_turn` 只在 `content_block_delta.text_delta` 时发出
    `AnswerDeltaEvent`（thinking / tool-input delta 丢弃），并把它算作进度；
-   `ResultLedger` 的计数逻辑不变（StreamEvent 不是 Result）。
-3. `agent.py:_on_event` 累加 delta，按“距上次 ≥120ms 或新增 ≥40 字符”
-   （先到者为准）调用 `channel.live_turn_answer(ref, 累计文本)`。
+   `ResultLedger` 的计数逻辑不变（StreamEvent 不是 Result）。两条边界规则：
+   `message_start` 之后的第一段文本 delta 带 `reset=True`（新消息**替换**预览，
+   否则工具前的叙述会一直粘在流式答案前面）；带 `parent_tool_use_id` 的
+   StreamEvent（Task 子代理的 sidechain）整段跳过（那不是主答案）。
+3. `agent.py:_on_event` 累加 delta，`reset` 时先清空累加器；按“距上次 ≥120ms
+   或新增 ≥40 字符”（先到者为准）调用 `channel.live_turn_answer(ref, 累计文本)`。
    `AnswerEvent` 到达时以完整文本重置累加器并送一次（工具前叙述被最终答案替换）。
 4. `LarkChannel.live_turn_answer` 把累计文本以元素属性 PATCH 写到 `answer`
    元素（`" " + 文本`，占位符是单个空格）。同一卡上最多一个 PATCH 在飞行，
@@ -472,6 +475,16 @@ steer / 多段消息天然被覆盖，不需要 `query_seq`。
 - 超过 100000 字符（单元素上限）的回答不做实时刷新，Done 已有文件回退。
 - 卡片交互（Stop / picker）调用 `stop_turn_answer_stream` 取消在飞的实时
   PATCH；没有平台流需要关闭。
+- **单写者**：CardKit 的 `sequence` 必须严格递增（错序 = `300317` = 降级换卡）。
+  实时 PATCH 跑在线程池里，所以任何其他写者在 `_cardkit_apply` 之前先
+  `_drain_live_answer` 等在飞的 PATCH 落地；agent 事件串行处理，arm 之后不会
+  有第二个实时 PATCH 并发。Done / 错误 / 空答案路径释放实时状态，防止迟到
+  PATCH 落在终态卡上。
+- **折叠面板必须默认展开**。Lark 每次 PATCH 都在服务端重建整卡，而
+  `collapsible_panel.expanded` 是客户端本地状态：工作卡若声明 `expanded:false`，
+  每次实时 PATCH 都会把它弹回折叠，打字机期间根本点不开（2026-12-12
+  实测反馈）。因此工作卡（entity 与 legacy 两条 transport）声明
+  `expanded:true`，终态卡（done/error）保持折叠。
 - 该阶段独立开关 `NEMO_CARDKIT_STREAM=0`；`NEMO_CARDKIT_PATCH_MS` 调合并窗口。
 
 **出口条件**

@@ -355,7 +355,10 @@ def test_plan_timeline_attr_change_is_a_whole_put():
   incoming = _working()
   for el in incoming["body"]["elements"]:
     if el.get("element_id") == TIMELINE_ELEMENT_ID:
-      el["expanded"] = True
+      # The live working card declares the panel OPEN (a collapsed one
+      # snaps shut on every PATCH — see cards.build_entity_working_card),
+      # so the attribute change under test is open → collapsed.
+      el["expanded"] = False
   assert plan_entity_update(stored, incoming)["kind"] == "whole"
 
 

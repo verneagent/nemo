@@ -844,6 +844,9 @@ async def _single_turn(
   saw_result = False  # a ResultMessage arrived → in quiescence/steer-drain mode
   results_seen = 0  # ResultMessages consumed (steer continuations add more)
   last_progress_at = _time.monotonic()
+  # True once a new assistant message started streaming: its first text
+  # delta resets the answer preview (see AnswerDeltaEvent.reset).
+  answer_message_pending = False
   response = client.receive_messages()
   # The pending receive future persists across watchdog ticks. While a prompt
   # is awaiting the user (is_paused) we must NOT cancel it — the SDK is
@@ -1059,12 +1062,27 @@ async def _single_turn(
     if isinstance(message, StreamEvent):
       last_progress_at = _time.monotonic()
       raw_event = message.event
-      if isinstance(raw_event, dict) and raw_event.get("type") == "content_block_delta":
-        delta = raw_event.get("delta")
-        if isinstance(delta, dict) and delta.get("type") == "text_delta":
-          text_delta = delta.get("text")
-          if isinstance(text_delta, str) and text_delta:
-            on_event(AnswerDeltaEvent(delta=text_delta))
+      # A subagent's text (the Task tool's sidechain) is NOT the user-facing
+      # answer. The CLI tags its stream events with the spawning tool_use
+      # (``parent_tool_use_id``); forwarding those would paint the subagent's
+      # narration onto the main card as if the model were answering.
+      if getattr(message, "parent_tool_use_id", None):
+        continue
+      if isinstance(raw_event, dict):
+        event_type = raw_event.get("type")
+        if event_type == "message_start":
+          # One assistant message per API call: the next text delta REPLACES
+          # what is shown, it does not extend the previous message's text.
+          answer_message_pending = True
+          continue
+        if event_type == "content_block_delta":
+          delta = raw_event.get("delta")
+          if isinstance(delta, dict) and delta.get("type") == "text_delta":
+            text_delta = delta.get("text")
+            if isinstance(text_delta, str) and text_delta:
+              on_event(AnswerDeltaEvent(
+                delta=text_delta, reset=answer_message_pending))
+              answer_message_pending = False
       continue
 
     if msg_type in _NON_PROGRESS_MESSAGE_TYPES:

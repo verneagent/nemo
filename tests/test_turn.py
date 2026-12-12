@@ -289,6 +289,108 @@ def test_a_text_delta_stream_is_forwarded_as_answer_deltas():
   assert [e.text for e in events if isinstance(e, AnswerEvent)] == ["Hello"]
 
 
+def test_a_new_assistant_message_resets_the_live_preview():
+  """The first text delta after ``message_start`` carries reset=True: the
+  new message's text REPLACES the preview. Without it the narration of an
+  earlier message stays glued to the front of the streamed answer (the card
+  showed "I'll read it.Answer…" until the completed message arrived)."""
+  messages = [
+    FakeStreamEvent(event={"type": "message_start"}),
+    FakeStreamEvent(event={"type": "content_block_delta",
+                           "delta": {"type": "text_delta",
+                                     "text": "I'll read it."}}),
+    FakeStreamEvent(event={"type": "message_stop"}),
+    FakeAssistantMessage(content=[FakeTextBlock(text="I'll read it.")]),
+    FakeStreamEvent(event={"type": "message_start"}),
+    FakeStreamEvent(event={"type": "content_block_delta",
+                           "delta": {"type": "text_delta", "text": "The "}}),
+    FakeStreamEvent(event={"type": "content_block_delta",
+                           "delta": {"type": "text_delta", "text": "answer"}}),
+    FakeAssistantMessage(content=[FakeTextBlock(text="The answer")]),
+    FakeResultMessage(),
+  ]
+  events = []
+  async def _run():
+    with mock.patch.dict("sys.modules", _sdk_modules()):
+      client = FakeClient(messages)
+      await run_turn(client, "q", events.append)
+  asyncio.run(_run())
+  deltas = [(e.delta, e.reset) for e in events
+            if isinstance(e, AnswerDeltaEvent)]
+  assert deltas == [("I'll read it.", True), ("The ", True),
+                    ("answer", False)]
+
+
+def test_control_without_message_start_the_deltas_carry_no_reset():
+  """Permanent discriminator: the reset comes from ``message_start``, not
+  from a delta count or timing. A stream without it (as a gateway that
+  synthesises events could produce) merges — which is the bug pinned above."""
+  messages = [
+    FakeStreamEvent(event={"type": "content_block_delta",
+                           "delta": {"type": "text_delta", "text": "one"}}),
+    FakeStreamEvent(event={"type": "content_block_delta",
+                           "delta": {"type": "text_delta", "text": "two"}}),
+    FakeAssistantMessage(content=[FakeTextBlock(text="onetwo")]),
+    FakeResultMessage(),
+  ]
+  events = []
+  async def _run():
+    with mock.patch.dict("sys.modules", _sdk_modules()):
+      client = FakeClient(messages)
+      await run_turn(client, "q", events.append)
+  asyncio.run(_run())
+  assert [(e.delta, e.reset) for e in events
+          if isinstance(e, AnswerDeltaEvent)] == [("one", False),
+                                                  ("two", False)]
+
+
+def test_a_subagent_stream_is_not_painted_onto_the_answer():
+  """The CLI tags a subagent's stream events with ``parent_tool_use_id``.
+  That text is not the user-facing answer; forwarding it made the main card
+  show the Task tool's narration as if the model were answering."""
+  messages = [
+    FakeStreamEvent(event={"type": "message_start"},
+                    parent_tool_use_id="toolu_1"),
+    FakeStreamEvent(event={"type": "content_block_delta",
+                           "delta": {"type": "text_delta",
+                                     "text": "subagent chatter"}},
+                    parent_tool_use_id="toolu_1"),
+    FakeStreamEvent(event={"type": "message_start"}),
+    FakeStreamEvent(event={"type": "content_block_delta",
+                           "delta": {"type": "text_delta", "text": "real"}}),
+    FakeAssistantMessage(content=[FakeTextBlock(text="real")]),
+    FakeResultMessage(),
+  ]
+  events = []
+  async def _run():
+    with mock.patch.dict("sys.modules", _sdk_modules()):
+      client = FakeClient(messages)
+      await run_turn(client, "q", events.append)
+  asyncio.run(_run())
+  assert [(e.delta, e.reset) for e in events
+          if isinstance(e, AnswerDeltaEvent)] == [("real", True)]
+
+
+def test_control_the_same_delta_without_a_parent_is_forwarded():
+  """Permanent discriminator: the SAME text is forwarded when it is not
+  tagged as a subagent's — the parent tag, not the content, is the filter."""
+  messages = [
+    FakeStreamEvent(event={"type": "content_block_delta",
+                           "delta": {"type": "text_delta",
+                                     "text": "subagent chatter"}}),
+    FakeAssistantMessage(content=[FakeTextBlock(text="subagent chatter")]),
+    FakeResultMessage(),
+  ]
+  events = []
+  async def _run():
+    with mock.patch.dict("sys.modules", _sdk_modules()):
+      client = FakeClient(messages)
+      await run_turn(client, "q", events.append)
+  asyncio.run(_run())
+  assert [e.delta for e in events
+          if isinstance(e, AnswerDeltaEvent)] == ["subagent chatter"]
+
+
 def test_control_without_stream_events_the_answer_still_arrives_whole():
   """A gateway/adapter that ignores partial messages emits no StreamEvent;
   the turn is unchanged — one complete AnswerEvent and no deltas."""

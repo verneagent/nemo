@@ -2843,3 +2843,24 @@ def test_entity_card_shares_header_and_stop_button_with_legacy():
   l_stop = [el for el in legacy["body"]["elements"]
             if el["tag"] == "column_set"][0]
   assert e_stop == l_stop
+
+
+def test_the_live_working_card_declares_its_thinking_panel_open():
+  """Lark rebuilds the card server-side on every update, and a
+  collapsible_panel's open/closed state is CLIENT-LOCAL: a working card that
+  declares ``expanded: false`` snaps shut on the next PATCH, so while the
+  answer streams (an element PATCH every ~100ms) the Thinking panel cannot
+  be opened at all — the user reported exactly that. Both transports keep it
+  open for the live phase; the terminal cards stay collapsed."""
+  steps = [ThinkingStep("tool", "Read: a.py")]
+
+  def _panel(card):
+    return next(el for el in card["body"]["elements"]
+                if el.get("tag") == "collapsible_panel")
+
+  assert _panel(build_entity_working_card(steps=steps))["expanded"] is True
+  assert _panel(build_turn_card("working", steps=steps))["expanded"] is True
+  assert _panel(build_turn_card(
+    "done", body="answer", steps=steps))["expanded"] is False
+  assert _panel(build_turn_card(
+    "error", body="boom", steps=steps))["expanded"] is False
