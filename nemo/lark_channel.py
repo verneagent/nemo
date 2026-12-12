@@ -116,6 +116,33 @@ def _entity_set_answer(card: JsonObject, content: str) -> bool:
   return False
 
 
+def _entity_status_text(card: JsonObject) -> str | None:
+  """The status element's current content in a render, or None."""
+  body = card.get("body")
+  elements = body.get("elements") if isinstance(body, dict) else None
+  if not isinstance(elements, list):
+    return None
+  for el in elements:
+    if not isinstance(el, dict) or el.get("element_id") != STATUS_ELEMENT_ID:
+      continue
+    content = el.get("content")
+    return content if isinstance(content, str) else None
+  return None
+
+
+def _set_entity_status_text(card: JsonObject, content: str) -> bool:
+  """Set the status element's content in a stored render; True when it had one."""
+  body = card.get("body")
+  elements = body.get("elements") if isinstance(body, dict) else None
+  if not isinstance(elements, list):
+    return False
+  for el in elements:
+    if isinstance(el, dict) and el.get("element_id") == STATUS_ELEMENT_ID:
+      el["content"] = content
+      return True
+  return False
+
+
 def _strip_element_ids(card: JsonObject) -> JsonObject:
   """Recursively drop ``element_id`` fields — for the LEGACY send fallback.
 
@@ -901,6 +928,10 @@ class LarkChannel(Channel):
           card, "entity degraded", stale_message_id=ref.message_id)
       if err is None:
         self._edge_park = (0.0, "")
+        if force:
+          # force=True is this transport's "final card" marker (Done, stopped,
+          # error): the elapsed clock must never repaint it afterwards.
+          self._mark_entity_finished(ref.message_id)
         self._register_cardkit_entity(ref.message_id, entity, card)
         if log.isEnabledFor(logging.DEBUG):
           log.debug(
@@ -934,6 +965,85 @@ class LarkChannel(Channel):
     live = self._live_answers.get(message_id)
     if live is not None and live.text:
       _entity_set_answer(card, " " + live.text)
+
+  @property
+  def _finished_entities(self) -> dict[str, None]:
+    """Messages whose turn card has received its FINAL write (force=True).
+
+    Ordered as a dict so the oldest entries can be evicted like
+    ``_register_cardkit_entity`` does. The clock reads it; the agent does not
+    have to remember to disarm it at every turn exit.
+    """
+    registry = self.__dict__.get("_finished_entity_ids")
+    if not isinstance(registry, dict):
+      registry = {}
+      self.__dict__["_finished_entity_ids"] = registry
+    return registry
+
+  def _mark_entity_finished(self, message_id: str) -> None:
+    finished = self._finished_entities
+    finished.pop(message_id, None)
+    finished[message_id] = None
+    while len(finished) > _CARDKIT_REGISTRY_KEEP:
+      finished.pop(next(iter(finished)))
+
+  async def tick_entity_clock(self, ref: CardRef, content: str) -> bool:
+    """Patch ONLY the working card's status element (the ⏱ clock).
+
+    Returns False when the clock should stop: the card is not an entity card
+    this process can write, or it has already received its final write. True
+    keeps the clock ticking; a card that does not exist YET (the first
+    progress event has not created it) is a keep-ticking True.
+
+    Deliberately narrow — it never builds a card, never plans, and never
+    replaces one. The elapsed line is cosmetic, so it must be incapable of
+    the two things a stray tick could do to a finished card: PUT it back to
+    "Working..." or degrade its entity. A status element that is gone (the
+    Done card has no status element) or an unusable entity simply ends the
+    clock.
+    """
+    message_id = ref.message_id
+    if not message_id or not ref.card_id:
+      return False  # legacy card: the ⏱ lives in its header, not an element
+    if message_id in self._finished_entities:
+      return False
+    entry = self._cardkit_entities.get(message_id)
+    if entry is None:
+      return True  # not created yet (or rotated) — nothing to paint
+    if content == _entity_status_text(entry[1]):
+      return True  # identical to the last render; no op, no sequence
+    async with self._entity_write_lock(message_id):
+      if message_id in self._finished_entities:
+        return False
+      entry = self._cardkit_entities.get(message_id)
+      if entry is None:
+        return True
+      entity, stored = entry
+      if content == _entity_status_text(stored):
+        return True
+      try:
+        await asyncio.to_thread(
+          entity.patch_element, STATUS_ELEMENT_ID, {"content": content})
+      except CardKitDegradedError as e:
+        log.warning("elapsed clock: entity %s degraded (%s) — stopping clock",
+                    entity.card_id, e)
+        return False
+      except urllib.error.HTTPError as e:
+        if self._is_edge_403(e):
+          return True  # edge blip: the next tick retries
+        log.debug("elapsed clock patch rejected (HTTP %s) — stopping clock",
+                  e.code)
+        return False
+      except Exception as e:
+        # Justified broad catch: a cosmetic tick must never take the turn
+        # down, and the next tick retries — but it is always logged.
+        log.debug("elapsed clock patch failed (%s: %s)",
+                  type(e).__name__, e)
+        return True
+      # Keep the stored render truthful: the next plan must diff against what
+      # the server actually holds, not the older status it was created with.
+      _set_entity_status_text(stored, content)
+      return True
 
   def _entity_write_lock(self, message_id: str) -> asyncio.Lock:
     """Per-message lock serialising every write to one entity."""
@@ -1239,6 +1349,7 @@ class LarkChannel(Channel):
       # stale ref can reach it (a later update then replaces it again).
       self._cardkit_entities.pop(stale_message_id, None)
       self._live_answers.pop(stale_message_id, None)
+      self._mark_entity_finished(stale_message_id)
     if self.cardkit_entity_ready(self.chat_id):
       try:
         entity = CardEntity.create(self.token, card)

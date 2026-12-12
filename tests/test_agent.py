@@ -161,6 +161,12 @@ class _FakeChannel:
   async def live_turn_answer(self, _ref, _text):
     return None
 
+  # The elapsed clock is only armed for entity cards (cardkit_entity_ready
+  # above is False), but a Channel subclass inherits this default and the
+  # conformance test below insists the double spells it out.
+  async def tick_entity_clock(self, _ref, _content):
+    return False
+
   # The remaining Channel defaults the agent loop may reach. Present so the
   # conformance test below stays honest; none of them are exercised here.
   def supports_threads(self):
@@ -998,6 +1004,131 @@ def test_the_live_preview_restarts_at_each_assistant_message(tmp_path):
   assert channel.live
   assert not any("I'll read it.The answer" in text for text in channel.live)
   assert channel.live[-1] == "The answer is here: " * 3 + " Done."
+
+
+class _ClockChannel(_QueuedChannel):
+  """Entity-ready fake that records every elapsed-clock repaint."""
+
+  def __init__(self):
+    super().__init__("oc_test", [
+      IncomingMessage(
+        event_type="im.message.receive_v1",
+        chat_id="oc_test",
+        sender_id="ou_user",
+        message_id="om_work",
+        msg_type="text",
+        text="work",
+        create_time="1",
+      ),
+      IncomingMessage(
+        event_type="im.message.receive_v1",
+        chat_id="oc_test",
+        sender_id="ou_user",
+        message_id="om_exit",
+        msg_type="text",
+        text="/exit",
+        create_time="2",
+      ),
+    ])
+    self.ticks: list[str] = []
+    self.working_updates = 0
+    self._done_rendered = False
+
+  def cardkit_entity_ready(self, _chat_id=""):
+    return True
+
+  async def send_turn_card(self, _chat_id, _card):
+    return CardRef(message_id="om_card", card_id="card_1")
+
+  async def update_turn_card(self, ref, card, *, force=False):
+    if force and card.get("header", {}).get("template") == "green":
+      self._done_rendered = True
+    if not force:
+      self.working_updates += 1
+    return ref
+
+  async def receive(self, timeout=300):
+    # The signal watcher reads this queue DURING the turn, and any message it
+    # finds would auto-esc the turn. Hold the queued /exit back until the
+    # Done card has been written, exactly like _LiveChannel does.
+    if self._messages and self._messages[0].text == "/exit":
+      for _ in range(2000):
+        if self._done_rendered:
+          break
+        await asyncio.sleep(0.01)
+    return await super().receive(timeout)
+
+  async def tick_entity_clock(self, _ref, content):
+    self.ticks.append(content)
+    return True
+
+
+class _SilentAgent(_FakeAgent):
+  """One progress event, then a silent stretch several clock ticks long."""
+
+  async def run_turn(self, _prompt, on_event):
+    def _first():
+      on_event(ProgressEvent(kind="tool", summary="Read: a.py", first=True))
+
+    def _rest():
+      on_event(AnswerEvent("done"))
+      on_event(DoneEvent(cost=0.0, usage={"input_tokens": 1}))
+
+    await asyncio.to_thread(_first)
+    # No event of ANY kind arrives here — a long tool call.
+    await asyncio.sleep(2.2)
+    await asyncio.to_thread(_rest)
+    return 0.0, {"input_tokens": 1}
+
+
+def _run_clock_turn(tmp_path, channel) -> None:
+  with mock.patch("nemo.agent.load_credentials", return_value={
+    "app_id": "app_id",
+    "app_secret": "app_secret",
+    "email": "user@example.com",
+  }), \
+       mock.patch("nemo.agent.Database", _FakeDB), \
+       mock.patch("nemo.agent.LarkChannel", return_value=channel), \
+       mock.patch("nemo.agent.build_coding_agent", return_value=_SilentAgent()), \
+       mock.patch("nemo.agent.CARDKIT_CLOCK_INTERVAL", 0.05), \
+       mock.patch("nemo.group_config.load_config", return_value={}), \
+       mock.patch("nemo.config.load_relay_config", return_value=("", "")), \
+       mock.patch("signal.signal"):
+    assert asyncio.run(
+      main_loop("oc_test", str(tmp_path), "claude-opus-4-6")) == 0
+
+
+def test_the_elapsed_clock_ticks_through_a_silent_turn(tmp_path):
+  """The ⏱ line must advance on its own during a silent stretch.
+
+  Repainting the status element only when the turn emits an event froze the
+  number and made the next event LEAP it two or three seconds forward, which
+  the user read as "过了一秒它写了两秒" — every value was a true second count,
+  the cadence was not (2026-12-12, oc_623b670a…). The clock repaints the
+  status once a second (here 50ms) so the number moves like a clock.
+  """
+  channel = _ClockChannel()
+  _run_clock_turn(tmp_path, channel)
+
+  assert channel.working_updates >= 1  # the first event still painted the card
+  assert len(channel.ticks) >= 5
+  # The repaint carries the CURRENT elapsed time, not the frozen first value.
+  assert any("⏱ 1s" in c or "⏱ 2s" in c for c in channel.ticks)
+
+
+def test_control_without_the_clock_a_silent_turn_produces_no_repaint(tmp_path):
+  """Permanent control: disarm the ticker and the SAME turn repaints nothing
+  between its first event and Done — the frozen-then-leaping line the user
+  reported."""
+  async def _no_clock(*_args, **_kwargs):
+    return None
+
+  channel = _ClockChannel()
+  with mock.patch("nemo.agent._run_elapsed_clock", _no_clock):
+    _run_clock_turn(tmp_path, channel)
+
+  assert channel.working_updates >= 1
+  assert channel.ticks == []
 
 
 def test_control_without_the_reset_the_preview_is_glued(tmp_path):

@@ -77,6 +77,55 @@ PROGRESS_PATCH_MIN_INTERVAL = float(
 # a finer grain. Overridable per CARDKIT_PLAN.md Stage A.
 CARDKIT_PROGRESS_MIN_INTERVAL = float(
   os.environ.get("NEMO_CARDKIT_MIN_INTERVAL", "0.25"))
+# Cadence of the working card's elapsed clock (entity transport only). The
+# status element used to be repainted only when the turn produced an event, so
+# a silent stretch (a long tool call, a slow first token) froze the ⏱ line and
+# the next event made it LEAP two or three seconds at once — which reads as
+# "the timer runs fast" even though every value is a true second count
+# (2026-12-12, oc_623b670a…: "体感过了一秒，它那边好像写了两秒"; the Done
+# card's elapsed matched the real turn duration on all six turns measured).
+# A fixed tick makes the clock a clock instead of an event byproduct.
+CARDKIT_CLOCK_INTERVAL = float(
+  os.environ.get("NEMO_CARDKIT_CLOCK_INTERVAL", "1.0"))
+
+
+@dataclasses.dataclass
+class _ElapsedClock:
+  """Liveness of one turn's elapsed ticker.
+
+  ``finished`` is flipped when the turn reaches its final card (Done, stopped,
+  error). The ticker checks it between ticks; the CHANNEL also refuses to
+  patch a card it has finalized, so a tick that is already in flight can never
+  repaint a finished card (a status patch has nothing to reassemble — it can
+  only write the one element).
+  """
+
+  finished: bool = False
+
+
+async def _run_elapsed_clock(
+  clock: _ElapsedClock,
+  tick: Callable[[], Awaitable[bool]],
+  interval: float,
+) -> None:
+  """Repaint the working card's ⏱ line once per ``interval``.
+
+  ``tick`` returns False when there is nothing left to tick (the card was
+  finalized or is not an entity card), which ends the clock. A failing tick is
+  logged and the clock keeps going: the elapsed line is cosmetic, and one bad
+  patch must not cost the rest of the turn its clock.
+  """
+  while not clock.finished:
+    await asyncio.sleep(interval)
+    if clock.finished:
+      return
+    try:
+      if not await tick():
+        return
+    except asyncio.CancelledError:
+      raise
+    except Exception as e:
+      log.debug("Elapsed clock tick failed: %s", e)
 
 
 @dataclasses.dataclass
@@ -2809,6 +2858,11 @@ async def main_loop(
   # ---- Main loop: event-driven ----
   while running:
     try:
+      # Per-iteration elapsed-clock state: armed when a turn starts, stopped
+      # by the turn's final card. Declared here so every exit path of this
+      # iteration (including the error handlers below) can reach them.
+      _elapsed_clock = _ElapsedClock()
+      elapsed_task: asyncio.Task[None] | None = None
       reply = await channel.receive(timeout=300)
       if reply is None:
         continue  # Timeout, keep waiting
@@ -4054,6 +4108,27 @@ async def main_loop(
         except Exception as e:
           log.debug("Failed to update working card: %s", e)
 
+      # The elapsed clock: repaint the ⏱ line on a fixed cadence instead of
+      # only when the turn emits an event, so a silent stretch does not freeze
+      # the number and make the next event LEAP it forward (which reads as
+      # "the timer runs fast" — every value was a true second count). Only the
+      # entity transport has a status element to repaint, and the tick is a
+      # single element patch — never a plan or a whole PUT.
+      async def _elapsed_tick() -> bool:
+        ref = _turn_card_ref
+        if ref is None:
+          return True  # the first progress event has not created the card yet
+        return await channel.tick_entity_clock(
+          ref,
+          cards.entity_status_content(
+            status_notice=_turn_status_notice,
+            rate_limit_notice=_turn_rate_limit_notice,
+            compact_notice=_turn_compact_notice,
+            current_tool=_turn_current_tool,
+            elapsed=int(time.time() - _turn_start),
+          ),
+        )
+
       # Wire the askq handler's redraw signal to _update_working. The
       # handler mutates channel.turn_ctx.pending_question / answered_questions
       # and calls redraw() after each click; _update_working ensures the
@@ -4383,6 +4458,9 @@ async def main_loop(
       sdk_task = asyncio.create_task(
         coding_agent.run_turn(prompt_for_agent, _on_event)
       )
+      if channel.cardkit_entity_ready(chat_id):
+        elapsed_task = asyncio.create_task(_run_elapsed_clock(
+          _elapsed_clock, _elapsed_tick, CARDKIT_CLOCK_INTERVAL))
 
       # Concurrent signal watcher: read events during SDK execution
       signal_detected = None
@@ -4915,6 +4993,12 @@ async def main_loop(
         {sdk_task, watcher},
         return_when=asyncio.FIRST_COMPLETED,
       )
+      # The turn is over (SDK finished, interrupted, or about to raise): the
+      # final card write is already behind us or is about to happen, so no
+      # tick may land after it. Every exit from the turn passes here.
+      _elapsed_clock.finished = True
+      if elapsed_task is not None:
+        elapsed_task.cancel()
 
       if watcher in done_tasks and signal_detected:
         if signal_detected in ("esc", "stop", "autoesc"):
@@ -5000,6 +5084,11 @@ async def main_loop(
       running = False
     except Exception as e:
       log.error("Loop error: %s", e)
+      # An escape past the turn's own cleanup must not leave the clock
+      # repainting a working card forever.
+      _elapsed_clock.finished = True
+      if elapsed_task is not None:
+        elapsed_task.cancel()
       try:
         err_card = cards.build_card("Error", body=f"```\n{str(e)[:500]}\n```", color="red")
         msg_id = await channel.send_card(chat_id, err_card)

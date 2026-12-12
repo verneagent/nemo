@@ -189,6 +189,16 @@ class Channel(ABC):
     """
     return False
 
+  async def tick_entity_clock(self, ref: CardRef, content: str) -> bool:
+    """Patch only the working card's status element; False ends the clock.
+
+    Default False: the legacy transport has no status element (its ⏱ lives in
+    the card header, which is rewritten by every whole-card PATCH), so there
+    is nothing to tick.
+    """
+    del ref, content
+    return False
+
   async def send_turn_card(self, chat_id: str, card: JsonObject) -> CardRef:
     """Send a turn card and return the handle for later updates.
 

@@ -14,6 +14,7 @@ from nemo.lark.events import LarkEvent, LarkEventStream
 from nemo.lark_channel import (
   EDGE_403_COOLDOWN,
   LarkChannel,
+  _entity_status_text,
   _extract_message_text,
   _to_incoming,
 )
@@ -1319,6 +1320,81 @@ def test_send_turn_card_returns_an_entity_ref_and_registers_the_writer():
   # The card is written EXACTLY as built: the Thinking panel on it is the
   # native collapsible_panel, and the stored render is what Lark received.
   assert ch._cardkit_entities["om_e1"] == (entity, card)
+
+
+def test_the_elapsed_clock_patches_only_the_status_element():
+  """The clock's write is ONE element content patch — never a plan or a PUT.
+
+  A cosmetic tick must be incapable of the damage a whole-card write could do
+  (re-collapsing the Thinking panel, resurrecting a finished card), so it does
+  not go through ``update_turn_card`` at all.
+  """
+  ch = _entity_channel()
+  card = _work_card(elapsed=3)
+  ref, entity = _register_entity_card(ch, card)
+
+  ok = asyncio.run(ch.tick_entity_clock(ref, "<font color='grey'>⏱ 4s</font>"))
+
+  assert ok is True
+  entity.patch_element.assert_called_once_with(
+    "status", {"content": "<font color='grey'>⏱ 4s</font>"})
+  entity.update_whole.assert_not_called()
+  entity.add_elements.assert_not_called()
+  # The stored render now holds what the server holds, so the next plan diffs
+  # against the truth instead of the card's creation-time status.
+  assert _entity_status_text(ch._cardkit_entities["om_e1"][1]) == (
+    "<font color='grey'>⏱ 4s</font>")
+
+
+def test_the_clock_skips_a_status_it_already_painted():
+  ch = _entity_channel()
+  card = _work_card(elapsed=3)
+  ref, entity = _register_entity_card(ch, card)
+
+  same = _entity_status_text(card)
+  assert same is not None
+  assert asyncio.run(ch.tick_entity_clock(ref, same)) is True
+
+  entity.patch_element.assert_not_called()
+
+
+def test_the_clock_ends_when_the_turn_card_is_final():
+  ch = _entity_channel()
+  ref, entity = _register_entity_card(ch, _work_card(elapsed=3))
+  done = build_turn_card("done", body="answer", elapsed=4)
+
+  asyncio.run(ch.update_turn_card(ref, done, force=True))
+  entity.patch_element.reset_mock()
+
+  assert asyncio.run(
+    ch.tick_entity_clock(ref, "<font color='grey'>⏱ 9s</font>")) is False
+  entity.patch_element.assert_not_called()
+
+
+def test_the_clock_ignores_a_legacy_card():
+  """A legacy ref has no element transport: the ⏱ lives in its header."""
+  ch = _entity_channel()
+  assert asyncio.run(ch.tick_entity_clock(
+    CardRef(message_id="om_legacy"), "⏱ 9s")) is False
+
+
+def test_control_without_the_finished_marker_a_late_tick_repaints_the_card():
+  """Permanent control: drop the final-write marker and the same late tick
+  lands on the finished card — the exact resurrection the marker prevents."""
+  ch = _entity_channel()
+  ref, entity = _register_entity_card(ch, _work_card(elapsed=3))
+  done = build_turn_card("done", body="answer", elapsed=4)
+  # Patch the marker out of the FINAL WRITE (that is where the fix lives);
+  # patching it off the tick would prove nothing.
+  with mock.patch.object(ch, "_mark_entity_finished"):
+    asyncio.run(ch.update_turn_card(ref, done, force=True))
+  entity.patch_element.reset_mock()
+
+  ok = asyncio.run(
+    ch.tick_entity_clock(ref, "<font color='grey'>⏱ 9s</font>"))
+
+  assert ok is True
+  entity.patch_element.assert_called_once()
 
 
 def test_send_turn_card_falls_back_to_legacy_when_the_entity_path_fails():
