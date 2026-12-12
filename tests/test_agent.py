@@ -827,6 +827,233 @@ def test_active_esc_updates_card_without_cancel_message(tmp_path):
   )
 
 
+def _text(text: str, n: int):
+  from nemo.channel import IncomingMessage
+  return IncomingMessage(
+    event_type="im.message.receive_v1",
+    chat_id="oc_test",
+    sender_id="ou_user",
+    message_id=f"om_{n}",
+    msg_type="text",
+    text=text,
+    create_time=str(n),
+  )
+
+
+def _run_loop(channel, agent, project_dir):
+  """Drive one main_loop with the standard stubs; returns (result, send)."""
+  send_response = mock.AsyncMock()
+  with mock.patch("nemo.agent.load_credentials", return_value={
+    "app_id": "app_id",
+    "app_secret": "app_secret",
+    "email": "user@example.com",
+  }), \
+       mock.patch("nemo.agent.Database", _FakeDB), \
+       mock.patch("nemo.agent.LarkChannel", return_value=channel), \
+       mock.patch("nemo.agent.build_coding_agent", return_value=agent), \
+       mock.patch("nemo.agent._send_response", new=send_response), \
+       mock.patch("nemo.group_config.load_config", return_value={}), \
+       mock.patch("nemo.config.load_relay_config", return_value=("", "")), \
+       mock.patch("signal.signal"):
+    result = asyncio.run(
+      main_loop("oc_test", str(project_dir), "claude-opus-4-6"))
+  return result, send_response
+
+
+class _SignallingChannel(_QueuedChannel):
+  """Queued channel that records cards and supports dissolve.
+
+  The second ``receive`` (the in-turn watcher's first poll) is delayed so
+  the turn is already running when the follow-up signal is read — without
+  it the message can be swallowed by the pre-turn merge instead of the
+  watcher (the esc regression test uses the same trick).
+  """
+
+  def __init__(self, messages):
+    super().__init__("oc_test", messages)
+    self._receive_count = 0
+    self.sent_cards: list[object] = []
+    self.dissolve_calls = 0
+
+  async def receive(self, timeout=300):
+    self._receive_count += 1
+    if self._receive_count == 2:
+      await asyncio.sleep(0.05)
+    return await super().receive(timeout)
+
+  async def send_card(self, _chat_id, card):
+    self.sent_cards.append(card)
+    return f"om_card_{len(self.sent_cards)}"
+
+  async def update_card(self, card_id, card):
+    self.sent_cards.append(card)
+    return card_id
+
+  async def dissolve_chat(self):
+    self.dissolve_calls += 1
+
+  def titles(self):
+    return [
+      (card.get("header", {}).get("title", {}).get("content") or "")
+      for card in self.sent_cards
+    ]
+
+
+class _CancelOnInterruptAgent(_FakeAgent):
+  """A turn that answers the interrupt exactly as SDKThread does.
+
+  ``interrupt()`` sets ``_cancelled`` so the next retry-loop iteration raises
+  the synthetic ``CancelledError("SDK turn cancelled")`` — the cancellation
+  that used to reach the loop-level handler and tear the daemon down.
+  """
+
+  def __init__(self):
+    self._interrupted = asyncio.Event()
+    self.turns = 0
+
+  async def interrupt(self):
+    self._interrupted.set()
+
+  async def run_turn(self, _prompt, on_event):
+    self.turns += 1
+    await asyncio.to_thread(
+      lambda: on_event(ProgressEvent(kind="tool", summary="Read", first=True))
+    )
+    await self._interrupted.wait()
+    raise asyncio.CancelledError("SDK turn cancelled")
+
+
+def test_dissolve_during_a_running_turn_still_dissolves_the_group(tmp_path):
+  """A /dissolve sent mid-turn must stop the turn AND dissolve the chat.
+
+  ``interrupt()`` makes SDKThread's retry loop raise a synthetic
+  ``CancelledError``. That is a BaseException, so it escaped the branch's
+  ``except Exception`` and hit the loop-level handler, which tore the daemon
+  down before ``_dissolve_on_exit`` was assigned — the group was left alive
+  (2026-12-12, oc_2c35c63a…).
+  """
+  channel = _SignallingChannel([_text("work", 1), _text("/dissolve", 2)])
+  agent = _CancelOnInterruptAgent()
+
+  result, _ = _run_loop(channel, agent, tmp_path)
+
+  assert result == 0
+  assert channel.dissolve_calls == 1, "the group was never dissolved"
+  assert "Nemo — Dissolved" in channel.titles()
+  assert agent.turns == 1
+
+
+def test_control_without_the_swallow_a_mid_turn_dissolve_kills_the_daemon(
+    tmp_path):
+  """The permanent control: the old ad-hoc interrupt lets it escape."""
+  channel = _SignallingChannel([_text("work", 1), _text("/dissolve", 2)])
+  agent = _CancelOnInterruptAgent()
+
+  async def _old_interrupt(coding_agent, sdk_task, timeout=10.0):
+    # Exactly the pre-fix code in the exit/dissolve branch: no CancelledError
+    # handling, so the turn's own cancellation reaches main_loop's handler.
+    await coding_agent.interrupt()
+    await asyncio.wait_for(sdk_task, timeout=timeout)
+    return "clean"
+
+  with mock.patch.object(nemo.agent, "_interrupt_and_drain", _old_interrupt):
+    result, _ = _run_loop(channel, agent, tmp_path)
+
+  assert result == 0
+  assert channel.dissolve_calls == 0, "control: it DID dissolve — fix unneeded"
+  assert "Nemo — Dissolved" not in channel.titles()
+
+
+def test_a_turn_that_cancels_itself_does_not_tear_down_the_daemon(tmp_path):
+  """A cancelled turn with no dissolve/exit signal must not kill the loop.
+
+  An interrupt landing between SDK retry attempts raises the turn's own
+  ``CancelledError``. The daemon has to treat that as "the turn is over" —
+  and keep serving the next message.
+  """
+
+  class _SelfCancellingAgent(_FakeAgent):
+    def __init__(self):
+      self.turns = 0
+
+    async def run_turn(self, _prompt, _on_event):
+      self.turns += 1
+      if self.turns == 1:
+        raise asyncio.CancelledError("SDK turn cancelled")
+      await asyncio.to_thread(lambda: _on_event(
+        DoneEvent(cost=0.0, usage={"input_tokens": 1})))
+      return 0.0, {"input_tokens": 1}
+
+  channel = _SignallingChannel(
+    [_text("work", 1), _text("again", 2), _text("/exit", 3)])
+  agent = _SelfCancellingAgent()
+
+  result, _ = _run_loop(channel, agent, tmp_path)
+
+  assert result == 0
+  assert agent.turns == 2, "the daemon exited instead of serving the next message"
+  assert "Stopped" in channel.titles()
+
+
+def test_control_a_self_cancelled_turn_is_treated_as_a_shutdown(tmp_path):
+  """Permanent control: misreading the turn's cancellation as ours kills it."""
+  # (Defined inside the test above's sibling so the two stay side by side.)
+  class _SelfCancellingAgent(_FakeAgent):
+    def __init__(self):
+      self.turns = 0
+
+    async def run_turn(self, _prompt, _on_event):
+      self.turns += 1
+      if self.turns == 1:
+        raise asyncio.CancelledError("SDK turn cancelled")
+      await asyncio.to_thread(lambda: _on_event(
+        DoneEvent(cost=0.0, usage={"input_tokens": 1})))
+      return 0.0, {"input_tokens": 1}
+
+  channel = _SignallingChannel(
+    [_text("work", 1), _text("again", 2), _text("/exit", 3)])
+  agent = _SelfCancellingAgent()
+
+  with mock.patch.object(nemo.agent, "_cancellation_is_ours",
+                         return_value=True):
+    result, _ = _run_loop(channel, agent, tmp_path)
+
+  assert result == 0
+  assert agent.turns == 1, "control: the loop survived — fix unneeded"
+
+
+def test_an_empty_model_response_does_not_kill_the_daemon(tmp_path):
+  """EmptyResponseError is a turn error, not a daemon error.
+
+  The model returning nothing must surface as an error card and leave the
+  loop able to serve the user's next message.
+  """
+
+  class _EmptyThenOkAgent(_FakeAgent):
+    def __init__(self):
+      self.turns = 0
+
+    async def run_turn(self, _prompt, _on_event):
+      from nemo.claude_turn import EmptyResponseError
+      self.turns += 1
+      if self.turns == 1:
+        raise EmptyResponseError(
+          "Model returned an empty response (no text, thinking, or tool use)")
+      await asyncio.to_thread(lambda: _on_event(
+        DoneEvent(cost=0.0, usage={"input_tokens": 1})))
+      return 0.0, {"input_tokens": 1}
+
+  channel = _SignallingChannel(
+    [_text("work", 1), _text("again", 2), _text("/exit", 3)])
+  agent = _EmptyThenOkAgent()
+
+  result, _ = _run_loop(channel, agent, tmp_path)
+
+  assert result == 0
+  assert agent.turns == 2
+  assert "Error" in channel.titles()
+
+
 def test_done_card_thinking_preserves_working_answer_steps(tmp_path):
   """Done-card Thinking should keep the same answer-grouped timeline that was
   visible while working; the final answer is duplicated into the body, not

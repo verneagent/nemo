@@ -2405,6 +2405,21 @@ def _display_model(model: str, endpoint_key: str, agent: str) -> str:
   return _preset_name_or_remote(model, endpoint_key, agent)
 
 
+def _cancellation_is_ours() -> bool:
+  """True when the task we are running in has ITSELF been cancelled.
+
+  ``asyncio.CancelledError`` reaches us from two very different sources: the
+  SDK turn cancelling itself in response to an interrupt (``SDKThread``'s
+  retry loop raises a synthetic one — see ``_interrupt_and_drain``), or a
+  genuine shutdown cancelling the daemon's loop task. Only the second must
+  escape. ``Task.cancelling()`` is the discriminator: it is nonzero only
+  when a cancellation was requested on THIS task, which a turn raising its
+  own ``CancelledError`` never does.
+  """
+  current = asyncio.current_task()
+  return current is not None and current.cancelling()
+
+
 async def _interrupt_and_drain(
   coding_agent: CodingAgent,
   sdk_task: "asyncio.Task[object]",
@@ -2432,8 +2447,7 @@ async def _interrupt_and_drain(
     await asyncio.wait_for(sdk_task, timeout=timeout)
     return "clean"
   except asyncio.CancelledError:
-    current = asyncio.current_task()
-    if current is not None and current.cancelling():
+    if _cancellation_is_ours():
       raise  # we ourselves are being cancelled → genuine shutdown
     return "aborted"
   except Exception as exc:
@@ -5102,11 +5116,17 @@ async def main_loop(
 
         elif signal_detected in ("exit", "dissolve"):
           await _clear_ack()
-          try:
-            await coding_agent.interrupt()
-            await asyncio.wait_for(sdk_task, timeout=10)
-          except Exception:
-            sdk_task.cancel()
+          # The interrupt makes a turn that is inside ``run_turn_with_reconnect``
+          # raise ``asyncio.CancelledError`` (the synthetic one from
+          # SDKThread's retry loop). It is a BaseException, so the old
+          # ``except Exception`` here let it escape to the loop-level handler,
+          # which set running=False and tore the daemon down BEFORE
+          # ``_dissolve_on_exit`` was assigned: /dissolve sent while a turn was
+          # running stopped the daemon and left the group alive (2026-12-12,
+          # oc_2c35c63a…). ``_interrupt_and_drain`` is the helper built for
+          # exactly this — it swallows the TURN's cancellation and re-raises
+          # only a cancellation of THIS task (a genuine shutdown).
+          await _interrupt_and_drain(coding_agent, sdk_task)
           if signal_detected == "dissolve":
             end_card = cards.build_card("Nemo — Dissolved",
                                         body="Agent stopped. Group will be dissolved.", color="red")
@@ -5135,6 +5155,21 @@ async def main_loop(
             _turn_card_ref, _turn_steps[_turn_active_start:], _turn_start,
           )
           _pending_pacing_hint = True
+          await _clear_ack()
+          _drain_deferred_to_pending()
+          await _clear_pending_ack()
+          _requeue_pending(_pending_msgs, channel)
+          continue
+        except asyncio.CancelledError:
+          # A turn can cancel ITSELF: SDKThread's retry loop raises a
+          # synthetic CancelledError when an interrupt landed between
+          # attempts (see _interrupt_and_drain). That says nothing about the
+          # daemon — only a cancellation of THIS task does. Without this
+          # branch it reached the loop-level handler and killed the daemon.
+          if _cancellation_is_ours():
+            raise
+          log.warning("SDK turn cancelled itself — daemon continues")
+          await _update_interrupt_card("stopped")
           await _clear_ack()
           _drain_deferred_to_pending()
           await _clear_pending_ack()
