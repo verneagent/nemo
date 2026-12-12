@@ -1869,6 +1869,58 @@ TIMELINE_ELEMENT_ID = "timeline"
 #: streams the final text into it. A whole PUT (Done) replaces the card, so
 #: the element only lives on the working-phase render.
 ANSWER_ELEMENT_ID = "answer"
+#: The live working card's Thinking row. A collapsible_panel's open state
+#: is CLIENT-local: Lark rebuilds the card on every update (the answer
+#: stream writes several times a second), so whatever the user tapped is
+#: reset to the declared value on the next frame. A button click reaches
+#: the daemon instead, which owns the state and re-renders — see
+#: ``LarkChannel.toggle_thinking_panel``.
+THINK_TOGGLE_ACTION = "think_toggle"
+THINK_TOGGLE_ELEMENT_ID = "think_toggle"
+
+
+def entity_thinking_toggle(*, open_: bool) -> JsonObject:
+  """The live working card's Thinking toggle row (daemon-owned state).
+
+  The Done card keeps the native collapsible_panel (it is never updated,
+  so the client state survives); a live card cannot, because every answer
+  PATCH rebuilds it.
+
+  The label carries NO step count, on purpose: it is part of the render
+  diff, and a changing label would turn every appended step into a whole
+  PUT. Constant, a collapsed card renders identically when a step arrives
+  (the steps are not in the render either), so a progress refresh is a
+  zero-op — exactly the pre-Stage-C behaviour — and an open card appends
+  its steps with one ``add_elements``.
+  """
+  mark = "▾" if open_ else "▸"
+  return {
+    "tag": "button",
+    "element_id": THINK_TOGGLE_ELEMENT_ID,
+    "text": {"tag": "plain_text", "content": f"{mark} Thinking"},
+    "type": "default",
+    "value": {"action": THINK_TOGGLE_ACTION},
+  }
+
+
+def entity_thinking_container(
+  children: list[JsonObject], *, open_: bool,
+) -> JsonObject:
+  """The container the live card's steps live in (``TIMELINE_ELEMENT_ID``).
+
+  A plain ``interactive_container``, NOT a collapsible_panel: the panel's
+  native header is required by Lark (10002 without one) and its open state
+  is client-local, so tapping it would only be undone by the next update.
+  With a plain container the button is the ONLY toggle and the open state
+  is the children list the daemon declares: appends keep working (verified
+  live: ``add_elements`` targeting an ``interactive_container`` succeeds),
+  and a collapsed card simply declares no children.
+  """
+  return {
+    "tag": "interactive_container",
+    "element_id": TIMELINE_ELEMENT_ID,
+    "elements": children if open_ else [],
+  }
 
 
 def entity_step_id(index: int) -> str:
@@ -2017,12 +2069,13 @@ def build_entity_working_card(
   elements.append({
     "tag": "collapsible_panel",
     "element_id": TIMELINE_ELEMENT_ID,
-    # Open for as long as the card is live. Lark rebuilds the card
-    # server-side on every update and the panel's open/closed state is
-    # client-local, so a collapsed panel is not merely hard to open while
-    # the answer streams — it snaps shut on the next element PATCH. The
-    # terminal cards (done/error) stay collapsed.
-    "expanded": True,
+    # The RAW render. A live card never shows this panel: Lark rebuilds
+    # the card on every update and the panel's open state is client-local,
+    # so the user's tap cannot survive the answer stream. LarkChannel
+    # replaces it with a daemon-owned toggle button
+    # (``_apply_thinking_state``) before the card is written; the Done card
+    # keeps this native panel and is never updated, so there it works.
+    "expanded": False,
     "header": {"title": {"tag": "plain_text", "content": "Thinking"}},
     "vertical_spacing": "4px",
     "elements": entity_timeline_children(steps),
@@ -2100,12 +2153,12 @@ def build_turn_card(
       compact_notice=compact_notice,
       answered_questions=answered_questions,
       pending_question=pending_question,
-      # The LIVE working card is PATCHed (and, on the entity transport, has
-      # its answer element rewritten) several times a second. Lark rebuilds
-      # the card server-side on every update and the collapsible_panel's
+      # LEGACY transport only (the entity card replaces this panel with a
+      # daemon-owned toggle, see build_entity_working_card). The legacy
+      # working card is PATCHed whole while the turn runs, and the panel's
       # open/closed state is client-local, so a collapsed panel snaps shut
-      # before the user can read it. Declare it open for the live phase;
-      # the terminal cards (done/error) stay collapsed.
+      # on the next PATCH. Open is the least-bad state there: the user
+      # cannot close it, but at least they can read it.
       thinking_expanded=True,
     )
     title = _elapsed_title(elapsed)

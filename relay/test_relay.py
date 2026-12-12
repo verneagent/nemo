@@ -997,6 +997,23 @@ class RelayTestCase(unittest.TestCase):
     self.assertIn("toast", result)
     self.assertNotIn("card", result)
 
+  def test_card_action_skips_confirm_card_for_thinking_toggle(self):
+    """``think_toggle`` is bot-owned: the daemon re-renders the working
+    card's Thinking section, so the relay must not replace that live card
+    with a generic Confirmed card (toast only)."""
+    result = self._webhook({
+      "header": {"token": "tok1", "event_type": "card.action.trigger"},
+      "event": {
+        "action": {
+          "value": {"action": "think_toggle", "chat_id": "oc_think_pref"},
+          "tag": "button",
+        },
+        "operator": {"open_id": "ou_op"},
+      },
+    })
+    self.assertIn("toast", result)
+    self.assertNotIn("card", result)
+
   def test_select_action(self):
     """Worker extractActionInfo: action.option → select_action."""
     self._webhook({

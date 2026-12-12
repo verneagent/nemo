@@ -84,6 +84,34 @@ Lark-connected coding agent daemon. Repo focus:
 
 ## Lark Constraints
 
+- **A live card's Thinking section is daemon-owned; a collapsible_panel's
+  open state is client-local.** Lark rebuilds the card server-side from the
+  declared JSON on every whole PUT and every element PATCH, and taps on a
+  native panel header send no callback — so on a card that is updated while
+  the turn runs, whatever the user tapped is reset on the next frame. The
+  user wants it COLLAPSED by default and opened by a tap that survives.
+  `build_entity_working_card` still renders the raw collapsible_panel (the
+  Done card keeps it: it is never updated, so there its native toggle
+  works), and `LarkChannel._apply_thinking_state` replaces it on a live card
+  with a **button** (`think_toggle` → routed to
+  `Channel.toggle_thinking_panel`, auth-gated in `agent.py`) plus a plain
+  `interactive_container` that keeps `TIMELINE_ELEMENT_ID` and holds the
+  steps only while open. Three properties make this cheap and stable: the
+  button's label carries NO step count (a changing label would turn every
+  appended step into a whole PUT — so a collapsed card renders identically
+  when a step arrives, i.e. a zero-op refresh, and an open card appends with
+  one `add_elements`); the container is a plain container, not a panel,
+  because Lark requires a panel header (10002) and a header tap would be a
+  second, client-local toggle fighting the button; and a container accepts
+  `add_elements`/element PATCH targets (verified live). The daemon keeps
+  the RAW render per message (`_working_renders`) because the live render
+  hides the steps while collapsed, and a per-message `asyncio.Lock`
+  serialises every entity write so CardKit's strictly-increasing
+  `sequence` follows arrival order. `test_control_without_the_daemon_state_
+  a_tap_could_not_open_the_card` pins the failure mode (the tap lost with
+  no server state). The LEGACY transport keeps its panel `expanded: True`:
+  it is PATCHed whole the same way and has no button route, so open is the
+  least-bad state there.
 - Card V2 rich blocks come from the model's reply: `cards.rich_elements()`
   turns a ```` ```chart ```` fence (VChart spec) into a native `chart`
   component, ```` ```panel <colour> ```` into an `interactive_container`

@@ -155,6 +155,9 @@ class _FakeChannel:
   async def stop_turn_answer_stream(self, _ref):
     return None
 
+  async def toggle_thinking_panel(self, _message_id):
+    return None
+
   # Stage C contract (Channel default): a legacy fake renders the answer
   # once, when it is final. Without this the AnswerEvent branch raises
   # AttributeError and the turn dies before the Done card.
@@ -6733,3 +6736,141 @@ def test_a_card_action_closes_an_open_answer_stream_first(tmp_path):
   channel = _run_transport_turn(tmp_path, _StopChannel())
   assert channel.stops >= 1
   assert channel.events[0] == "stop-stream"
+
+
+def test_an_in_turn_thinking_toggle_is_routed_without_closing_the_stream(
+    tmp_path):
+  """The in-turn watcher closes the answer stream before routing ANY card
+  action. A Thinking toggle is a view change on the same card — closing the
+  stream would freeze the reveal mid-sentence — so it is handled BEFORE the
+  close and, with no-op stream patching, the turn goes on."""
+  class _ToggleChannel(_TransportTurnChannel):
+    def __init__(self):
+      super().__init__(entity_ready=True)
+      self.toggles: list[str] = []
+      self._messages.insert(1, IncomingMessage(
+        event_type="card.action.trigger", chat_id="oc_test",
+        operator_id="ou_user", message_id="om_entity",
+        action_value={"action": "think_toggle"}, create_time="1.5",
+      ))
+
+    async def toggle_thinking_panel(self, message_id):
+      self.events.append("toggle")
+      self.toggles.append(message_id)
+
+  channel = _ToggleChannel()
+
+  import time as _time
+
+  class _Agent(_FakeAgent):
+    async def run_turn(self, _prompt, on_event):
+      def _emit():
+        on_event(ProgressEvent(kind="tool", summary="Read: a.py", first=True))
+        # Hold the turn open until the watcher has consumed the click, so
+        # the ordering assertion below is about the code, not wall clock.
+        deadline = _time.time() + 5
+        while not channel.toggles and _time.time() < deadline:
+          _time.sleep(0.01)
+        on_event(AnswerEvent("Final answer"))
+        on_event(DoneEvent(cost=0.0, usage={"input_tokens": 1}))
+
+      await asyncio.to_thread(_emit)
+      return 0.0, {"input_tokens": 1}
+
+  with mock.patch("nemo.agent.load_credentials", return_value={
+        "app_id": "app_id", "app_secret": "app_secret",
+        "email": "user@example.com",
+      }), \
+       mock.patch("nemo.agent.Database", _FakeDB), \
+       mock.patch("nemo.agent.LarkChannel", return_value=channel), \
+       mock.patch("nemo.agent.build_coding_agent", return_value=_Agent()), \
+       mock.patch("nemo.group_config.load_config", return_value={}), \
+       mock.patch("nemo.config.load_relay_config", return_value=("", "")), \
+       mock.patch("nemo.agent.time.time", return_value=1000.0), \
+       mock.patch("signal.signal"):
+    rc = asyncio.run(
+      main_loop("oc_test", str(tmp_path), "claude-opus-4-6"))
+
+  assert rc == 0
+  assert channel.toggles == ["om_entity"]
+  # The click never closed the stream, and the answer still got revealed.
+  assert channel.stops == 0, channel.events
+  assert channel.events.index("toggle") < channel.events.index("stream")
+
+
+def test_a_toggle_click_outside_a_turn_reaches_the_channel(tmp_path):
+  from nemo.channel import IncomingMessage
+
+  class _ToggleChannel(_QueuedChannel):
+    def __init__(self):
+      super().__init__("oc_test", [
+        IncomingMessage(
+          event_type="card.action.trigger", chat_id="oc_test",
+          operator_id="ou_user", sender_id="ou_user",
+          message_id="om_done_card",
+          action_value={"action": "think_toggle", "chat_id": "oc_test"},
+          create_time="1"),
+        IncomingMessage(
+          event_type="im.message.receive_v1", chat_id="oc_test",
+          sender_id="ou_user", message_id="om_exit", msg_type="text",
+          text="/exit", create_time="2"),
+      ])
+      self.toggles: list[str] = []
+
+    async def toggle_thinking_panel(self, message_id):
+      self.toggles.append(message_id)
+
+  channel = _ToggleChannel()
+  with mock.patch("nemo.agent.load_credentials", return_value={
+        "app_id": "app_id", "app_secret": "app_secret",
+        "email": "user@example.com",
+      }), \
+       mock.patch("nemo.agent.Database", _FakeDB), \
+       mock.patch("nemo.agent.LarkChannel", return_value=channel), \
+       mock.patch("nemo.agent.build_coding_agent", return_value=_FakeAgent()), \
+       mock.patch("nemo.group_config.load_config", return_value={}), \
+       mock.patch("nemo.config.load_relay_config", return_value=("", "")), \
+       mock.patch("signal.signal"):
+    rc = asyncio.run(
+      main_loop("oc_test", str(tmp_path), "claude-opus-4-6"))
+  assert rc == 0
+  assert channel.toggles == ["om_done_card"]
+
+
+def test_a_toggle_click_from_a_stranger_is_ignored(tmp_path):
+  from nemo.channel import IncomingMessage
+
+  class _ToggleChannel(_QueuedChannel):
+    def __init__(self):
+      super().__init__("oc_test", [
+        IncomingMessage(
+          event_type="card.action.trigger", chat_id="oc_test",
+          operator_id="ou_stranger", sender_id="ou_stranger",
+          message_id="om_done_card",
+          action_value={"action": "think_toggle", "chat_id": "oc_test"},
+          create_time="1"),
+        IncomingMessage(
+          event_type="im.message.receive_v1", chat_id="oc_test",
+          sender_id="ou_user", message_id="om_exit", msg_type="text",
+          text="/exit", create_time="2"),
+      ])
+      self.toggles: list[str] = []
+
+    async def toggle_thinking_panel(self, message_id):
+      self.toggles.append(message_id)
+
+  channel = _ToggleChannel()
+  with mock.patch("nemo.agent.load_credentials", return_value={
+        "app_id": "app_id", "app_secret": "app_secret",
+        "email": "user@example.com",
+      }), \
+       mock.patch("nemo.agent.Database", _FakeDB), \
+       mock.patch("nemo.agent.LarkChannel", return_value=channel), \
+       mock.patch("nemo.agent.build_coding_agent", return_value=_FakeAgent()), \
+       mock.patch("nemo.group_config.load_config", return_value={}), \
+       mock.patch("nemo.config.load_relay_config", return_value=("", "")), \
+       mock.patch("signal.signal"):
+    rc = asyncio.run(
+      main_loop("oc_test", str(tmp_path), "claude-opus-4-6"))
+  assert rc == 0
+  assert channel.toggles == []

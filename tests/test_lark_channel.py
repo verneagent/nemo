@@ -1245,6 +1245,7 @@ from contextlib import nullcontext
 
 from nemo.cards import (
   ThinkingStep,
+  TIMELINE_ELEMENT_ID,
   build_entity_working_card,
   build_turn_card,
 )
@@ -1314,7 +1315,11 @@ def test_send_turn_card_returns_an_entity_ref_and_registers_the_writer():
   card = _work_card()
   ref, entity = _register_entity_card(ch, card)
   assert ref == CardRef(message_id="om_e1", card_id="card_1")
-  assert ch._cardkit_entities["om_e1"] == (entity, card)
+  # The entity was created with the LIVE render (daemon-owned toggle), while
+  # the raw render is kept so a toggle can rebuild from the hidden steps.
+  assert ch._cardkit_entities["om_e1"] == (
+    entity, ch._apply_thinking_state("om_e1", card))
+  assert ch._working_renders["om_e1"] == card
 
 
 def test_send_turn_card_falls_back_to_legacy_when_the_entity_path_fails():
@@ -1366,19 +1371,42 @@ def test_update_turn_card_patches_only_the_status_element():
   assert payload["content"] == "`Read`"
   entity.add_elements.assert_not_called()
   entity.update_whole.assert_not_called()
-  assert ch._cardkit_entities["om_e1"][1] == incoming
+  assert ch._cardkit_entities["om_e1"][1] == ch._apply_thinking_state(
+    "om_e1", incoming)
 
 
-def test_update_turn_card_appends_new_timeline_steps():
+def test_a_collapsed_thinking_panel_is_never_disturbed_by_a_step():
+  """Collapsed (the default): a new step is HIDDEN, so the render does not
+  change at all — zero requests, and the user's collapsed state cannot be
+  undone because nothing is written. The raw render is still updated so a
+  later tap shows the step."""
   ch = _entity_channel()
   s0 = ThinkingStep(kind="thinking", content="first")
-  card = _work_card(steps=[s0])
-  ref, entity = _register_entity_card(ch, card)
+  ref, entity = _register_entity_card(ch, _work_card(steps=[s0]))
   s1 = ThinkingStep(kind="tool", content="Read file.py")
   incoming = _work_card(steps=[s0, s1])
   with mock.patch("nemo.lark_channel.preflight.cardkit_ready",
                   return_value=True):
     asyncio.run(ch.update_turn_card(ref, incoming))
+  entity.patch_element.assert_not_called()
+  entity.add_elements.assert_not_called()
+  entity.update_whole.assert_not_called()
+  assert ch._working_renders["om_e1"] == incoming
+
+
+def test_update_turn_card_appends_new_timeline_steps_while_open():
+  ch = _entity_channel()
+  s0 = ThinkingStep(kind="thinking", content="first")
+  ref, entity = _register_entity_card(ch, _work_card(steps=[s0]))
+  with mock.patch("nemo.lark_channel.preflight.cardkit_ready",
+                  return_value=True):
+    # The user taps the toggle open: one whole PUT declares the steps.
+    asyncio.run(ch.toggle_thinking_panel("om_e1"))
+    entity.update_whole.assert_called_once()
+    entity.patch_element.reset_mock()
+    entity.update_whole.reset_mock()
+    s1 = ThinkingStep(kind="tool", content="Read file.py")
+    asyncio.run(ch.update_turn_card(ref, _work_card(steps=[s0, s1])))
   entity.add_elements.assert_called_once()
   kwargs = entity.add_elements.call_args[1]
   assert kwargs["mode"] == "append"
@@ -1386,6 +1414,118 @@ def test_update_turn_card_appends_new_timeline_steps():
   assert [el["element_id"] for el in kwargs["elements"]] == ["step_1"]
   entity.patch_element.assert_not_called()
   entity.update_whole.assert_not_called()
+
+
+def _thinking_parts(card: dict) -> tuple[dict, dict]:
+  """(toggle button, timeline container) of a LIVE render."""
+  button = next(el for el in card["body"]["elements"]
+                if el.get("element_id") == "think_toggle")
+  container = next(el for el in card["body"]["elements"]
+                   if el.get("element_id") == TIMELINE_ELEMENT_ID)
+  return button, container
+
+
+def test_the_default_live_card_is_collapsed_with_a_toggle():
+  """The user's requirement: Thinking starts COLLAPSED, and only a tap opens
+  it. The card shows a toggle button and no steps."""
+  ch = _entity_channel()
+  s0 = ThinkingStep(kind="thinking", content="first")
+  _register_entity_card(ch, _work_card(steps=[s0]))
+  stored = ch._cardkit_entities["om_e1"][1]
+  button, container = _thinking_parts(stored)
+  assert button["tag"] == "button"
+  assert button["value"] == {"action": "think_toggle"}
+  assert button["text"]["content"] == "▸ Thinking"
+  assert container["elements"] == []
+  # The raw render (with the steps) is kept for the toggle to rebuild from.
+  assert ch._working_renders["om_e1"] != stored
+
+
+def test_opening_thinking_renders_the_steps_and_the_state_survives_updates():
+  """The tap OPENS the card, and later updates must not close it: every
+  update re-renders from the daemon's state instead of rebuilding a
+  client-local panel."""
+  ch = _entity_channel()
+  s0 = ThinkingStep(kind="thinking", content="first")
+  ref, entity = _register_entity_card(ch, _work_card(steps=[s0]))
+  with mock.patch("nemo.lark_channel.preflight.cardkit_ready",
+                  return_value=True):
+    asyncio.run(ch.toggle_thinking_panel("om_e1"))
+    entity.update_whole.assert_called_once()
+    opened = entity.update_whole.call_args[0][0]
+    button, container = _thinking_parts(opened)
+    assert button["text"]["content"] == "▾ Thinking"
+    assert [el["element_id"] for el in container["elements"]] == ["step_0"]
+
+    entity.update_whole.reset_mock()
+    entity.patch_element.reset_mock()
+    # A status refresh while open: cheap status patch, NOT a re-render.
+    asyncio.run(ch.update_turn_card(
+      ref, _work_card(steps=[s0], current_tool="Read")))
+  entity.patch_element.assert_called_once()
+  entity.update_whole.assert_not_called()
+  button, container = _thinking_parts(ch._cardkit_entities["om_e1"][1])
+  assert button["text"]["content"] == "▾ Thinking"
+  assert [el["element_id"] for el in container["elements"]] == ["step_0"]
+
+
+def test_toggling_again_closes_the_card():
+  ch = _entity_channel()
+  s0 = ThinkingStep(kind="thinking", content="first")
+  _register_entity_card(ch, _work_card(steps=[s0]))
+  with mock.patch("nemo.lark_channel.preflight.cardkit_ready",
+                  return_value=True):
+    asyncio.run(ch.toggle_thinking_panel("om_e1"))
+    asyncio.run(ch.toggle_thinking_panel("om_e1"))
+  button, container = _thinking_parts(ch._cardkit_entities["om_e1"][1])
+  assert button["text"]["content"] == "▸ Thinking"
+  assert container["elements"] == []
+
+
+def test_a_thinking_toggle_never_wipes_the_live_answer():
+  """A toggle re-renders the card while the answer is streaming; the text
+  on the card must survive it (the Done card is not the only carrier)."""
+  from nemo.lark_channel import _LiveAnswer
+
+  ch = _entity_channel()
+  s0 = ThinkingStep(kind="thinking", content="first")
+  ref, entity = _register_entity_card(ch, _work_card(steps=[s0]))
+  ch._live_answers["om_e1"] = _LiveAnswer(
+    entity=entity, message_id="om_e1", text="half an ans")
+  with mock.patch("nemo.lark_channel.preflight.cardkit_ready",
+                  return_value=True):
+    asyncio.run(ch.toggle_thinking_panel("om_e1"))
+  card = entity.update_whole.call_args[0][0]
+  answer = next(el for el in card["body"]["elements"]
+                if el.get("element_id") == "answer")
+  assert "half an ans" in answer["content"]
+
+
+def test_toggling_a_card_without_live_state_is_a_noop():
+  """A click can arrive after the turn ended (or for a card this process
+  never wrote). It must not raise and must not write."""
+  ch = _entity_channel()
+  asyncio.run(ch.toggle_thinking_panel("om_gone"))
+  asyncio.run(ch.toggle_thinking_panel(""))
+  assert ch._cardkit_entities == {}
+
+
+def test_control_without_the_daemon_state_a_tap_could_not_open_the_card():
+  """Permanent control: the pre-fix model is exactly "no daemon-owned
+  state" — the live render then declares the collapsed card again, so a tap
+  has no lasting effect (this is what the user reported)."""
+  ch = _entity_channel()
+  s0 = ThinkingStep(kind="thinking", content="first")
+  _register_entity_card(ch, _work_card(steps=[s0]))
+  with mock.patch.object(
+        LarkChannel, "_think_open", new_callable=mock.PropertyMock,
+        side_effect=lambda: {}), \
+       mock.patch("nemo.lark_channel.preflight.cardkit_ready",
+                  return_value=True):
+    asyncio.run(ch.toggle_thinking_panel("om_e1"))
+  button, container = _thinking_parts(ch._cardkit_entities["om_e1"][1])
+  assert button["text"]["content"] == "▸ Thinking"
+  assert container["elements"] == []
 
 
 def test_update_turn_card_with_no_change_costs_no_request():
@@ -1407,7 +1547,8 @@ def test_update_turn_card_puts_the_whole_card_on_a_structural_change():
   with mock.patch("nemo.lark_channel.preflight.cardkit_ready",
                   return_value=True):
     asyncio.run(ch.update_turn_card(ref, incoming))
-  entity.update_whole.assert_called_once_with(incoming)
+  entity.update_whole.assert_called_once_with(
+    ch._apply_thinking_state("om_e1", incoming))
   entity.patch_element.assert_not_called()
   entity.add_elements.assert_not_called()
 
@@ -1429,7 +1570,8 @@ def test_update_turn_card_unknown_entity_replaces_instead_of_patching():
 
   legacy_patch.assert_not_called()
   assert result == CardRef(message_id="om_new", card_id="card_new")
-  assert ch._cardkit_entities["om_new"] == (new_entity, card)
+  assert ch._cardkit_entities["om_new"] == (
+    new_entity, ch._apply_thinking_state("om_new", card))
 
 
 def test_update_turn_card_degraded_entity_replaces_the_card():

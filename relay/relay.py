@@ -615,9 +615,12 @@ async def _handle_card_action(event: dict) -> tuple[int, dict]:
     # not replace it with a "Confirmed" card. Their action value is a base64
     # token carrying the project path and branch, so it is also never echoed
     # into the toast.
+    # ``think_toggle`` is the live working card's Thinking button: the
+    # daemon owns the open state and re-renders that same card, so the
+    # relay must not swap it for a generic "Confirmed" card.
     BOT_OWNED_CARD_PREFIXES = (
       "askq:", "model_switch:", "model_picker_submit",
-      "session_recall:", "fork_merge:", "fork_drop:",
+      "session_recall:", "fork_merge:", "fork_drop:", "think_toggle",
     )
     if action_text.startswith(BOT_OWNED_CARD_PREFIXES):
         content = f"{toast_verb}: {action_text}"

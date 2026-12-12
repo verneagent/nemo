@@ -17,6 +17,7 @@ from nemo.cards import (
   _collapsible_thinking, _render_tool_lines,
   build_entity_working_card, entity_status_content, entity_step_element,
   entity_step_id, entity_timeline_children,
+  entity_thinking_toggle, entity_thinking_container, THINK_TOGGLE_ACTION,
   ANSWER_ELEMENT_ID, STATUS_ELEMENT_ID, TIMELINE_ELEMENT_ID,
   LARK_CARD_BYTE_LIMIT, TIMELINE_CHAR_BUDGET, MAX_CHARTS_PER_CARD,
   MAX_CARD_ELEMENTS,
@@ -2845,22 +2846,47 @@ def test_entity_card_shares_header_and_stop_button_with_legacy():
   assert e_stop == l_stop
 
 
-def test_the_live_working_card_declares_its_thinking_panel_open():
+def test_the_entity_working_card_defers_the_thinking_state_to_the_daemon():
   """Lark rebuilds the card server-side on every update, and a
-  collapsible_panel's open/closed state is CLIENT-LOCAL: a working card that
-  declares ``expanded: false`` snaps shut on the next PATCH, so while the
-  answer streams (an element PATCH every ~100ms) the Thinking panel cannot
-  be opened at all — the user reported exactly that. Both transports keep it
-  open for the live phase; the terminal cards stay collapsed."""
+  collapsible_panel's open/closed state is CLIENT-LOCAL, so a live card
+  cannot keep a tap. The entity card therefore renders its panel CLOSED and
+  the channel swaps it for a daemon-owned toggle (``_apply_thinking_state``);
+  the legacy card — PATCHed whole, so it cannot keep a tap either way —
+  declares its panel open so it at least stays readable."""
   steps = [ThinkingStep("tool", "Read: a.py")]
 
   def _panel(card):
     return next(el for el in card["body"]["elements"]
                 if el.get("tag") == "collapsible_panel")
 
-  assert _panel(build_entity_working_card(steps=steps))["expanded"] is True
+  assert _panel(build_entity_working_card(steps=steps))["expanded"] is False
   assert _panel(build_turn_card("working", steps=steps))["expanded"] is True
   assert _panel(build_turn_card(
     "done", body="answer", steps=steps))["expanded"] is False
   assert _panel(build_turn_card(
     "error", body="boom", steps=steps))["expanded"] is False
+
+
+def test_the_thinking_toggle_block_is_collapsed_by_default_and_stable():
+  """The collapsed render declares an empty container and a constant label,
+  so a step arriving while collapsed changes NOTHING on the card (zero
+  writes) and cannot disturb the user's state."""
+  closed = entity_thinking_toggle(open_=False)
+  assert closed["value"]["action"] == THINK_TOGGLE_ACTION
+  assert closed["text"]["content"].startswith("▸")
+
+  opened = entity_thinking_toggle(open_=True)
+  assert opened["text"]["content"].startswith("▾")
+  assert closed["text"] == dict(opened["text"],
+                                content=closed["text"]["content"])
+  # No count in the label: a count would change on every appended step and
+  # turn each one into a whole-card PUT.
+  assert closed["text"]["content"] == "▸ Thinking"
+  assert opened["text"]["content"] == "▾ Thinking"
+
+  steps = [{"tag": "markdown", "element_id": "step_0", "content": "x"}]
+  assert entity_thinking_container(steps, open_=False)["elements"] == []
+  open_container = entity_thinking_container(steps, open_=True)
+  assert open_container["tag"] == "interactive_container"
+  assert open_container["element_id"] == TIMELINE_ELEMENT_ID
+  assert open_container["elements"] == steps

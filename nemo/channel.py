@@ -259,6 +259,15 @@ class Channel(ABC):
     """
     return None
 
+  async def toggle_thinking_panel(self, message_id: str) -> None:
+    """Flip a live working card's Thinking section; default: no-op.
+
+    A collapsible_panel's open state is client-local and resets on every
+    card update, so a channel that updates a live card frequently must own
+    the state itself and re-render it. Never raises.
+    """
+    return None
+
   @abstractmethod
   async def send_text(self, chat_id: str, text: str) -> str:
     """Send a plain text message. Returns message_id."""

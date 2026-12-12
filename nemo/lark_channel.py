@@ -14,7 +14,14 @@ from typing import Callable
 log = logging.getLogger(__name__)
 
 from . import preflight
-from .cards import ANSWER_ELEMENT_ID, STATUS_ELEMENT_ID, TIMELINE_ELEMENT_ID
+from .cards import (
+  ANSWER_ELEMENT_ID,
+  STATUS_ELEMENT_ID,
+  THINK_TOGGLE_ACTION,
+  TIMELINE_ELEMENT_ID,
+  entity_thinking_container,
+  entity_thinking_toggle,
+)
 from .channel import CardRef, Channel, IncomingMessage
 from .config import load_credentials, load_relay_config
 from .lark import api as lark_api
@@ -92,6 +99,7 @@ class _LiveAnswer:
   the turn — the Done card is the delivery guarantee.
   """
   entity: CardEntity
+  message_id: str = ""
   text: str = ""
   last_patch: float = 0.0
   task: asyncio.Task[None] | None = field(default=None, repr=False)
@@ -784,6 +792,12 @@ class LarkChannel(Channel):
       # verified). A legacy-shaped card is unaffected.
       return CardRef(
         message_id=await self.send_card(chat_id, _strip_element_ids(card)))
+    # A live card never shows the raw Thinking panel (see
+    # _apply_thinking_state). Build the render up front; the raw is kept so
+    # the toggle can rebuild with the steps it intentionally hides while
+    # collapsed.
+    raw = card
+    card = self._apply_thinking_state("", card)
     try:
       entity = CardEntity.create(self.token, card)
       message_id = self._retry_on_auth_error(
@@ -794,8 +808,11 @@ class LarkChannel(Channel):
       # first card. Logged, then the legacy transport delivers it.
       log.warning("cardkit turn-card send failed (%s: %s) — legacy send",
                   type(e).__name__, e)
-      message_id = await self.send_card(chat_id, _strip_element_ids(card))
+      message_id = await self.send_card(
+        chat_id, _strip_element_ids(raw))
       return CardRef(message_id=message_id)
+    if self._is_working_entity_card(raw):
+      self._working_renders[message_id] = raw
     self._register_cardkit_entity(message_id, entity, card)
     # Canary evidence: a successful entity send is otherwise silent, so a
     # rollout run cannot tell this transport from the legacy one in the log.
@@ -817,9 +834,37 @@ class LarkChannel(Channel):
     replace), a genuine rejection replaces the card, a degraded entity is
     replaced. The returned ref is the EFFECTIVE handle — a replacement
     carries a new message_id AND card_id.
+
+    One more step sits between the incoming render and the diff: the live
+    working card never shows its raw Thinking collapsible_panel. The panel's
+    open state is client-local, so every answer PATCH would reset it; the
+    card instead shows a daemon-owned toggle button
+    (``_apply_thinking_state``), and ``toggle_thinking_panel`` flips it.
     """
     if not ref.card_id:
       return await super().update_turn_card(ref, card, force=force)
+    if ref.message_id and self._is_working_entity_card(card):
+      # The toggle rebuilds from this RAW render: it still carries the
+      # timeline panel and its children, which the live render hides while
+      # the panel is collapsed.
+      self._working_renders[ref.message_id] = card
+    card = self._apply_thinking_state(ref.message_id, card)
+    return await self._apply_entity_update(ref, card, force=force)
+
+  async def _apply_entity_update(
+    self, ref: CardRef, card: JsonObject, *, force: bool,
+  ) -> CardRef:
+    """Plan and apply one FINAL entity render (the shared writer path).
+
+    The thinking state is already applied by the caller; this owns the
+    live-answer injection, the one-writer lock and the error policy. Every
+    entity write goes through the same per-message ``asyncio.Lock``:
+    CardKit allocates ``sequence`` at send time and requires it to arrive
+    strictly increasing, so two ops in flight can be reordered by the
+    network and the loser degrades the entity (300317) — replacing the
+    card. The lock is what makes the sequence allocation and its arrival
+    order the same order.
+    """
     entry = self._cardkit_entities.get(ref.message_id)
     if entry is None:
       # An entity card this process does not own a writer for (restart, or
@@ -830,17 +875,6 @@ class LarkChannel(Channel):
                   "— replacing with a new card", ref.message_id)
       return await self._cardkit_recover(
         card, "entity unknown to this process")
-    entity, stored = entry
-    # A live answer already on the card must survive every re-render of the
-    # working card. The incoming render always carries the blank answer
-    # placeholder, so without this the next progress refresh would PUT the
-    # whole card and wipe the text the user is watching grow (the diff would
-    # see "others" change). Inject the live text into BOTH sides so the diff
-    # ignores it and the working card keeps showing it until Done.
-    live = self._live_answers.get(ref.message_id)
-    if live is not None and live.text:
-      _entity_set_answer(card, " " + live.text)
-      _entity_set_answer(stored, " " + live.text)
     # Edge-403 park (same rule as update_progress_card): during an edge
     # block a progress refresh is disposable — drop it BEFORE consuming any
     # sequence, never duplicate the card.
@@ -849,56 +883,183 @@ class LarkChannel(Channel):
       log.debug("entity card refresh skipped: edge-403 park on %s",
                 ref.message_id)
       return ref
-    # ONE writer in flight per entity. CardKit enforces a strictly
-    # increasing sequence per card (300317 on an out-of-order op) and that
-    # is a business error — it degrades the entity and REPLACES the card.
-    # The live answer PATCH runs in a worker thread, so without waiting for
-    # it here a progress refresh could carry a newer sequence and land
-    # first. The agent handles turn events one at a time, so nothing can
-    # arm a new live PATCH while this method is running.
     await self._drain_live_answer(ref.message_id)
-    plan = plan_entity_update(stored, card)
-    if plan["kind"] == "none":
-      return ref
-    try:
-      err = await self._cardkit_apply(entity, plan)
-    except CardKitDegradedError as e:
-      # The entity's CardKit state is known-bad (sequence conflict, expiry,
-      # absence, unclassified business error). Replace the card — the
-      # degraded entity is never written to again, and never legacy-PATCHed.
-      log.warning("entity %s degraded during turn-card update (%s) — "
-                  "replacing with a new card", entity.card_id, e)
-      return await self._cardkit_recover(
-        card, "entity degraded", stale_message_id=ref.message_id)
-    if err is None:
-      self._edge_park = (0.0, "")
-      self._register_cardkit_entity(ref.message_id, entity, card)
-      if log.isEnabledFor(logging.DEBUG):
-        log.debug(
-          "cardkit update applied (message=%s kind=%s status=%s append=%d)",
-          ref.message_id, plan.get("kind"),
-          "yes" if plan.get("status") is not None else "no",
-          len(plan.get("append") or []))
-      return ref
-    if self._is_edge_403(err):
-      if not force:
-        self._edge_park = (time.monotonic() + EDGE_403_COOLDOWN,
-                           ref.message_id)
-        log.warning(
-          "entity card refresh dropped — edge 403 with no Lark request id "
-          "(server=%s); parking %s for %.0fs instead of posting a duplicate "
-          "card", getattr(err, "server", "") or "?", ref.message_id,
-          EDGE_403_COOLDOWN)
+    async with self._entity_write_lock(ref.message_id):
+      # Re-read under the lock: a concurrent writer (a Thinking toggle, a
+      # late progress refresh) may have registered a newer render while
+      # this call waited.
+      entry = self._cardkit_entities.get(ref.message_id)
+      if entry is None:
+        return await self._cardkit_recover(
+          card, "entity unknown to this process")
+      entity, stored = entry
+      # A live answer already on the card must survive every re-render of
+      # the working card. The incoming render always carries the blank
+      # answer placeholder, so without this the next progress refresh would
+      # PUT the whole card and wipe the text the user is watching grow (the
+      # diff would see "others" change). Inject the live text into BOTH
+      # sides so the diff ignores it and the working card keeps showing it
+      # until Done.
+      self._inject_live_answer(ref.message_id, card)
+      self._inject_live_answer(ref.message_id, stored)
+      plan = plan_entity_update(stored, card)
+      if plan["kind"] == "none":
         return ref
-      # A FINAL card must not be dropped — replace it with a new card.
+      try:
+        err = await self._cardkit_apply(entity, plan)
+      except CardKitDegradedError as e:
+        # The entity's CardKit state is known-bad (sequence conflict,
+        # expiry, absence, unclassified business error). Replace the card —
+        # the degraded entity is never written to again, and never
+        # legacy-PATCHed.
+        log.warning("entity %s degraded during turn-card update (%s) — "
+                    "replacing with a new card", entity.card_id, e)
+        return await self._cardkit_recover(
+          card, "entity degraded", stale_message_id=ref.message_id)
+      if err is None:
+        self._edge_park = (0.0, "")
+        self._register_cardkit_entity(ref.message_id, entity, card)
+        if not self._is_working_entity_card(card):
+          # Terminal render: the working card's UI state dies with it.
+          self._think_open.pop(ref.message_id, None)
+          self._working_renders.pop(ref.message_id, None)
+        if log.isEnabledFor(logging.DEBUG):
+          log.debug(
+            "cardkit update applied (message=%s kind=%s status=%s append=%d)",
+            ref.message_id, plan.get("kind"),
+            "yes" if plan.get("status") is not None else "no",
+            len(plan.get("append") or []))
+        return ref
+      if self._is_edge_403(err):
+        if not force:
+          self._edge_park = (time.monotonic() + EDGE_403_COOLDOWN,
+                             ref.message_id)
+          log.warning(
+            "entity card refresh dropped — edge 403 with no Lark request id "
+            "(server=%s); parking %s for %.0fs instead of posting a duplicate "
+            "card", getattr(err, "server", "") or "?", ref.message_id,
+            EDGE_403_COOLDOWN)
+          return ref
+        # A FINAL card must not be dropped — replace it with a new card.
+        return await self._cardkit_recover(
+          card, "edge 403 persisted through the backoff window",
+          stale_message_id=ref.message_id)
+      # A genuine Lark rejection that survived the token refresh inside
+      # _cardkit_apply: this entity/message really is unusable. Replace.
       return await self._cardkit_recover(
-        card, "edge 403 persisted through the backoff window",
+        card, f"Lark rejected the entity update (HTTP {err.code})",
         stale_message_id=ref.message_id)
-    # A genuine Lark rejection that survived the token refresh inside
-    # _cardkit_apply: this entity/message really is unusable. Replace.
-    return await self._cardkit_recover(
-      card, f"Lark rejected the entity update (HTTP {err.code})",
-      stale_message_id=ref.message_id)
+
+  def _inject_live_answer(self, message_id: str, card: JsonObject) -> None:
+    """Carry the streamed text across a re-render of the working card."""
+    live = self._live_answers.get(message_id)
+    if live is not None and live.text:
+      _entity_set_answer(card, " " + live.text)
+
+  @staticmethod
+  def _is_working_entity_card(card: JsonObject) -> bool:
+    """True for the live working render (status + answer elements)."""
+    body = card.get("body")
+    elements = body.get("elements") if isinstance(body, dict) else None
+    if not isinstance(elements, list):
+      return False
+    ids = {el.get("element_id") for el in elements if isinstance(el, dict)}
+    return STATUS_ELEMENT_ID in ids and ANSWER_ELEMENT_ID in ids
+
+  def _apply_thinking_state(
+    self, message_id: str, card: JsonObject,
+  ) -> JsonObject:
+    """Swap the raw Thinking panel for the daemon-owned toggle block.
+
+    ``build_entity_working_card`` renders a collapsible_panel; on a LIVE
+    card that panel cannot keep the user's open state (Lark rebuilds the
+    card on every update and the state is client-local), and its header tap
+    would only be undone by the next frame. It is replaced by a button +
+    an ``interactive_container`` holding the steps: closed by default, the
+    container empty while closed, its children present while open (the
+    daemon's per-message state). The container keeps ``TIMELINE_ELEMENT_ID``
+    so ``plan_entity_update`` still appends into it instead of re-PUTting
+    the whole card. Idempotent: a card without the raw panel (terminal
+    cards, an already-transformed render) is returned unchanged.
+    """
+    body = card.get("body")
+    elements = body.get("elements") if isinstance(body, dict) else None
+    if not isinstance(elements, list):
+      return card
+    open_ = self._think_open.get(message_id, False)
+    out: list[JsonObject] = []
+    found = False
+    for el in elements:
+      if not isinstance(el, dict):
+        out.append(el)
+        continue
+      if (el.get("element_id") == TIMELINE_ELEMENT_ID
+          and el.get("tag") == "collapsible_panel"):
+        found = True
+        children = el.get("elements")
+        if not isinstance(children, list):
+          children = []
+        out.append(entity_thinking_toggle(open_=open_))
+        out.append(entity_thinking_container(children, open_=open_))
+        continue
+      out.append(el)
+    if not found:
+      return card
+    new = dict(card)
+    new["body"] = dict(body, elements=out)
+    return new
+
+  async def toggle_thinking_panel(self, message_id: str) -> None:
+    """Flip one live card's Thinking section (a ``think_toggle`` click).
+
+    The panel's open state cannot live in the card — every update resets
+    it — so the daemon owns it per message and re-renders the button: a
+    tap flips the state and every later update carries it, instead of
+    undoing it. Never raises: a click must not break the turn.
+    """
+    if not message_id:
+      return
+    raw = self._working_renders.get(message_id)
+    entry = self._cardkit_entities.get(message_id)
+    if raw is None or entry is None:
+      log.info("thinking toggle ignored: %s is not a live working card",
+               message_id)
+      return
+    self._think_open[message_id] = not self._think_open.get(message_id, False)
+    card = self._apply_thinking_state(message_id, raw)
+    ref = CardRef(message_id=message_id, card_id=entry[0].card_id)
+    try:
+      await self._apply_entity_update(ref, card, force=False)
+    except Exception as e:  # noqa: BLE001 - a click must never fail a turn
+      log.warning("thinking toggle failed (%s: %s) — card left as-is",
+                  type(e).__name__, e)
+
+  def _entity_write_lock(self, message_id: str) -> asyncio.Lock:
+    """Per-message lock serialising every write to one entity."""
+    locks = self.__dict__.setdefault("_entity_write_locks", {})
+    lock = locks.get(message_id)
+    if lock is None:
+      lock = asyncio.Lock()
+      locks[message_id] = lock
+    return lock
+
+  @property
+  def _think_open(self) -> dict[str, bool]:
+    """Per-message Thinking open state (lazily created, tests use __new__)."""
+    state = self.__dict__.get("_think_open_state")
+    if not isinstance(state, dict):
+      state = {}
+      self.__dict__["_think_open_state"] = state
+    return state
+
+  @property
+  def _working_renders(self) -> dict[str, JsonObject]:
+    """Raw working renders by message (timeline children live only here)."""
+    state = self.__dict__.get("_working_render_state")
+    if not isinstance(state, dict):
+      state = {}
+      self.__dict__["_working_render_state"] = state
+    return state
 
   @property
   def _live_answers(self) -> dict[str, _LiveAnswer]:
@@ -928,7 +1089,7 @@ class LarkChannel(Channel):
       return  # not an entity card this process wrote (Done replaces it)
     state = self._live_answers.get(ref.message_id)
     if state is None:
-      state = _LiveAnswer(entity=entry[0])
+      state = _LiveAnswer(entity=entry[0], message_id=ref.message_id)
       self._live_answers[ref.message_id] = state
     if state.failed:
       return
@@ -966,9 +1127,13 @@ class LarkChannel(Channel):
     """Send the newest accumulated text as one element PATCH (never raises)."""
     text = state.text
     try:
-      await asyncio.to_thread(
-        state.entity.patch_element, ANSWER_ELEMENT_ID,
-        {"content": " " + text})
+      # Same per-message lock as every other writer: sequence is allocated
+      # inside the send, so holding the lock here makes allocation order
+      # and arrival order the same.
+      async with self._entity_write_lock(state.message_id):
+        await asyncio.to_thread(
+          state.entity.patch_element, ANSWER_ELEMENT_ID,
+          {"content": " " + text})
       state.last_patch = time.monotonic()
     except lark_api.CardKitRateLimitError as e:
       # 230020: the per-card frequency limit. The card is healthy; back off
@@ -1018,12 +1183,14 @@ class LarkChannel(Channel):
                len(text), _MAX_STREAM_TEXT_CHARS)
       return ref
     entity, stored = entry
-    if await self._cardkit_write_answer(entity, " " + text):
+    if await self._cardkit_write_answer(
+        entity, " " + text, message_id=ref.message_id):
       self._cardkit_set_answer_snapshot(stored, " " + text)
     return ref
 
   async def _cardkit_write_answer(self, entity: CardEntity,
-                                  content: str) -> bool:
+                                  content: str, *,
+                                  message_id: str = "") -> bool:
     """PATCH the answer element, refreshing the token once on rejection.
 
     Returns True when the write is known to have applied. Never raises: the
@@ -1031,8 +1198,9 @@ class LarkChannel(Channel):
     live reveal.
     """
     try:
-      await asyncio.to_thread(
-        entity.patch_element, ANSWER_ELEMENT_ID, {"content": content})
+      async with self._entity_write_lock(message_id):
+        await asyncio.to_thread(
+          entity.patch_element, ANSWER_ELEMENT_ID, {"content": content})
       return True
     except lark_api.CardKitAuthError as e:
       log.info("answer reveal: auth rejected (%s) — refreshing token", e)
@@ -1052,8 +1220,9 @@ class LarkChannel(Channel):
     lark_auth.invalidate()
     entity.refresh_token(self.token)
     try:
-      await asyncio.to_thread(
-        entity.patch_element, ANSWER_ELEMENT_ID, {"content": content})
+      async with self._entity_write_lock(message_id):
+        await asyncio.to_thread(
+          entity.patch_element, ANSWER_ELEMENT_ID, {"content": content})
       return True
     except Exception as e:  # noqa: BLE001 - reported, never fatal
       log.warning("answer reveal failed after token refresh (%s: %s) — "
@@ -1187,6 +1356,8 @@ class LarkChannel(Channel):
       # stale ref can reach it (a later update then replaces it again).
       self._cardkit_entities.pop(stale_message_id, None)
       self._live_answers.pop(stale_message_id, None)
+      self._think_open.pop(stale_message_id, None)
+      self._working_renders.pop(stale_message_id, None)
     if self.cardkit_entity_ready(self.chat_id):
       try:
         entity = CardEntity.create(self.token, card)
