@@ -15,8 +15,8 @@ from nemo.cards import (
   tool_use_summary, monitor_cadence, _elapsed_title, _elapsed_text,
   _usage_text,
   _collapsible_thinking, _render_tool_lines,
-  build_entity_working_card, entity_status_content, entity_step_element,
-  entity_step_id, entity_timeline_children,
+  build_entity_working_card, entity_status_content, entity_answer_content,
+  entity_step_element, entity_step_id, entity_timeline_children,
   ANSWER_ELEMENT_ID, STATUS_ELEMENT_ID, TIMELINE_ELEMENT_ID,
   LARK_CARD_BYTE_LIMIT, TIMELINE_CHAR_BUDGET, MAX_CHARTS_PER_CARD,
   MAX_CARD_ELEMENTS,
@@ -2721,20 +2721,34 @@ def test_entity_status_content_blank_placeholder_when_all_empty():
   # placeholder (spike3 S01 creates with it, S04 patches it into content).
   assert entity_status_content() == " "
   assert entity_status_content(current_tool="") == " "
-  assert entity_status_content(elapsed=0) == " "
 
 
-def test_entity_status_content_carries_the_elapsed_time():
-  """The timer lives in the STATUS element, which is patched in place.
+def test_entity_answer_content_prefixes_the_time_on_the_answer_line():
+  """The timer shares the line with the answer (``⏱ 12s  <answer>``).
 
   It cannot live in the header title (where the legacy card puts it): a
-  header change is the only way CardKit can change it, a header change is
-  a whole-card PUT, and a PUT rebuilds the card server-side — which resets
-  the Thinking panel's client-local open state under the user's finger.
+  header change is the only way CardKit can change it, a header change is a
+  whole-card PUT, and a PUT rebuilds the card server-side — which resets the
+  Thinking panel's client-local open state under the user's finger.
   """
-  assert entity_status_content(elapsed=75) == "<font color='grey'>⏱ 1m 15s</font>"
-  assert entity_status_content(current_tool="Bash", elapsed=5).endswith(
-    "`Bash`  \n<font color='grey'>⏱ 5s</font>")
+  assert entity_answer_content("", elapsed=75) == (
+    "<font color='grey'>⏱ 1m 15s</font>")
+  assert entity_answer_content("hi", elapsed=5) == (
+    "<font color='grey'>⏱ 5s</font>  hi")
+  # elapsed=0 is the create/normalised form: no prefix, just the placeholder.
+  assert entity_answer_content("", elapsed=0) == " "
+  assert entity_answer_content("hi", elapsed=0) == " hi"
+
+
+def test_entity_answer_content_keeps_a_block_leading_answer_on_its_own_line():
+  # A fence cannot take an inline prefix without breaking its markdown, so the
+  # time falls back to its own line above the answer.
+  answer = "```py\nprint(1)\n```"
+  assert entity_answer_content(answer, elapsed=3) == (
+    "<font color='grey'>⏱ 3s</font>  \n" + answer)
+  # A list marker would likewise be swallowed by an inline prefix.
+  assert entity_answer_content("- one\n- two", elapsed=1) == (
+    "<font color='grey'>⏱ 1s</font>  \n- one\n- two")
 
 
 def test_entity_step_ids_are_positional():
@@ -2809,19 +2823,21 @@ def test_entity_timeline_matches_legacy_panel_for_non_tool_steps():
 
 def test_build_entity_working_card_structure():
   card = build_entity_working_card(
-    steps=[], current_tool="Bash", elapsed=25, chat_id="oc_1")
+    steps=[], current_tool="Bash", chat_id="oc_1")
   assert card["schema"] == "2.0"
   assert card["header"]["template"] == "grey"
   # Constant title (a header change would be a whole PUT — see
-  # test_the_entity_header_title_never_escalates); the timer is in the
-  # status element instead.
+  # test_the_entity_header_title_never_escalates); the timer is on the
+  # answer line, written directly by the elapsed clock.
   assert card["header"]["title"]["content"] == "Working..."
   elements = card["body"]["elements"]
+  # The answer element comes FIRST so ``⏱ 12s  <answer>`` sits above the
+  # current-tool line (the status element).
   assert [el.get("element_id") or el["tag"] for el in elements] == [
-    STATUS_ELEMENT_ID, ANSWER_ELEMENT_ID, TIMELINE_ELEMENT_ID, "column_set"]
-  assert elements[0]["content"] == "`Bash`  \n<font color='grey'>⏱ 25s</font>"
-  # Stage B target: blank placeholder until the final answer is streamed.
-  assert elements[1]["content"] == " "
+    ANSWER_ELEMENT_ID, STATUS_ELEMENT_ID, TIMELINE_ELEMENT_ID, "column_set"]
+  # Stage B/C target: blank placeholder until the live stream / clock writes.
+  assert elements[0]["content"] == " "
+  assert elements[1]["content"] == "`Bash`"
   # Empty steps → an empty timeline (verified acceptable at create, spike3).
   assert elements[2]["elements"] == []
   assert elements[2]["header"]["title"]["content"] == "Thinking"
@@ -2852,7 +2868,7 @@ def test_build_entity_working_card_carries_steps_and_questions():
 
 
 def test_entity_card_shares_the_stop_button_and_template_with_legacy():
-  entity = build_entity_working_card(elapsed=5, chat_id="oc_1")
+  entity = build_entity_working_card(chat_id="oc_1")
   legacy = build_turn_card("working", elapsed=5, chat_id="oc_1")
   assert entity["header"]["template"] == legacy["header"]["template"]
   e_stop = [el for el in entity["body"]["elements"]
@@ -2865,13 +2881,15 @@ def test_entity_card_shares_the_stop_button_and_template_with_legacy():
 def test_the_entity_header_title_never_escalates():
   """A header change is a whole-card PUT, and a PUT resets the Thinking
   panel's client-local open state. The entity card therefore keeps a
-  constant title at every elapsed value; the LEGACY card (never updated
-  element-wise) keeps the escalating one."""
-  titles = {
-    build_entity_working_card(elapsed=e)["header"]["title"]["content"]
-    for e in (0, 5, 25, 65, 95, 125, 600)
-  }
-  assert titles == {"Working..."}
+  constant title; the elapsed time lives in the ANSWER element, the only
+  element the clock patches. The LEGACY card (never updated element-wise)
+  keeps the escalating title."""
+  assert build_entity_working_card()["header"]["title"]["content"] == (
+    "Working...")
+  # The clock's value never reaches the header — it goes to the answer line.
+  assert "1m 35s" in entity_answer_content("", elapsed=95)
+  assert entity_answer_content("", elapsed=95) != entity_answer_content(
+    "", elapsed=5)
   # Control: the legacy title really does change across those values — so a
   # shared implementation would have escalated the entity card too.
   assert len({_elapsed_title(e) for e in (0, 25, 65)}) == 3

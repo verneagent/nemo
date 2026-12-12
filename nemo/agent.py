@@ -1209,19 +1209,22 @@ def _upload_body_as_file(
 
 
 def _build_working_card(
-  channel: Channel, chat_id: str, **kwargs: object,
+  channel: Channel, chat_id: str, *, elapsed: int = 0, **kwargs: object,
 ) -> JsonObject:
   """Build a working-phase card for the transport this chat will use.
 
-  The entity card is a different SHAPE (one status element + an append-only
-  timeline), not merely a different send call, so the builder has to follow
-  the transport the channel is going to use for this chat. Both builders
-  accept the same working-phase kwargs; the Done card is always the
+  The entity card is a different SHAPE (an answer element + a status element
+  + an append-only timeline), not merely a different send call, so the
+  builder has to follow the transport the channel is going to use for this
+  chat. ``elapsed`` is the LEGACY card's header timer only — the entity card
+  renders the timer on the answer line, written directly by the elapsed
+  clock, so its builder does not take it. The Done card is always the
   canonical ``build_turn_card`` so the final render is transport-neutral.
   """
   if channel.cardkit_entity_ready(chat_id):
     return cards.build_entity_working_card(chat_id=chat_id, **kwargs)
-  return cards.build_turn_card("working", chat_id=chat_id, **kwargs)
+  return cards.build_turn_card(
+    "working", chat_id=chat_id, elapsed=elapsed, **kwargs)
 
 
 def _update_done_card_with_fallback(
@@ -4209,11 +4212,8 @@ async def main_loop(
         # cancels the task.
         return await channel.tick_entity_clock(
           ref,
-          cards.entity_status_content(
-            status_notice=_turn_status_notice,
-            rate_limit_notice=_turn_rate_limit_notice,
-            compact_notice=_turn_compact_notice,
-            current_tool=_turn_status_tool or None,
+          cards.entity_answer_content(
+            _turn_live_answer,
             elapsed=int(time.time() - _turn_start),
           ),
         )
@@ -4323,7 +4323,8 @@ async def main_loop(
               _turn_live_sent = len(_turn_live_answer)
               _turn_live_at = now
               _await_channel(channel.live_turn_answer(
-                _turn_card_ref, _turn_live_answer))
+                _turn_card_ref, _turn_live_answer,
+                elapsed=int(time.time() - _turn_start)))
 
         elif isinstance(event, AnswerEvent):
           _turn_steps.append(cards.ThinkingStep("answer", event.text))
@@ -4336,7 +4337,8 @@ async def main_loop(
           _turn_live_at = time.monotonic()
           if _turn_card_ref is not None:
             _await_channel(channel.live_turn_answer(
-              _turn_card_ref, _turn_live_answer))
+              _turn_card_ref, _turn_live_answer,
+              elapsed=int(time.time() - _turn_start)))
           # Don't create card for text-only responses — let them go as
           # plain text messages. Only update if card already exists.
           _update_working()
@@ -4458,7 +4460,8 @@ async def main_loop(
           # entity transport) is a no-op, so the agent stays channel-agnostic.
           if _turn_card_ref is not None and final_text:
             _adopt_turn_card(_await_channel(
-              channel.stream_turn_answer(_turn_card_ref, final_text)))
+              channel.stream_turn_answer(
+                _turn_card_ref, final_text, elapsed=elapsed)))
           elif _turn_card_ref is not None:
             # No answer text: nothing to write, but a live reveal may still
             # be armed (an interrupted turn). Release it so the Done

@@ -150,7 +150,7 @@ class _FakeChannel:
   # animate and no stream to close. Spelled out because this fake is not a
   # Channel subclass — without them the Done path raises AttributeError and
   # the test hangs waiting for a card that never lands.
-  async def stream_turn_answer(self, ref, _text):
+  async def stream_turn_answer(self, ref, _text, *, elapsed=0):
     return ref
 
   async def stop_turn_answer_stream(self, _ref):
@@ -159,7 +159,7 @@ class _FakeChannel:
   # Stage C contract (Channel default): a legacy fake renders the answer
   # once, when it is final. Without this the AnswerEvent branch raises
   # AttributeError and the turn dies before the Done card.
-  async def live_turn_answer(self, _ref, _text):
+  async def live_turn_answer(self, _ref, _text, *, elapsed=0):
     return None
 
   # The elapsed clock is only armed for entity cards (cardkit_entity_ready
@@ -1192,7 +1192,7 @@ def test_the_live_preview_restarts_at_each_assistant_message(tmp_path):
         self._done_rendered = True
       return card_id
 
-    async def live_turn_answer(self, _ref, text):
+    async def live_turn_answer(self, _ref, text, *, elapsed=0):
       self.live.append(text)
 
   class _DeltaAgent(_FakeAgent):
@@ -1486,19 +1486,24 @@ def test_control_a_sticky_tool_keeps_the_banner_after_the_turn_moves_on(tmp_path
   removes."""
   orig = cards.entity_status_content
   sticky: dict[str, str] = {}
+  statuses: list[str] = []
 
   def _sticky(**kwargs):
     if kwargs.get("current_tool"):
       sticky["last"] = kwargs["current_tool"]
     kwargs["current_tool"] = sticky.get("last") or ""
-    return orig(**kwargs)
+    out = orig(**kwargs)
+    statuses.append(out)
+    return out
 
   channel = _ClockChannel()
   with mock.patch("nemo.agent.cards.entity_status_content", _sticky):
     _run_clock_turn(tmp_path, channel, agent=_ToolThenThinkingAgent())
 
   assert sticky.get("last") == "Bash: ls"
-  assert "`Bash: ls`" in channel.ticks[-1]
+  # The old behaviour keeps the tool in EVERY later status render.
+  assert statuses
+  assert "`Bash: ls`" in statuses[-1]
 
 
 def test_control_without_the_reset_the_preview_is_glued(tmp_path):
@@ -1547,7 +1552,7 @@ def test_control_without_the_reset_the_preview_is_glued(tmp_path):
         self._done_rendered = True
       return card_id
 
-    async def live_turn_answer(self, _ref, text):
+    async def live_turn_answer(self, _ref, text, *, elapsed=0):
       self.live.append(text)
 
   class _NoResetAgent(_FakeAgent):
@@ -7202,7 +7207,7 @@ class _TransportTurnChannel(_QueuedChannel):
     self.streamed: list[str] = []
     self.stops = 0
 
-  async def stream_turn_answer(self, ref, text):
+  async def stream_turn_answer(self, ref, text, *, elapsed=0):
     self.events.append("stream")
     self.streamed.append(text)
     return ref

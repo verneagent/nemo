@@ -1885,7 +1885,6 @@ def entity_status_content(
   rate_limit_notice: str = "",
   compact_notice: str = "",
   current_tool: str = "",
-  elapsed: int = 0,
 ) -> str:
   """The consolidated status block: banners + current tool in one element.
 
@@ -1894,16 +1893,16 @@ def entity_status_content(
   is the unit of patch — N banners would cost N ops per refresh, this
   costs one. Lines join with "  \\n" (Lark markdown hard break) in the
   legacy order: blue status, orange rate-limit, grey compact, then the
-  backticked current tool, then the grey elapsed time.
+  backticked current tool.
 
-  ``elapsed`` is here rather than in the header title (where the legacy
-  card puts it): the header can only be changed by a whole-card PUT, which
-  resets the Thinking panel's client-local open state. A status patch does
-  not.
+  The grey elapsed time is deliberately NOT here — it lives on the answer
+  line instead (``entity_answer_content``), so the card reads
+  ``⏱ 12s  <answer>`` with the current-tool line below it. See that
+  function for why it is a separate element rather than the header.
 
-  All five empty/zero → ``" "``: Lark rejects a markdown element with
-  empty content, and a single space is the verified blank placeholder
-  (spike3 S01 creates with it, S04 patches it into real content).
+  All empty → ``" "``: Lark rejects a markdown element with empty content,
+  and a single space is the verified blank placeholder (spike3 S01 creates
+  with it, S04 patches it into real content).
   """
   lines: list[str] = []
   if status_notice:
@@ -1914,11 +1913,55 @@ def entity_status_content(
     lines.append(f"<font color='grey'>{compact_notice}</font>")
   if current_tool:
     lines.append(f"`{current_tool}`")
-  if elapsed > 0:
-    lines.append(f"<font color='grey'>⏱ {_elapsed_text(elapsed)}</font>")
   if not lines:
     return " "
   return "  \n".join(lines)
+
+
+#: A markdown line may not start with these once an inline time prefix is
+#: glued to it — the prefix would break the construct (a fence must open the
+#: line, a table needs its own row, a list marker needs to lead).
+_ANSWER_BLOCK_START = ("```", "~~~", "#", "|", ">", "---")
+
+
+def _answer_starts_block(answer: str) -> bool:
+  """True when ``answer``'s first non-empty line is a block-level construct."""
+  line = answer.lstrip("\n")
+  if not line:
+    return False
+  if line.startswith(_ANSWER_BLOCK_START):
+    return True
+  stripped = line.lstrip(" ")
+  if stripped.startswith(("- ", "* ", "+ ")):
+    return True
+  return re.match(r"\d+\.\s", stripped) is not None
+
+
+def entity_answer_content(answer: str = "", *, elapsed: int = 0) -> str:
+  """Render the working card's answer element: ``⏱ 12s  <answer>``.
+
+  The elapsed clock lives on THIS line, as a grey inline prefix, so it can be
+  repainted in place while sharing the line with the growing answer (the
+  earlier layout put it in the status element, below the current-tool line).
+  ``elapsed=0`` omits the prefix — that is the create frame and the
+  diff-normalised form the channel compares before planning an update, so the
+  answer element never forces a whole-card PUT just because a second passed.
+
+  A leading block construct (fence/heading/table/quote/list/hr) cannot take
+  an inline prefix without breaking its markdown, so those fall back to the
+  time on its own line above the answer; everything else keeps the time on
+  the answer's first line.
+
+  All-empty returns ``" "`` — Lark rejects an empty markdown element.
+  """
+  if elapsed <= 0:
+    return (" " + answer) if answer else " "
+  time_prefix = f"<font color='grey'>⏱ {_elapsed_text(elapsed)}</font>"
+  if not answer:
+    return time_prefix
+  if _answer_starts_block(answer):
+    return f"{time_prefix}  \n{answer}"
+  return f"{time_prefix}  {answer}"
 
 
 def entity_step_element(index: int, step: ThinkingStep) -> JsonObject:
@@ -1977,7 +2020,6 @@ def build_entity_working_card(
   *,
   steps: list[ThinkingStep] | None = None,
   current_tool: str = "",
-  elapsed: int = 0,
   chat_id: str = "",
   stop_action: str = "__stop__",
   status_notice: str = "",
@@ -2001,18 +2043,31 @@ def build_entity_working_card(
     ``_elapsed_title``. A header change is a whole-card PUT (CardKit can
     only rewrite elements), and a PUT rebuilds the card server-side, which
     resets the Thinking panel's CLIENT-local open state — the user's tap
-    would be undone by Lark itself. The elapsed time lives in the status
-    element instead, which is patched in place and never disturbs the
-    panel. Pinned by
+    would be undone by Lark itself. The elapsed time lives on the answer
+    element (``entity_answer_content``), which is patched in place and
+    never disturbs the panel. Pinned by
     ``test_the_entity_header_title_never_escalates``.
   * The timeline header carries NO group count (legacy shows
     "Thinking (N)"): the header cannot change on an append without an
     extra op per group boundary, and the Done card shows the canonical
     count.
+
+  The ANSWER element comes FIRST, above the status (banners + current tool)
+  element, so the live line reads ``⏱ 12s  <answer>`` with the current-tool
+  line beneath it. The builder leaves it blank; the live stream and the
+  elapsed clock write it directly once the turn produces text or a second
+  passes.
   """
   steps = steps or []
   answered_questions = answered_questions or []
   elements: list[JsonObject] = [{
+    # Stage B/C target. Blank placeholder until the live stream (or the
+    # elapsed clock) writes the ⏱-prefixed answer line. Above the status
+    # element on purpose — see the docstring.
+    "tag": "markdown",
+    "element_id": ANSWER_ELEMENT_ID,
+    "content": " ",
+  }, {
     "tag": "markdown",
     "element_id": STATUS_ELEMENT_ID,
     "content": entity_status_content(
@@ -2020,16 +2075,7 @@ def build_entity_working_card(
       rate_limit_notice=rate_limit_notice,
       compact_notice=compact_notice,
       current_tool=current_tool,
-      elapsed=elapsed,
     ),
-  }, {
-    # Stage B target. Kept blank while working (the verified " " blank
-    # placeholder — Lark rejects a markdown element with empty content) and
-    # streamed once the final answer is known, right before the Done PUT
-    # replaces the card.
-    "tag": "markdown",
-    "element_id": ANSWER_ELEMENT_ID,
-    "content": " ",
   }]
   if answered_questions:
     elements.append(_answered_questions_element(answered_questions))

@@ -14,6 +14,7 @@ from unittest.mock import patch
 import pytest
 
 from nemo.cards import (
+    ANSWER_ELEMENT_ID,
     STATUS_ELEMENT_ID,
     TIMELINE_ELEMENT_ID,
     ThinkingStep,
@@ -353,17 +354,19 @@ def test_plan_status_and_append_in_one_refresh():
   assert plan["append"] == entity_timeline_children(steps)[1:]
 
 
-def test_plan_an_elapsed_tick_is_only_a_status_patch():
-  # The entity working card keeps a CONSTANT header title and puts the
-  # timer in the status element (a header change can only be expressed as
-  # a whole PUT, and a PUT resets the Thinking panel's client-local open
-  # state). Two elapsed values therefore differ by the status content ONLY.
-  stored = _working(elapsed=10)
-  incoming = _working(elapsed=25)
-  assert stored["header"] == incoming["header"]
-  plan = plan_entity_update(stored, incoming)
-  assert plan["kind"] == "elements"
-  assert plan["status"] == "<font color='grey'>⏱ 25s</font>"
+def test_plan_an_answer_element_diff_is_a_whole_put():
+  # The elapsed clock and the live stream write the ANSWER element DIRECTLY
+  # (one element PATCH); they never go through plan_entity_update. A raw
+  # answer-content difference is therefore structural here — which is exactly
+  # why the channel normalises BOTH diff sides to the same answer
+  # (``_inject_live_answer``) before planning, so a per-second clock tick can
+  # never degrade a working card into a whole PUT.
+  stored = _working()
+  incoming = _working()
+  for el in incoming["body"]["elements"]:
+    if el.get("element_id") == ANSWER_ELEMENT_ID:
+      el["content"] = "<font color='grey'>⏱ 25s</font>  hi"
+  assert plan_entity_update(stored, incoming)["kind"] == "whole"
 
 
 def test_plan_header_change_is_a_whole_put():

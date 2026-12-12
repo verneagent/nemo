@@ -18,6 +18,7 @@ from .cards import (
   ANSWER_ELEMENT_ID,
   STATUS_ELEMENT_ID,
   TIMELINE_ELEMENT_ID,
+  entity_answer_content,
 )
 from .channel import CardRef, Channel, IncomingMessage
 from .config import load_credentials, load_relay_config
@@ -98,6 +99,10 @@ class _LiveAnswer:
   entity: CardEntity
   message_id: str = ""
   text: str = ""
+  #: The elapsed seconds carried into the ⏱ prefix of the answer line; the
+  #: clock and every live/done write render through ``entity_answer_content``
+  #: so the time and text always share one line.
+  elapsed: int = 0
   last_patch: float = 0.0
   task: asyncio.Task[None] | None = field(default=None, repr=False)
   failed: bool = False
@@ -116,31 +121,18 @@ def _entity_set_answer(card: JsonObject, content: str) -> bool:
   return False
 
 
-def _entity_status_text(card: JsonObject) -> str | None:
-  """The status element's current content in a render, or None."""
+def _entity_answer_text(card: JsonObject) -> str | None:
+  """The answer element's current content in a render, or None."""
   body = card.get("body")
   elements = body.get("elements") if isinstance(body, dict) else None
   if not isinstance(elements, list):
     return None
   for el in elements:
-    if not isinstance(el, dict) or el.get("element_id") != STATUS_ELEMENT_ID:
+    if not isinstance(el, dict) or el.get("element_id") != ANSWER_ELEMENT_ID:
       continue
     content = el.get("content")
     return content if isinstance(content, str) else None
   return None
-
-
-def _set_entity_status_text(card: JsonObject, content: str) -> bool:
-  """Set the status element's content in a stored render; True when it had one."""
-  body = card.get("body")
-  elements = body.get("elements") if isinstance(body, dict) else None
-  if not isinstance(elements, list):
-    return False
-  for el in elements:
-    if isinstance(el, dict) and el.get("element_id") == STATUS_ELEMENT_ID:
-      el["content"] = content
-      return True
-  return False
 
 
 def _strip_element_ids(card: JsonObject) -> JsonObject:
@@ -978,10 +970,22 @@ class LarkChannel(Channel):
         stale_message_id=ref.message_id)
 
   def _inject_live_answer(self, message_id: str, card: JsonObject) -> None:
-    """Carry the streamed text across a re-render of the working card."""
+    """Normalise the answer element on BOTH diff sides to the live state.
+
+    The answer element is not a plan op — it is written directly by the live
+    stream and the elapsed clock. Before diffing a re-render, both the stored
+    and incoming renders get the SAME normalised answer content (the live
+    text at the live elapsed, or the blank placeholder), so a re-render never
+    sees a spurious answer difference and degrades to a whole-card PUT. The
+    builder always emits the blank placeholder, so this is what carries the
+    user's growing text across a working-card refresh.
+    """
     live = self._live_answers.get(message_id)
-    if live is not None and live.text:
-      _entity_set_answer(card, " " + live.text)
+    if live is not None:
+      _entity_set_answer(
+        card, entity_answer_content(live.text, elapsed=live.elapsed))
+    else:
+      _entity_set_answer(card, " ")
 
   @property
   def _finished_entities(self) -> dict[str, None]:
@@ -1005,10 +1009,15 @@ class LarkChannel(Channel):
       finished.pop(next(iter(finished)))
 
   async def tick_entity_clock(self, ref: CardRef, content: str) -> bool:
-    """Patch ONLY the working card's status element (the ⏱ clock).
+    """Patch ONLY the working card's answer element (the ⏱ clock).
+
+    The elapsed time shares the line with the streaming answer
+    (``⏱ 12s  <answer>``), so the clock's single write is a content PATCH of
+    the ANSWER element — the same element the live stream grows. ``content``
+    is the fully rendered answer line (``entity_answer_content``).
 
     Returns False only when the clock must STOP for good: the card is not an
-    entity card this process can write, or a live card has no status element
+    entity card this process can write, or a live card has no answer element
     to paint (an interrupt card). A FINAL card returns True without writing:
     "skip this one", not "the turn is over" — a rollover freezes the old part
     with force=True mid-turn, and the clock must move on to the next part
@@ -1018,7 +1027,7 @@ class LarkChannel(Channel):
     Deliberately narrow — it never builds a card, never plans, and never
     replaces one. The elapsed line is cosmetic, so it must be incapable of
     the two things a stray tick could do to a finished card: PUT it back to
-    "Working..." or degrade its entity. A status element that is gone (the
+    "Working..." or degrade its entity. An answer element that is gone (the
     Done card, the frozen rollover part, an interrupt card — none of them
     has one) is skipped, never patched.
     """
@@ -1030,7 +1039,7 @@ class LarkChannel(Channel):
     entry = self._cardkit_entities.get(message_id)
     if entry is None:
       return True  # not created yet (or rotated) — nothing to paint
-    if content == _entity_status_text(entry[1]):
+    if content == _entity_answer_text(entry[1]):
       return True  # identical to the last render; no op, no sequence
     async with self._entity_write_lock(message_id):
       if message_id in self._finished_entities:
@@ -1039,18 +1048,18 @@ class LarkChannel(Channel):
       if entry is None:
         return True
       entity, stored = entry
-      if _entity_status_text(stored) is None:
-        # This render has no status element at all — an interrupt card
+      if _entity_answer_text(stored) is None:
+        # This render has no answer element at all — an interrupt card
         # (``build_turn_card("stopping")``, which the entity transport can
         # carry) or a Done card. Patching a missing element is a business
         # error, and an unclassified one DEGRADES a healthy entity — which
         # would replace the card with a duplicate. End the clock instead.
         return False
-      if content == _entity_status_text(stored):
+      if content == _entity_answer_text(stored):
         return True
       try:
         await asyncio.to_thread(
-          entity.patch_element, STATUS_ELEMENT_ID, {"content": content})
+          entity.patch_element, ANSWER_ELEMENT_ID, {"content": content})
       except CardKitDegradedError as e:
         log.warning("elapsed clock: entity %s degraded (%s) — stopping clock",
                     entity.card_id, e)
@@ -1068,8 +1077,8 @@ class LarkChannel(Channel):
                   type(e).__name__, e)
         return True
       # Keep the stored render truthful: the next plan must diff against what
-      # the server actually holds, not the older status it was created with.
-      _set_entity_status_text(stored, content)
+      # the server actually holds, not the older answer it was created with.
+      _entity_set_answer(stored, content)
       return True
 
   def _entity_write_lock(self, message_id: str) -> asyncio.Lock:
@@ -1090,11 +1099,14 @@ class LarkChannel(Channel):
       self.__dict__["_live_answer_state"] = state
     return state
 
-  async def live_turn_answer(self, ref: CardRef, text: str) -> None:
+  async def live_turn_answer(
+    self, ref: CardRef, text: str, *, elapsed: int = 0,
+  ) -> None:
     """Grow the answer element with text that has ACTUALLY arrived (Stage C).
 
     ``text`` is the accumulated answer so far, fed from the model's own
-    token stream. Nothing here invents or stretches anything: when no
+    token stream; ``elapsed`` is the turn's seconds, rendered as the ⏱ prefix
+    on the answer line. Nothing here invents or stretches anything: when no
     deltas arrived, this is never called and the answer lands whole with
     Done, exactly as it arrived. Deltas closer together than
     ``_live_answer_tick_ms`` are coalesced — one PATCH carries the newest
@@ -1119,6 +1131,7 @@ class LarkChannel(Channel):
     if state.failed:
       return
     state.text = text
+    state.elapsed = elapsed
     if len(text) > _MAX_STREAM_TEXT_CHARS:
       # Over the element cap: the update would be a business error. Done
       # renders the body (or falls back to a file) — stop growing here.
@@ -1158,7 +1171,7 @@ class LarkChannel(Channel):
       async with self._entity_write_lock(state.message_id):
         await asyncio.to_thread(
           state.entity.patch_element, ANSWER_ELEMENT_ID,
-          {"content": " " + text})
+          {"content": entity_answer_content(text, elapsed=state.elapsed)})
       state.last_patch = time.monotonic()
     except lark_api.CardKitRateLimitError as e:
       # 230020: the per-card frequency limit. The card is healthy; back off
@@ -1170,7 +1183,9 @@ class LarkChannel(Channel):
       log.warning("live answer patch failed (%s: %s) — the full answer still "
                   "arrives with Done", type(e).__name__, e)
 
-  async def stream_turn_answer(self, ref: CardRef, text: str) -> CardRef:
+  async def stream_turn_answer(
+    self, ref: CardRef, text: str, *, elapsed: int = 0,
+  ) -> CardRef:
     """Write the complete answer onto the entity card; Done follows.
 
     There is deliberately NO wait here. A typewriter is only honest while
@@ -1208,9 +1223,10 @@ class LarkChannel(Channel):
                len(text), _MAX_STREAM_TEXT_CHARS)
       return ref
     entity, stored = entry
+    content = entity_answer_content(text, elapsed=elapsed)
     if await self._cardkit_write_answer(
-        entity, " " + text, message_id=ref.message_id):
-      self._cardkit_set_answer_snapshot(stored, " " + text)
+        entity, content, message_id=ref.message_id):
+      self._cardkit_set_answer_snapshot(stored, content)
     return ref
 
   async def _cardkit_write_answer(self, entity: CardEntity,

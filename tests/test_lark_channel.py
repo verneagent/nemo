@@ -14,7 +14,7 @@ from nemo.lark.events import LarkEvent, LarkEventStream
 from nemo.lark_channel import (
   EDGE_403_COOLDOWN,
   LarkChannel,
-  _entity_status_text,
+  _entity_answer_text,
   _extract_message_text,
   _to_incoming,
 )
@@ -1265,14 +1265,12 @@ def _work_card(
   *,
   status_notice: str = "",
   current_tool: str = "",
-  elapsed: int = 0,
   steps: list[ThinkingStep] | None = None,
 ) -> dict:
   return build_entity_working_card(
     steps=steps or [],
     current_tool=current_tool,
     status_notice=status_notice,
-    elapsed=elapsed,
   )
 
 
@@ -1322,36 +1320,38 @@ def test_send_turn_card_returns_an_entity_ref_and_registers_the_writer():
   assert ch._cardkit_entities["om_e1"] == (entity, card)
 
 
-def test_the_elapsed_clock_patches_only_the_status_element():
+def test_the_elapsed_clock_patches_only_the_answer_element():
   """The clock's write is ONE element content patch — never a plan or a PUT.
 
-  A cosmetic tick must be incapable of the damage a whole-card write could do
-  (re-collapsing the Thinking panel, resurrecting a finished card), so it does
-  not go through ``update_turn_card`` at all.
+  The elapsed time shares the line with the streaming answer, so the clock
+  patch targets the ANSWER element. A cosmetic tick must be incapable of the
+  damage a whole-card write could do (re-collapsing the Thinking panel,
+  resurrecting a finished card), so it does not go through
+  ``update_turn_card`` at all.
   """
   ch = _entity_channel()
-  card = _work_card(elapsed=3)
+  card = _work_card()
   ref, entity = _register_entity_card(ch, card)
 
   ok = asyncio.run(ch.tick_entity_clock(ref, "<font color='grey'>⏱ 4s</font>"))
 
   assert ok is True
   entity.patch_element.assert_called_once_with(
-    "status", {"content": "<font color='grey'>⏱ 4s</font>"})
+    "answer", {"content": "<font color='grey'>⏱ 4s</font>"})
   entity.update_whole.assert_not_called()
   entity.add_elements.assert_not_called()
   # The stored render now holds what the server holds, so the next plan diffs
-  # against the truth instead of the card's creation-time status.
-  assert _entity_status_text(ch._cardkit_entities["om_e1"][1]) == (
+  # against the truth instead of the card's creation-time answer.
+  assert _entity_answer_text(ch._cardkit_entities["om_e1"][1]) == (
     "<font color='grey'>⏱ 4s</font>")
 
 
-def test_the_clock_skips_a_status_it_already_painted():
+def test_the_clock_skips_an_answer_it_already_painted():
   ch = _entity_channel()
-  card = _work_card(elapsed=3)
+  card = _work_card()
   ref, entity = _register_entity_card(ch, card)
 
-  same = _entity_status_text(card)
+  same = _entity_answer_text(card)
   assert same is not None
   assert asyncio.run(ch.tick_entity_clock(ref, same)) is True
 
@@ -1363,12 +1363,12 @@ def test_the_clock_never_repaints_a_final_card():
   with force=True in the MIDDLE of a turn, and the clock must move on to the
   next part instead of freezing there for the rest of the turn.
 
-  The frozen part is working-SHAPED: it still carries a status element, so
-  the no-status-element guard cannot be what saves it here — only the
+  The frozen part is working-SHAPED: it still carries an answer element, so
+  the no-answer-element guard cannot be what saves it here — only the
   final-write marker can."""
   ch = _entity_channel()
-  ref, entity = _register_entity_card(ch, _work_card(elapsed=3))
-  frozen = _work_card(elapsed=4)
+  ref, entity = _register_entity_card(ch, _work_card())
+  frozen = _work_card(current_tool="Read")
 
   asyncio.run(ch.update_turn_card(ref, frozen, force=True))
   entity.patch_element.reset_mock()
@@ -1378,9 +1378,9 @@ def test_the_clock_never_repaints_a_final_card():
   entity.patch_element.assert_not_called()
 
 
-def test_the_clock_skips_a_card_without_a_status_element():
+def test_the_clock_skips_a_card_without_an_answer_element():
   """An interrupt card (``build_turn_card("stopping")``) can travel as an
-  entity but has no status element; patching a missing element is a business
+  entity but has no answer element; patching a missing element is a business
   error, and an unclassified one DEGRADES a healthy entity — which replaces
   the card with a duplicate."""
   ch = _entity_channel()
@@ -1393,19 +1393,19 @@ def test_the_clock_skips_a_card_without_a_status_element():
   entity.patch_element.assert_not_called()
 
 
-def test_control_without_the_status_guard_a_tick_patches_a_missing_element():
-  """Permanent control: with the status lookup patched to 'found', the same
+def test_control_without_the_answer_guard_a_tick_patches_a_missing_element():
+  """Permanent control: with the answer lookup patched to 'found', the same
   tick goes straight at the missing element — the degrade path."""
   ch = _entity_channel()
   stopping = build_turn_card("stopping", elapsed=3)
   ref, entity = _register_entity_card(ch, stopping)
   entity.patch_element.reset_mock()
 
-  with mock.patch("nemo.lark_channel._entity_status_text", return_value=""):
+  with mock.patch("nemo.lark_channel._entity_answer_text", return_value=""):
     assert asyncio.run(
       ch.tick_entity_clock(ref, "<font color='grey'>⏱ 9s</font>")) is True
   entity.patch_element.assert_called_once_with(
-    "status", {"content": "<font color='grey'>⏱ 9s</font>"})
+    "answer", {"content": "<font color='grey'>⏱ 9s</font>"})
 
 
 def test_the_clock_ignores_a_legacy_card():
@@ -1419,13 +1419,13 @@ def test_control_without_the_finished_marker_a_late_tick_repaints_the_card():
   """Permanent control: drop the final-write marker and the same late tick
   lands on the frozen part — the exact resurrection the marker prevents.
 
-  A Done card would prove nothing: it has no status element, so the
-  no-status-element guard stops that tick all by itself. A frozen ROLLOVER
-  part (working-shaped, status element intact) is the case ONLY the marker
+  A Done card would prove nothing: it has no answer element, so the
+  no-answer-element guard stops that tick all by itself. A frozen ROLLOVER
+  part (working-shaped, answer element intact) is the case ONLY the marker
   covers."""
   ch = _entity_channel()
-  ref, entity = _register_entity_card(ch, _work_card(elapsed=3))
-  frozen = _work_card(elapsed=4)
+  ref, entity = _register_entity_card(ch, _work_card())
+  frozen = _work_card(current_tool="Read")
   # Patch the marker out of the FINAL WRITE (that is where the fix lives);
   # patching it off the tick would prove nothing.
   with mock.patch.object(ch, "_mark_entity_finished"):
@@ -1549,44 +1549,41 @@ def test_a_step_arriving_mid_stream_never_rebuilds_the_card():
 
 
 def test_the_elapsed_timer_never_costs_a_whole_put():
-  """The timer is in the STATUS element, so it ticks by element patch. In
+  """The timer shares the ANSWER line, so it ticks by an element patch. In
   the header it would be a PUT — which resets the panel (see
   test_the_entity_header_title_never_escalates)."""
   ch = _entity_channel()
-  ref, entity = _register_entity_card(ch, _work_card(elapsed=5))
-  with mock.patch("nemo.lark_channel.preflight.cardkit_ready",
-                  return_value=True):
-    asyncio.run(ch.update_turn_card(ref, _work_card(elapsed=95)))
+  ref, entity = _register_entity_card(ch, _work_card())
+  entity.patch_element.reset_mock()
+
+  assert asyncio.run(ch.tick_entity_clock(
+    ref, "<font color='grey'>⏱ 1m 35s</font>")) is True
   entity.update_whole.assert_not_called()
   entity.patch_element.assert_called_once()
   element_id, payload = entity.patch_element.call_args[0]
-  assert element_id == "status"
+  assert element_id == "answer"
   assert "1m 35s" in payload["content"]
 
 
 def test_control_an_escalating_title_would_rebuild_the_card():
   """Permanent control for test_the_elapsed_timer_never_costs_a_whole_put:
-  patch the pre-fix builder back in (header title from ``_elapsed_title``)
-  and the same elapsed tick becomes a whole-card PUT — the reset this
-  design exists to avoid."""
+  with the elapsed value in the header (the pre-fix builder), the same tick
+  becomes a whole-card PUT — the reset this design exists to avoid."""
   real = build_entity_working_card
 
-  def _pre_fix(**kwargs):
-    card = real(**kwargs)
+  def _title_card(elapsed):
+    card = real(steps=[], current_tool="", status_notice="")
     card["header"] = {
-      "title": {"tag": "plain_text",
-                "content": _elapsed_title(kwargs.get("elapsed", 0))},
+      "title": {"tag": "plain_text", "content": _elapsed_title(elapsed)},
       "template": "grey",
     }
     return card
 
   ch = _entity_channel()
-  with mock.patch.dict(globals(),
-                       {"build_entity_working_card": _pre_fix}):
-    ref, entity = _register_entity_card(ch, _work_card(elapsed=5))
-    with mock.patch("nemo.lark_channel.preflight.cardkit_ready",
-                    return_value=True):
-      asyncio.run(ch.update_turn_card(ref, _work_card(elapsed=95)))
+  ref, entity = _register_entity_card(ch, _title_card(5))
+  with mock.patch("nemo.lark_channel.preflight.cardkit_ready",
+                  return_value=True):
+    asyncio.run(ch.update_turn_card(ref, _title_card(95)))
   entity.update_whole.assert_called_once()
   entity.patch_element.assert_not_called()
 
@@ -1625,7 +1622,7 @@ def test_update_turn_card_unknown_entity_replaces_instead_of_patching():
   to the legacy PATCH (G1) — it is replaced by a fresh entity card."""
   ch = _entity_channel()
   ref = CardRef(message_id="om_unknown", card_id="card_gone")
-  card = _work_card(elapsed=30)
+  card = _work_card()
   new_entity = mock.Mock()
   new_entity.card_id = "card_new"
   p1, p2, p3, p4 = _card_patches(send_return="om_new")
