@@ -193,9 +193,9 @@ _BTW_DIRECTIVE = (
 # model still needs to be told where the project is and that it is read-only,
 # otherwise it operates in the empty scratch dir.
 _FORK_DIRECTIVE = (
-  "FORK MODE — read-only branch. You are a forked side-conversation that "
-  "branched from the main session's context; it is ephemeral and nothing you "
-  "do is written back to the main conversation. The project under review is "
+  "FORK MODE — read-only branch. You are a forked side-conversation. "
+  "{context} This branch is ephemeral — nothing you do is written back to the "
+  "main conversation. The project under review is "
   "at {project} — treat it as STRICTLY READ-ONLY: you may read files, grep, "
   "and run read-only commands or tests, but you CANNOT modify any file there "
   "(an OS sandbox blocks all writes outside your scratch dir, so write "
@@ -209,8 +209,8 @@ _FORK_DIRECTIVE = (
 # nor an added writable dir), so the fork writes into its own snapshot —
 # `nemo.fork_workspace` builds it, the daemon commits and reports it.
 _FORK_WRITE_DIRECTIVE = (
-  "FORK MODE — writable isolated branch. You are a forked side-conversation "
-  "that branched from the main session's context. You MAY write files, run "
+  "FORK MODE — writable isolated branch. You are a forked "
+  "side-conversation. {context} You MAY write files, run "
   "tests and run builds — but ONLY inside your workspace at {workspace}, "
   "{tracking}. The project at {project} is STRICTLY READ-ONLY for you: an OS "
   "sandbox blocks every write there, so read it with absolute paths for "
@@ -222,6 +222,14 @@ _FORK_WRITE_DIRECTIVE = (
   "commits the workspace when this branch closes and reports the branch to "
   "the user."
 )
+
+# What a fork is told about its context. A `--fresh` branch carries no parent
+# transcript, so telling it that it "branched from the main session's context"
+# would make it invent history it never saw.
+_FORK_CONTEXT_INHERITED = "You branched from the main session's context."
+_FORK_CONTEXT_FRESH = (
+  "You started with NO prior conversation — the task below is all the "
+  "context you have, so read the project to orient yourself.")
 
 # Tools every fork may use: everything investigative, plus Bash (the OS
 # sandbox is what limits writes, not the tool list, so a fork can still run
@@ -1001,8 +1009,9 @@ class ClaudeCodingAgent(CodingAgent):
     return _deny_tool(
       "WebSearch 是 Anthropic 的服务端工具，当前模型上游没有实现它，"
       "调用会返回伪造的搜索结果（看起来和真结果一模一样）。"
-      "改用客户端搜索：`nemo-search \"<query>\"`，需要读具体页面时用 "
-      "WebFetch。"
+      "改用客户端搜索：`nemo-search \"<query>\"`；需要未被审查/更接近 "
+      "Google 的结果时用 `nemo-search --backend browser \"<query>\"`；"
+      "需要读 JS 渲染的具体页面时用 `nemo-browse <url>`（都在本机跑）。"
     )
 
   async def _on_pre_tool_use(
@@ -1691,7 +1700,7 @@ class ClaudeCodingAgent(CodingAgent):
       "- /norm remove <name> — remove a norm\n"
       "- /mention on|off — toggle @mention requirement\n"
       "- /name <name> — rename the current group\n"
-      "- /model <name> — switch model\n"
+      "- /model [filter] — pick a model (text filters the list)\n"
       "When users ask to do these things in natural language, tell them "
       "the exact slash command to use. Do NOT try to execute them yourself.\n\n"
       "Chat history is stored in a SQLite DB. To find past messages:\n"
@@ -1701,6 +1710,11 @@ class ClaudeCodingAgent(CodingAgent):
       "  nemo-send file /path/to/document.pdf\n\n"
       "Web search: run `nemo-search \"<query>\"` (optionally `--count N`) and "
       "read its stdout — one block per result with title, URL and snippet. "
+      "Its default backend is the local SearXNG (fast, but the proxy's exit "
+      "IP gets censored Bing / CAPTCHA'd Google). For uncensored results or "
+      "when a page needs JS, the local browser service is there: "
+      "`nemo-search --backend browser \"<query>\"` (engine=startpage is "
+      "Google's index) and `nemo-browse <url>` to read a rendered page. "
       "The WebSearch tool only works on Anthropic's own API; on a "
       "third-party model endpoint it is denied because the gateway answers "
       "with FABRICATED results that look real. Do not work around that "
@@ -1849,6 +1863,11 @@ class ClaudeCodingAgent(CodingAgent):
     from claude_agent_sdk.types import PermissionMode
 
     writable = self._workspace is not None
+    # `resume` is the transcript this connect actually continues: empty for a
+    # `--fresh` branch (and for a branch `/clear`, which starts blank), the
+    # parent id on an inherited fork's first connect, the fork's own id after.
+    context = (_FORK_CONTEXT_INHERITED if (self._fork_parent_id and resume)
+               else _FORK_CONTEXT_FRESH)
     if self._workspace is not None:
       tracking = (
         f"on branch `{self._workspace.branch}`"
@@ -1856,10 +1875,10 @@ class ClaudeCodingAgent(CodingAgent):
         "(no git branch — this project is not a git repository)")
       fork_note = _FORK_WRITE_DIRECTIVE.format(
         project=project_dir, workspace=self._workspace.path,
-        tracking=tracking)
+        tracking=tracking, context=context)
     else:
       fork_note = _FORK_DIRECTIVE.format(
-        project=project_dir, scratch=self._scratch_dir)
+        project=project_dir, scratch=self._scratch_dir, context=context)
 
     agent_prompt = f"{self._build_agent_prompt()}\n\n{fork_note}"
 

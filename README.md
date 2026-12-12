@@ -71,7 +71,7 @@ nemo -v
 | `claude` (default) | `claude-opus-5` | In-process Claude Agent SDK | `ANTHROPIC_API_KEY` or logged-in Claude credentials |
 | `codex` | `gpt-5-codex` | Node sidecar (`codex_sidecar/run_turn.mjs`) around `@openai/codex-sdk` | `node`, the `codex` CLI on `PATH`, and `OPENAI_API_KEY` (or `CODEX_API_KEY`). Install sidecar deps with `npm --prefix codex_sidecar install`. |
 
-Switch at startup with `--provider`, or at runtime with `/model <name>` — nemo auto-rejects models that don't match the current provider.
+Switch at startup with `--provider`, or at runtime with `/model` (text after `/model` filters the picker, e.g. `/model deepseek`) — nemo auto-rejects models that don't match the current provider.
 
 ### Reasoning effort
 
@@ -94,7 +94,7 @@ Send these in the Lark group:
 
 | Command | Description |
 |---|---|
-| `/model [name]` | Show or switch model |
+| `/model [filter]` | Pick a model; trailing text filters the list |
 | `/effort [low\|medium\|high\|off]` | Show or set reasoning effort |
 | `/clear` | Reset conversation |
 | `/cd <dir>` | Change working directory |

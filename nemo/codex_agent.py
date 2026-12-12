@@ -64,9 +64,9 @@ _CODEX_BACKEND_FAILURE_MARKERS = (
 # blocks writes (sandboxMode=read-only), but telling the model up front saves
 # it from burning a turn discovering it can't write.
 _CODEX_FORK_DIRECTIVE = (
-  "FORK MODE — read-only branch. You are a forked side-conversation that "
-  "branched from the main session's context; it is ephemeral and nothing you "
-  "do is written back to the main conversation. The project at {project} is "
+  "FORK MODE — read-only branch. You are a forked side-conversation. "
+  "{context} This branch is ephemeral — nothing you do is written back to the "
+  "main conversation. The project at {project} is "
   "STRICTLY READ-ONLY: you may read files, grep, and run read-only commands, "
   "but you CANNOT modify any file (an OS sandbox blocks all writes — write "
   "attempts will fail). Investigate and answer; do not attempt edits."
@@ -75,8 +75,8 @@ _CODEX_FORK_DIRECTIVE = (
 # Prepended to a WRITABLE fork's first turn. cwd is the fork's isolated
 # snapshot; the project directory stays outside the sandbox's writable roots.
 _CODEX_FORK_WRITE_DIRECTIVE = (
-  "FORK MODE — writable isolated branch. You branched from the main "
-  "session's context. You MAY edit files, run tests and run builds, but ONLY "
+  "FORK MODE — writable isolated branch. You are a forked side-conversation. "
+  "{context} You MAY edit files, run tests and run builds, but ONLY "
   "inside your workspace at {workspace} ({tracking}). The project at "
   "{project} is STRICTLY READ-ONLY: the sandbox blocks every write there, so "
   "read it for reference but never edit it and never run a mutating git "
@@ -85,6 +85,13 @@ _CODEX_FORK_WRITE_DIRECTIVE = (
   "them. Do not merge into the project or main branch — the host commits "
   "the workspace when the branch closes."
 )
+
+# See the Claude adapter's _FORK_CONTEXT_* — a `--fresh` branch has no
+# parent transcript, so it must not be told it inherited one.
+_CODEX_FORK_CONTEXT_INHERITED = "You branched from the main session's context."
+_CODEX_FORK_CONTEXT_FRESH = (
+  "You started with NO prior conversation — the task below is all the "
+  "context you have, so read the project to orient yourself.")
 
 
 def _uuid7() -> str:
@@ -569,6 +576,10 @@ class CodexCodingAgent(CodingAgent):
     # the fork directive once, on the fork's first turn.
     if self._read_only and self._fork_note_pending:
       self._fork_note_pending = False
+      # A fresh branch has no rollout to resume, so _session_id is "" on its
+      # first turn; an inherited fork resumed a copied rollout and is not.
+      context = (_CODEX_FORK_CONTEXT_INHERITED if self._session_id
+                 else _CODEX_FORK_CONTEXT_FRESH)
       if self._workspace is not None:
         tracking = (
           f"on branch `{self._workspace.branch}`"
@@ -576,9 +587,10 @@ class CodexCodingAgent(CodingAgent):
           "(no git branch — the project is not a git repository)")
         note = _CODEX_FORK_WRITE_DIRECTIVE.format(
           project=self._project_dir, workspace=self._workspace.path,
-          tracking=tracking)
+          tracking=tracking, context=context)
       else:
-        note = _CODEX_FORK_DIRECTIVE.format(project=self._project_dir)
+        note = _CODEX_FORK_DIRECTIVE.format(
+          project=self._project_dir, context=context)
       return f"{note}\n\n{prompt}"
     # Codex SDK has no system-prompt field, so inject instructions by
     # prepending to the first turn of a thread. Subsequent turns inherit them

@@ -242,8 +242,16 @@ def _format_token_snapshot(ctx: AgentContext) -> str:
 # Special responses starting with __ are action codes handled by agent.py.
 
 
-def try_dispatch(text: str, ctx: AgentContext) -> tuple[bool, str | None]:
-  """Check text against all commands. Returns (handled, response)."""
+def try_dispatch(
+  text: str, ctx: AgentContext, *, internal: bool = False,
+) -> tuple[bool, str | None]:
+  """Check text against all commands. Returns (handled, response).
+
+  ``internal`` marks a message the daemon synthesised itself (the /model
+  and /agent pickers push an internal ``/model <name>`` back into the
+  loop after Submit). Only an internal ``/model <name>`` is a *selection*;
+  a user typing ``/model <text>`` means "filter the picker".
+  """
   t = text.strip().lower()
   if not t.startswith("/"):
     return False, None
@@ -263,15 +271,23 @@ def try_dispatch(text: str, ctx: AgentContext) -> tuple[bool, str | None]:
     from .agent_factory import is_model_compatible, model_catalog_for_agent
     parts = text.strip().split(None, 1)
     if len(parts) >= 2:
-      new_model = parts[1].strip()
-      if not is_model_compatible(ctx.agent, new_model, ctx.project_dir):
+      arg = parts[1].strip()
+      if not internal:
+        # Trailing text is a FILTER, not a selection: it narrows the
+        # picker to matching models instead of switching outright. A
+        # partial name used to be rejected as "Unknown model"; now it
+        # opens the picker showing what it matches.
+        return True, f"__model_picker__:{arg}"
+      # Internal synthetic message from the picker's Submit handler —
+      # this one really is a selection.
+      if not is_model_compatible(ctx.agent, arg, ctx.project_dir):
         catalog = model_catalog_for_agent(ctx.agent, ctx.project_dir)
         listing = _format_model_catalog(catalog)
         return True, (
-          f"Unknown model `{new_model}` for agent **{ctx.agent}**.\n\n"
+          f"Unknown model `{arg}` for agent **{ctx.agent}**.\n\n"
           f"{listing}"
         )
-      return True, f"__model__:{new_model}"
+      return True, f"__model__:{arg}"
     # No argument — emit an interactive picker card. The main loop
     # builds the option list (so the card stays in sync with whatever
     # model_catalog_for_agent returns at click time) and sends the
@@ -355,6 +371,7 @@ def try_dispatch(text: str, ctx: AgentContext) -> tuple[bool, str | None]:
     arg = (fork_m.group(1) or "").strip()
     if arg.lower() == "close":
       return True, "__fork_close__"
+    fresh, arg = strip_fresh_flag(arg)
     if not arg:
       return True, (
         "Usage: `/fork <prompt>` — open a writable branch in a Lark "
@@ -364,9 +381,12 @@ def try_dispatch(text: str, ctx: AgentContext) -> tuple[bool, str | None]:
         "Changes stay on branch `nemo/fork-…` when you close it; nothing is "
         "merged automatically. Requires a git repository — use `/consult` "
         "for a read-only branch. `/fork close` ends it. Claude or Codex "
-        "agent."
+        "agent.\n\n"
+        "Prefix `--fresh` to start the branch from a CLEAN context — it gets "
+        "the project snapshot but none of this conversation."
       )
-    return True, f"__fork__:{arg}"
+    kind = "__fork_fresh__" if fresh else "__fork__"
+    return True, f"{kind}:{arg}"
 
   # /consult <prompt> — the read-only branch: same context, same tools, but
   # it can only READ the project (no edits, sandboxed). Useful for reviewing,
@@ -380,14 +400,17 @@ def try_dispatch(text: str, ctx: AgentContext) -> tuple[bool, str | None]:
     arg = (consult_m.group(1) or "").strip()
     if arg.lower() == "close":
       return True, "__fork_close__"
+    fresh, arg = strip_fresh_flag(arg)
     if not arg:
       return True, (
         "Usage: `/consult <prompt>` — open a READ-ONLY branch in a Lark "
         "sub-thread. It shares the current conversation context and has "
         "tools, but cannot modify project files (sandboxed). Multi-turn — "
         "keep replying in the thread. `/consult close` ends it. Claude or "
-        "Codex agent.")
-    return True, f"__consult__:{arg}"
+        "Codex agent. Prefix `--fresh` to start it from a clean context "
+        "instead of this conversation.")
+    kind = "__consult_fresh__" if fresh else "__consult__"
+    return True, f"{kind}:{arg}"
 
   # /esc — bare cancels the current turn; with trailing text, cancel then
   # send the text as a new message (case preserved from the original input).
@@ -501,8 +524,8 @@ def try_dispatch(text: str, ctx: AgentContext) -> tuple[bool, str | None]:
     from .agent_factory import AGENT_KINDS
     _agent_opts = "\\|".join(sorted(AGENT_KINDS))
     rows = [
-      ("/model", "Show current model"),
-      ("/model <name>", "Switch model"),
+      ("/model", "Pick a model"),
+      ("/model <filter>", "Pick a model matching <filter>"),
       ("/agent", "Show current agent"),
       (f"/agent <{_agent_opts}>",
        "Switch coding agent (resets to its default model)"),
@@ -524,11 +547,12 @@ def try_dispatch(text: str, ctx: AgentContext) -> tuple[bool, str | None]:
        "(incl. Bash), and works in its own git worktree of the project — it "
        "can edit/test there without touching your main workspace. Changes "
        "stay on branch `nemo/fork-…`; nothing is merged automatically. "
-       "Requires a git repo. Multi-turn; `/fork close` to end "
-       "(Claude/Codex)"),
+       "Requires a git repo. `/fork --fresh <prompt>` starts it with a clean "
+       "context. Multi-turn; `/fork close` to end (Claude/Codex)"),
       ("/consult <prompt>",
        "Open a **read-only** branch in a sub-thread: shares context and tools "
-       "but cannot modify project files. Multi-turn; `/consult close` to end "
+       "but cannot modify project files. `/consult --fresh <prompt>` starts "
+       "it with a clean context. Multi-turn; `/consult close` to end "
        "(Claude/Codex)"),
       ("/ping", "Status check"),
       ("/cost", "Session API cost"),
@@ -712,6 +736,24 @@ def try_dispatch(text: str, ctx: AgentContext) -> tuple[bool, str | None]:
 _NEEDS_SDK = ("__clear__", "__undo_clear__", "__esc__", "__queue__:",
               "__model__:", "__cd__:", "__agent__:",
               "__restart__", "__upgrade__")
+
+
+_FRESH_FLAG_RE = re.compile(
+  r"^--(?:fresh|clean)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+
+
+def strip_fresh_flag(arg: str) -> tuple[bool, str]:
+  """Split a leading `--fresh` / `--clean` from a branch prompt.
+
+  A clean-context branch starts with no parent transcript, so `/fork --fresh`
+  plus `/consult --fresh/--clean` are the two spellings. Only a LEADING flag
+  counts (a prompt may legitimately mention "fresh"), and the flag alone —
+  with no prompt — must read as a usage error, not as a one-word prompt.
+  """
+  m = _FRESH_FLAG_RE.match(arg.strip())
+  if not m:
+    return False, arg
+  return True, (m.group(1) or "").strip()
 
 
 def is_fork_close(text: str) -> bool:

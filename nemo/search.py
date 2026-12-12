@@ -22,10 +22,13 @@ Config lives in ``~/.nemo/search.json``::
       "searxng_url": "http://127.0.0.1:8080"
     }
 
-``backend`` is ``brave`` (default), ``ddg`` (keyless, HTML scrape, fragile)
-or ``searxng`` (any instance with ``format=json`` enabled). A secret written
-as ``{env:VAR}`` is read from the environment, mirroring ``presets.py`` and
-``vision_cli.py`` so the key itself stays out of the file.
+``backend`` is ``brave`` (default), ``ddg`` (keyless, HTML scrape, fragile),
+``searxng`` (any instance with ``format=json`` enabled) or ``browser``
+(the local ``nemo-browserq`` Playwright service — for engines that only
+answer a real browser, and for uncensored results the proxy's exit IP
+otherwise cannot get). A secret written as ``{env:VAR}`` is read from the
+environment, mirroring ``presets.py`` and ``vision_cli.py`` so the key itself
+stays out of the file.
 """
 
 from __future__ import annotations
@@ -96,13 +99,15 @@ def _load_config() -> JsonObject:
   return data
 
 
-def _backend(config: JsonObject) -> str:
-  raw = os.environ.get("NEMO_SEARCH_BACKEND") or config.get("backend") or "brave"
+def _backend(config: JsonObject, override: str | None = None) -> str:
+  raw = (override or os.environ.get("NEMO_SEARCH_BACKEND")
+         or config.get("backend") or "brave")
   if not isinstance(raw, str):
     raise SearchError("backend 配置必须是字符串")
   name = raw.strip().lower()
-  if name not in {"brave", "ddg", "searxng"}:
-    raise SearchError(f"未知 backend: {name}（可用 brave / ddg / searxng）")
+  if name not in {"brave", "ddg", "searxng", "browser"}:
+    raise SearchError(
+      f"未知 backend: {name}（可用 brave / ddg / searxng / browser）")
   return name
 
 
@@ -246,8 +251,73 @@ def _searxng(query: str, count: int, config: JsonObject) -> list[SearchResult]:
 _BACKENDS = {"brave": _brave, "ddg": _ddg, "searxng": _searxng}
 
 
-def search(query: str, count: int = _DEFAULT_COUNT) -> list[SearchResult]:
-  """Run one query through the configured backend.
+def _browser_service(config: JsonObject) -> str:
+  return _resolve_secret(
+    config.get("browser_url") or "http://127.0.0.1:8090",
+    "browser_url（nemo-browserq 服务地址）").rstrip("/")
+
+
+def _browser_request(config: JsonObject, path: str,
+                     params: dict[str, object]) -> JsonObject:
+  """GET the local browser service; its JSON errors become SearchError."""
+  query = urllib.parse.urlencode(params)
+  url = f"{_browser_service(config)}{path}?{query}"
+  try:
+    body = _http_get(url, {"Accept": "application/json",
+                           "User-Agent": _USER_AGENT})
+  except SearchError as exc:
+    raise SearchError(
+      f"{exc}（浏览器服务没在跑？启动：nemo-browserq，"
+      f"或 launchctl kickstart -k gui/$(id -u)/com.nemo.browserq）"
+    ) from exc
+  data = _as_object(_parse_json(body, "browserq 响应"), "browserq 响应")
+  error = data.get("error")
+  if isinstance(error, str) and error:
+    raise SearchError(error)
+  return data
+
+
+def _browser(query: str, count: int, config: JsonObject,
+             engine: str | None = None) -> list[SearchResult]:
+  name = (engine or config.get("browser_engine") or "startpage")
+  if not isinstance(name, str):
+    raise SearchError("browser_engine 配置必须是字符串")
+  data = _browser_request(
+    config, "/search", {"q": query, "count": count, "engine": name.strip()})
+  results: list[SearchResult] = []
+  for raw in _as_list(data.get("results", []), "browserq results"):
+    item = _as_object(raw, "browserq 结果项")
+    url = _str_field(item, "url")
+    if not url:
+      continue
+    results.append(SearchResult(
+      title=_trim(_str_field(item, "title")) or url,
+      url=url,
+      description=_trim(_str_field(item, "snippet")),
+    ))
+    if len(results) >= count:
+      break
+  return results
+
+
+def browser_fetch(url: str, max_chars: int = 20000) -> JsonObject:
+  """Render ``url`` in the browser service and return its text.
+
+  Used by ``nemo-browse`` for pages a plain HTTP fetch cannot read (JS
+  rendering, consent walls). Raises ``SearchError`` like everything here.
+  """
+  data = _browser_request(_load_config(), "/fetch",
+                          {"url": url, "max_chars": max_chars})
+  text = data.get("text")
+  if not isinstance(text, str):
+    raise SearchError("browserq 响应缺少 text 字段")
+  return data
+
+
+def search(query: str, count: int = _DEFAULT_COUNT,
+           backend: str | None = None,
+           engine: str | None = None) -> list[SearchResult]:
+  """Run one query through the configured (or given) backend.
 
   Raises ``SearchError`` on any failure — an empty list means the backend
   genuinely returned no results, never "something went wrong".
@@ -257,7 +327,12 @@ def search(query: str, count: int = _DEFAULT_COUNT) -> list[SearchResult]:
     raise SearchError("query 不能为空")
   count = max(1, min(count, _MAX_COUNT))
   config = _load_config()
-  return _BACKENDS[_backend(config)](query, count, config)
+  name = _backend(config, backend)
+  if name == "browser":
+    return _browser(query, count, config, engine)
+  if engine:
+    raise SearchError(f"backend {name} 不支持 engine 参数（只有 browser 支持）")
+  return _BACKENDS[name](query, count, config)
 
 
 def format_results(results: list[SearchResult]) -> str:

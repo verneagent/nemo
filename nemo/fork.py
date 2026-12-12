@@ -315,6 +315,7 @@ class ForkManager:
     model: str,
     prompt: str,
     writable: bool = True,
+    fresh: bool = False,
   ) -> None:
     """Open a branch: validate, create its workspace, open the Lark sub-thread,
     register it, and run the first turn. Self-contained — posts its own
@@ -323,7 +324,9 @@ class ForkManager:
     ``writable`` distinguishes the two commands: `/fork` builds an isolated git
     worktree (and is REFUSED when the project is not a git repo — there is no
     branch to review or merge back from), while `/consult` is the old
-    read-only branch.
+    read-only branch. ``fresh`` drops the parent transcript: the branch still
+    gets the project snapshot (its worktree) but starts a brand-new session,
+    so a huge or noisy main conversation does not follow it in.
     """
     name = "/fork" if writable else "/consult"
     if not main_agent.supports_fork():
@@ -365,14 +368,16 @@ class ForkManager:
     try:
       spec: ForkWorkspaceSpec | None = workspace.spec() if workspace else None
       fork_agent = await main_agent.fork(
-        parent_sid, project_dir, model, workspace=spec)
+        # A fresh branch passes no parent session: Claude starts a new
+        # transcript (fork_session stays off) and Codex a new thread.
+        "" if fresh else parent_sid, project_dir, model, workspace=spec)
       if fork_agent is None:
         if workspace is not None:
           await asyncio.to_thread(workspace.cleanup)
         await self._notify(f"`{name}` is unsupported by the current agent.")
         return
       root_card = cards.build_markdown_card(
-        self._root_card_text(workspace, prompt),
+        self._root_card_text(workspace, prompt, fresh=fresh),
         title="🍴 Fork" if writable else "🔎 Consult", color="indigo")
       root_id, thread_id = await self._ch.send_card_in_thread(
         anchor_msg_id, root_card)
@@ -416,10 +421,11 @@ class ForkManager:
   @staticmethod
   def _root_card_text(
     workspace: "fork_workspace.ForkWorkspace | None", prompt: str,
+    fresh: bool = False,
   ) -> str:
     if workspace is None:
       opening = (
-        "Read-only branch — shares the current context and has tools, but "
+        "Read-only branch — has tools, but "
         "**cannot modify project files** (sandboxed).")
       close = "`/consult close`"
     else:
@@ -429,8 +435,11 @@ class ForkManager:
         "**the main workspace is never written to**. When the branch closes "
         "its changes stay on that branch.")
       close = "`/fork close`"
+    context = (
+      "Clean context — this branch does NOT see the main conversation."
+      if fresh else "Shares the main conversation's context.")
     return (
-      f"{opening}\n\nKeep replying in this thread to continue; "
+      f"{context}\n\n{opening}\n\nKeep replying in this thread to continue; "
       f"{close} to end.\n\n> {prompt[:300]}")
 
   async def notice(self, thread_id: str, text: str) -> None:

@@ -170,6 +170,40 @@ def test_fork_no_arg_shows_usage():
   assert "/consult" in resp, "the read-only alternative must be named"
 
 
+def test_fork_fresh_starts_a_clean_context_branch():
+  """`--fresh` must be a distinct kind so the daemon passes NO parent session."""
+  handled, resp = try_dispatch("/fork --fresh investigate the auth flow",
+                               _ctx())
+  assert handled
+  assert resp == "__fork_fresh__:investigate the auth flow"
+  assert is_inline_safe(resp)
+
+
+def test_consult_fresh_and_clean_are_the_same_clean_context_branch():
+  handled, resp = try_dispatch("/consult --clean review the diff", _ctx())
+  assert handled
+  assert resp == "__consult_fresh__:review the diff"
+  handled, resp = try_dispatch("/consult --fresh review the diff", _ctx())
+  assert resp == "__consult_fresh__:review the diff"
+
+
+def test_a_fresh_flag_with_no_prompt_is_a_usage_error_not_a_prompt():
+  handled, resp = try_dispatch("/fork --fresh", _ctx())
+  assert handled
+  assert resp is not None
+  assert not resp.startswith("__fork")
+  assert "Usage:" in resp
+
+
+def test_a_prompt_that_merely_starts_with_fresh_is_not_a_flag():
+  """`fresh` as a word is common prose; only the leading `--fresh` counts."""
+  handled, resp = try_dispatch("/fork fresh look at the parser", _ctx())
+  assert handled
+  assert resp == "__fork__:fresh look at the parser"
+  handled, resp = try_dispatch("/fork take a fresh look at the parser", _ctx())
+  assert resp == "__fork__:take a fresh look at the parser"
+
+
 def test_consult_is_the_read_only_branch():
   handled, resp = try_dispatch("/consult review the diff", _ctx())
   assert handled
@@ -245,21 +279,45 @@ def test_model_picker_is_inline_safe():
   """The picker card is purely UI — no SDK restart required, so it must
   flow through the inline-safe path (mid-turn invocation also works)."""
   assert is_inline_safe("__model_picker__") is True
+  assert is_inline_safe("__model_picker__:opus") is True
 
 
-def test_model_switch():
-  handled, resp = try_dispatch("/model sonnet", _ctx())
+def test_model_text_is_a_filter_not_a_selection():
+  """Text after `/model` narrows the picker — it never switches on its
+  own. Even a full model slug must come back as a filtered picker, so
+  the switch can only happen through the Submit action."""
+  for arg in ("sonnet", "claude-sonnet-4-6", "sonet"):
+    handled, resp = try_dispatch(f"/model {arg}", _ctx())
+    assert handled
+    assert resp == f"__model_picker__:{arg}", resp
+
+
+def test_an_internal_model_message_is_a_selection():
+  """The picker's Submit handler synthesises an internal `/model <name>`
+  (``internal=True``); that one really is a selection, because it names a
+  model the user just clicked."""
+  handled, resp = try_dispatch("/model sonnet", _ctx(), internal=True)
   assert handled
   assert resp == "__model__:sonnet"
 
 
-def test_model_typo_rejected():
-  """Unknown model must not emit __model__:, so SDK isn't restarted."""
-  handled, resp = try_dispatch("/model sonet", _ctx())
+def test_internal_unknown_model_is_rejected():
+  """An internal selection still validates against the agent's catalog —
+  a stale picker submitted after an /agent switch must not reach the
+  switch path."""
+  ctx = _ctx()
+  ctx.agent = "codex"
+  from nemo.agent_factory import ModelCatalog
+  with patch(
+    "nemo.agent_factory.query_codex_model_catalog",
+    return_value=ModelCatalog(visible=("gpt-5.5",)),
+  ):
+    handled, resp = try_dispatch(
+      "/model claude-sonnet-4-6", ctx, internal=True)
   assert handled
   assert resp is not None and not resp.startswith("__model__:")
   assert "Unknown model" in resp
-  assert "sonnet" in resp  # available list included
+  assert "gpt-5.5" in resp
 
 
 def test_agent_show_emits_picker_action():
@@ -373,18 +431,15 @@ def test_pid_command_reports_current_process_id():
   assert is_inline_safe(resp)
 
 
-def test_model_typo_for_codex():
-  from nemo.agent_factory import ModelCatalog
+def test_model_text_for_codex_filters_the_picker():
+  """A non-codex model name is now just a filter string — the picker for
+  codex will find no match and say so, instead of a pre-validation error
+  at dispatch time."""
   ctx = _ctx()
   ctx.agent = "codex"
-  with patch(
-    "nemo.agent_factory.query_codex_model_catalog",
-    return_value=ModelCatalog(visible=("gpt-5.5",)),
-  ):
-    handled, resp = try_dispatch("/model claude-sonnet-4-6", ctx)
+  handled, resp = try_dispatch("/model claude-sonnet-4-6", ctx)
   assert handled
-  assert resp is not None and not resp.startswith("__model__:")
-  assert "gpt-5.5" in resp
+  assert resp == "__model_picker__:claude-sonnet-4-6"
 
 
 def test_model_list_for_codex_uses_dynamic_catalog():
@@ -431,6 +486,11 @@ def test_model_switch_for_opencode_accepts_provider_slug_model():
   ):
     handled, resp = try_dispatch("/model anthropic/claude-sonnet-4-5", ctx)
     assert handled
+    # A provider/model slug is just a filter now — the switch happens on
+    # Submit, and an internal selection still validates compatibility.
+    assert resp == "__model_picker__:anthropic/claude-sonnet-4-5"
+    handled, resp = try_dispatch(
+      "/model anthropic/claude-sonnet-4-5", ctx, internal=True)
     assert resp == "__model__:anthropic/claude-sonnet-4-5"
 
 
@@ -765,10 +825,10 @@ def test_greedy_cd_no_match():
 
 
 def test_slash_model_matches():
-  """/model sonnet IS a valid command."""
+  """/model sonnet IS a valid command — text after it filters the picker."""
   handled, resp = try_dispatch("/model sonnet", _ctx())
   assert handled
-  assert resp == "__model__:sonnet"
+  assert resp == "__model_picker__:sonnet"
 
 
 def test_slash_cd_matches(tmp_path):
@@ -939,8 +999,12 @@ def test_not_inline_safe_clear():
   assert not is_inline_safe(resp)
 
 
-def test_not_inline_safe_model():
+def test_model_picker_is_inline_safe_but_a_selection_is_not():
+  """The picker (filtered or not) is pure UI and may be sent mid-turn;
+  the actual selection it synthesises on Submit needs the SDK restart."""
   _, resp = try_dispatch("/model sonnet", _ctx())
+  assert is_inline_safe(resp)
+  _, resp = try_dispatch("/model sonnet", _ctx(), internal=True)
   assert not is_inline_safe(resp)
 
 

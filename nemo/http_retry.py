@@ -23,9 +23,13 @@ and raises :class:`TransportError` once the budget runs out.
 from __future__ import annotations
 
 import http.client
+import ipaddress
+import os
 import ssl
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
 
@@ -71,6 +75,64 @@ class TransportError(RuntimeError):
     self.attempts = attempts
 
 
+_ENV_LOCK = threading.Lock()
+_NO_PROXY_ENV = ("no_proxy", "NO_PROXY")
+
+
+def _is_loopback(host: str | None) -> bool:
+  """Does ``host`` name this machine without leaving it?"""
+  if not host:
+    return False
+  host = host.strip("[]").lower()
+  if host == "localhost" or host.endswith(".localhost"):
+    return True
+  try:
+    return ipaddress.ip_address(host).is_loopback
+  except ValueError:
+    return False
+
+
+def _local_proxy() -> str | None:
+  """The configured proxy URL, when that proxy runs on this same machine.
+
+  Only a local proxy can be safely asked to fetch a loopback URL: it resolves
+  ``127.0.0.1`` to the same host we are on. A remote proxy would resolve it to
+  ITSELF, so loopback traffic must never be routed there.
+  """
+  proxies = urllib.request.getproxies()
+  for key in ("https", "http", "all"):
+    url = proxies.get(key)
+    if not url:
+      continue
+    host = urllib.parse.urlsplit(
+      url if "://" in url else f"http://{url}").hostname
+    if _is_loopback(host):
+      return str(url)
+  return None
+
+
+def _urlopen(req: urllib.request.Request, timeout: float):
+  """``urlopen``, routing a loopback target through a LOCAL proxy.
+
+  The sandbox that wraps Bash exports ``no_proxy=localhost,127.0.0.1,...``
+  and its OS profile permits outbound traffic ONLY to the proxy. ``urllib``
+  honours ``no_proxy`` and connects to loopback DIRECTLY, which the sandbox
+  denies with EPERM — so a local backend (SearXNG on 127.0.0.1:8080) was
+  unreachable from every turn even though the proxy could reach it fine. Drop
+  the bypass for this one request; a proxy on this machine reaches our own
+  loopback by definition.
+  """
+  host = urllib.parse.urlsplit(req.full_url).hostname
+  if not _is_loopback(host) or _local_proxy() is None:
+    return urllib.request.urlopen(req, timeout=timeout)
+  with _ENV_LOCK:
+    saved = {k: os.environ.pop(k) for k in _NO_PROXY_ENV if k in os.environ}
+    try:
+      return urllib.request.urlopen(req, timeout=timeout)
+    finally:
+      os.environ.update(saved)
+
+
 def error_body(exc: urllib.error.HTTPError, limit: int = 300) -> str:
   """Best-effort body of an HTTPError, for use inside an error message.
 
@@ -106,7 +168,7 @@ def request(
     req = urllib.request.Request(
       url, data=data, headers=dict(headers or {}), method=method)
     try:
-      with urllib.request.urlopen(req, timeout=timeout) as resp:
+      with _urlopen(req, timeout) as resp:
         return resp.read().decode("utf-8", errors="replace")
     except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
       if attempt < total and is_transient(exc):

@@ -246,9 +246,9 @@ def _format_turn_error_message(message: str) -> str:
       "a transient network/login/backend issue, not a project or Lark card "
       "problem.\n\n"
       "Recommended recovery: retry once if this just happened. If it repeats, "
-      "switch to `/agent claude` and a working preset such as "
-      "`/model deepseek-v4-pro`, or refresh the Codex/ChatGPT login before "
-      "using Codex again.\n\n"
+      "switch to `/agent claude` and pick a working preset with "
+      "`/model deepseek-v4-pro` (then Submit), or refresh the Codex/ChatGPT "
+      "login before using Codex again.\n\n"
       f"Original error: {message}"
     )
   return message
@@ -1966,17 +1966,38 @@ def _endpoint_change_note(
           "endpoint's history is preserved, switch back to continue it.")
 
 
+def _model_filter_label(filter_text: str) -> str:
+  """Render a USER-TYPED filter safely inside card markdown.
+
+  The filter is arbitrary message text, so it must not smuggle markup
+  into the card: a raw ``<name>`` opens a stray tag (Lark renders it
+  verbatim) and a backtick would break the surrounding code span. Angle
+  brackets are swapped for look-alikes and backticks for quotes; the
+  result is capped so a long filter cannot bloat the card.
+  """
+  # Collapse whitespace first: a blank line inside the <font>-wrapped
+  # hint/footer would split the markdown block and leak a bare </font>.
+  text = " ".join(filter_text.split()).replace("<", "‹").replace(">", "›")
+  text = text.replace("`", "'")
+  return text if len(text) <= 60 else text[:60] + "…"
+
+
 def _model_picker_options(
-  agent: AgentKind, project_dir: str,
+  agent: AgentKind, project_dir: str, filter_text: str = "",
 ) -> list[tuple[str, str]]:
   """Flatten the model catalog into ``(display_label, model_name)``
   pairs for the picker dropdown.
 
   Visible models come first (the everyday picks), then API-only slugs
   with a `(API-only)` suffix, then aliases pointing at their canonical
-  name. ``hidden`` legacy entries are intentionally omitted — they stay
-  reachable via ``/model <name>`` for muscle memory but don't deserve a
-  slot in the dropdown.
+  name. ``hidden`` legacy entries are normally omitted — but since
+  ``/model <text>`` now filters rather than selects, a filter is the only
+  way left to reach them, so matching legacy slugs are included (marked
+  ``(Legacy)``) whenever a filter is given.
+
+  ``filter_text`` is a case-insensitive substring matched against both
+  the display label and the canonical model name, so ``opus`` finds the
+  ``claude-opus-*`` family and ``sonnet →`` finds the alias.
   """
   from .agent_factory import model_catalog_for_agent
   catalog = model_catalog_for_agent(agent, project_dir)
@@ -1994,7 +2015,19 @@ def _model_picker_options(
       continue
     options.append((f"{alias} → {full}", alias))
     seen.add(alias)
-  return options
+  needle = filter_text.strip().lower()
+  if not needle:
+    return options
+  for name in getattr(catalog, "hidden", ()):
+    if name in seen:
+      continue
+    if needle in name.lower():
+      options.append((f"{name} (Legacy)", name))
+      seen.add(name)
+  return [
+    pair for pair in options
+    if needle in pair[0].lower() or needle in pair[1].lower()
+  ]
 
 
 async def _send_model_picker(
@@ -2003,22 +2036,38 @@ async def _send_model_picker(
   project_dir: str,
   ctx: commands.AgentContext,
   db: Database,
+  filter_text: str = "",
 ) -> None:
   """Send the interactive `/model` picker card.
 
+  ``filter_text`` narrows the dropdown to matching models — the text
+  after ``/model`` is a filter, never a direct selection, so an exact
+  slug still needs a Submit click.
+
   Falls back to a plain-text listing when there are no models to pick
-  (e.g. opencode with no configured catalog) so the user still gets a
-  helpful response instead of an empty dropdown.
+  (e.g. opencode with no configured catalog, or a filter that matches
+  nothing) so the user still gets a helpful response instead of an empty
+  dropdown.
   """
   from .agent_factory import model_catalog_for_agent
-  options = _model_picker_options(ctx.agent, project_dir)
+  filter_text = filter_text.strip()
+  options = _model_picker_options(ctx.agent, project_dir, filter_text)
   catalog = model_catalog_for_agent(ctx.agent, project_dir)
+  if not options and filter_text:
+    listing = commands._format_model_catalog(catalog)
+    await _send_response(
+      channel, chat_id,
+      f"No model matches `{_model_filter_label(filter_text)}` for agent "
+      f"**{ctx.agent}**.\n\n{listing}",
+      db,
+    )
+    return
   if not options:
     listing = commands._format_model_catalog(catalog)
     await _send_response(
       channel, chat_id,
       f"Current model: **{ctx.model}** (agent **{ctx.agent}**)\n\n"
-      f"{listing}\n\nUsage: `/model <name>`",
+      f"{listing}\n\nUsage: `/model [filter]`",
       db,
     )
     return
@@ -2028,10 +2077,19 @@ async def _send_model_picker(
   # The one-line usage hint renders as a small grey footer note. They
   # MUST stay separate: a <font>-wrapped note can't span a \n\n
   # paragraph break without leaking a bare </font> (see
-  # build_model_picker_card). The hint also uses `/model NAME` (no
-  # angle brackets) so a literal `<name>` can't open a stray tag.
-  listing = commands._format_model_catalog(catalog)
-  hint = "Pick a model and click Submit. Or type `/model NAME` directly."
+  # build_model_picker_card). The hint also avoids raw `<...>` tags so a
+  # literal `<name>` can't open a stray tag.
+  if filter_text:
+    # A filtered card shows only the matches, so the full catalog
+    # listing would contradict the narrowing. The dropdown carries it.
+    listing = ""
+    hint = (
+      f"Showing {len(options)} model(s) matching "
+      f"`{_model_filter_label(filter_text)}`. Pick one and click Submit."
+    )
+  else:
+    listing = commands._format_model_catalog(catalog)
+    hint = "Pick a model and click Submit. Or type `/model FILTER` to narrow it."
   card = cards.build_model_picker_card(
     options,
     current_model=ctx.model,
@@ -2050,7 +2108,7 @@ async def _send_model_picker(
     await _send_response(
       channel, chat_id,
       f"Current model: **{ctx.model}** (agent **{ctx.agent}**)\n\n"
-      f"{listing}\n\nUsage: `/model NAME`",
+      f"{listing}\n\nUsage: `/model [filter]`",
       db,
     )
 
@@ -2072,7 +2130,7 @@ async def _lock_model_picker(
   form) so the picker can't be re-submitted with a now-stale model
   list, and prominently shows the current agent + model. Keeps the
   available-model catalog visible so the locked card still tells the user
-  what else they can switch to (via ``/model NAME``) instead of wiping it
+  what else they can switch to (via ``/model``) instead of wiping it
   down to bare agent+model. No-op when there is no picker card to lock
   (e.g. the submit came from the standalone fallback card, or the card id
   wasn't propagated).
@@ -3162,7 +3220,8 @@ async def main_loop(
       # root_id) never match because the enriched text looks like
       # "/mention\n\n(The user is replying…)".
       handled, response = commands.try_dispatch(
-        messages.strip_parent_quote(user_message), ctx)
+        messages.strip_parent_quote(user_message), ctx,
+        internal=reply.is_internal)
       if handled:
         if response == "__clear__":
           # Snapshot the active session id BEFORE clearing so /undo-clear
@@ -3223,13 +3282,15 @@ async def main_loop(
           if follow_up:
             follow_msg = dataclasses.replace(reply, text=follow_up)
             channel.push_back(follow_msg)
-        elif response == "__model_picker__":
-          # `/model` (no args) — send the interactive picker card. The
-          # actual model switch happens later when the user submits the
-          # form (routed through the model_switch:<name> card action
-          # handler at the top of this loop).
+        elif response and response.startswith("__model_picker__"):
+          # `/model [filter]` — send the interactive picker card, with the
+          # dropdown narrowed to models matching the filter when one was
+          # given. The actual model switch happens later when the user
+          # submits the form (routed through the model_switch:<name> card
+          # action handler at the top of this loop).
           await _send_model_picker(
             channel, chat_id, project_dir, ctx, db,
+            filter_text=response.partition(":")[2].strip(),
           )
         elif response == "__agent_picker__":
           # `/agent` (no args) — same shape as the model picker, routed
@@ -3445,7 +3506,7 @@ async def main_loop(
             channel, chat_id,
             f"Switched to agent **{agent}** "
             f"(default model `{model}`). {context_note} "
-            f"Use `/model <name>` to pick a different one.",
+            f"Use `/model` to pick a different one.",
             db,
           )
           await _lock_agent_picker(
@@ -3775,8 +3836,9 @@ async def main_loop(
               _sdk_session_id, response.split(":", 1)[1]))
           _btw_tasks.add(_idle_btw)
           _idle_btw.add_done_callback(_btw_tasks.discard)
-        elif response and (response.startswith("__fork__:")
-                           or response.startswith("__consult__:")):
+        elif response and response.startswith(
+            ("__fork__:", "__consult__:",
+             "__fork_fresh__:", "__consult_fresh__:")):
           # Fire-and-forget: opening a branch starts a separate SDK subprocess
           # (seconds) and must not block the main loop. ForkManager.open is
           # self-contained — it posts its own decline/status messages.
@@ -3784,7 +3846,9 @@ async def main_loop(
           _spawn_fork(fork_mgr.open(
             main_agent=coding_agent, anchor_msg_id=reply.message_id,
             parent_sid=_sdk_session_id, project_dir=project_dir,
-            model=model, prompt=fork_prompt, writable=kind == "__fork__"))
+            model=model, prompt=fork_prompt,
+            writable=kind in ("__fork__", "__fork_fresh__"),
+            fresh=kind.endswith("_fresh__")))
         elif response == "__fork_close__":
           # A live branch intercepts close before dispatch, so reaching here
           # means the main chat — or a thread whose branch already ended. The
@@ -4589,14 +4653,15 @@ async def main_loop(
               await _send_response(channel, chat_id, f"Rename failed: {e}", db)
           elif response == "__diag__":
             await _handle_diag(channel, chat_id, project_dir, db)
-          elif response == "__model_picker__":
+          elif response and response.startswith("__model_picker__"):
             # Sending the picker card during an active turn is fine —
-            # it only displays the dropdown; the submit click is what
-            # actually switches the model and that path is queued
-            # behind any in-flight turn by the top-level card.action
-            # handler (it push_back's an internal /model <name>).
+            # it only displays the (optionally filtered) dropdown; the
+            # submit click is what actually switches the model and that
+            # path is queued behind any in-flight turn by the top-level
+            # card.action handler (it push_back's an internal /model).
             await _send_model_picker(
               channel, chat_id, project_dir, ctx, db,
+              filter_text=response.partition(":")[2].strip(),
             )
           elif response == "__agent_picker__":
             # Same reasoning as __model_picker__: only displays the dropdown;
@@ -4618,18 +4683,21 @@ async def main_loop(
                 channel, chat_id, coding_agent, _sdk_session_id, btw_q))
             _btw_tasks.add(btw_task)
             btw_task.add_done_callback(_btw_tasks.discard)
-          elif response and (response.startswith("__fork__:")
-                             or response.startswith("__consult__:")):
+          elif response and response.startswith(
+              ("__fork__:", "__consult__:",
+               "__fork_fresh__:", "__consult_fresh__:")):
             # Open a branch mid-turn: spawned so the signal watcher keeps
             # reacting to esc/stop and the main turn is never touched. It runs
             # concurrently on its own SDK subprocess. `__fork__` = writable
-            # (git worktree), `__consult__` = the read-only branch.
+            # (git worktree), `__consult__` = the read-only branch, and the
+            # `_fresh__` kinds start with NO parent transcript.
             kind, fork_prompt = response.split(":", 1)
             _spawn_fork(fork_mgr.open(
               main_agent=coding_agent, anchor_msg_id=msg.message_id,
               parent_sid=_sdk_session_id, project_dir=project_dir,
               model=model, prompt=fork_prompt,
-              writable=kind == "__fork__"))
+              writable=kind in ("__fork__", "__fork_fresh__"),
+              fresh=kind.endswith("_fresh__")))
           elif response == "__fork_close__":
             await _send_response(
               channel, chat_id,
@@ -4921,7 +4989,8 @@ async def main_loop(
           stripped = messages.strip_mentions(msg_text, [msg], bot_open_id=bot_open_id)
           if stripped:
             handled, response = commands.try_dispatch(
-              messages.strip_parent_quote(stripped), ctx)
+              messages.strip_parent_quote(stripped), ctx,
+              internal=msg.is_internal)
             if handled and response and response.startswith("__queue__:"):
               queued_text = response.split(":", 1)[1]
               if queued_text:

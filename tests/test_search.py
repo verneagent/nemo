@@ -260,3 +260,84 @@ def test_an_unexpected_error_is_not_disguised_as_a_search_error(monkeypatch):
   _brave_search(monkeypatch, [ValueError("bug in our own request building")])
   with pytest.raises(ValueError):
     search("q", 5)
+
+
+# --- the browser backend ----------------------------------------------------
+#
+# Some engines only answer a real browser, and the box's exit IP serves
+# censored Bing / CAPTCHA'd Google. ``nemo-browserq`` is a loopback Playwright
+# service; ``nemo-search --backend browser`` talks to it over HTTP. These tests
+# pin the client half (URL shaping, parsing, error surfacing) — the service's
+# own helpers live in tests/test_browserq.py.
+
+_BROWSER_BODY = json.dumps({
+  "engine": "startpage",
+  "results": [
+    {"title": "Uncensored result", "url": "https://news.example/a",
+     "snippet": "straight answer"},
+    {"title": "no url"},
+  ],
+})
+
+
+def _browser_search(monkeypatch, body: str, config: dict[str, object] | None
+                    = None):
+  monkeypatch.setattr(
+    search_mod, "_load_config",
+    lambda: {"backend": "browser", **(config or {})})
+  seen: list[str] = []
+
+  def fake_get(url: str, headers: dict[str, str]) -> str:
+    seen.append(url)
+    return body
+
+  monkeypatch.setattr(search_mod, "_http_get", fake_get)
+  return seen
+
+
+def test_browser_backend_parses_results_and_names_the_engine(monkeypatch):
+  seen = _browser_search(monkeypatch, _BROWSER_BODY,
+                         {"browser_url": "http://127.0.0.1:8090/"})
+  results = search("q", 5)
+  assert results == [SearchResult(
+    title="Uncensored result", url="https://news.example/a",
+    description="straight answer")]
+  # URL + params: trailing slash normalised, engine defaults to startpage.
+  assert seen[0].startswith("http://127.0.0.1:8090/search?")
+  assert "engine=startpage" in seen[0]
+  assert "q=q" in seen[0]
+
+
+def test_a_per_call_engine_overrides_the_configured_one(monkeypatch):
+  seen = _browser_search(monkeypatch, _BROWSER_BODY,
+                         {"browser_engine": "bing"})
+  search("q", 5, engine="google")
+  assert "engine=google" in seen[0]
+
+
+def test_the_service_error_message_reaches_the_user(monkeypatch):
+  """A blocked engine is a 502 with {"error": ...} — never empty results."""
+  _browser_search(monkeypatch, json.dumps(
+    {"error": "google 返回了验证/拦截页面"}))
+  with pytest.raises(SearchError, match="验证/拦截"):
+    search("q", 5)
+
+
+def test_an_engine_on_a_plain_backend_is_rejected(monkeypatch):
+  monkeypatch.setenv("NEMO_SEARCH_BACKEND", "searxng")
+  monkeypatch.setattr(search_mod, "_load_config",
+                      lambda: {"searxng_url": "http://127.0.0.1:9"})
+  with pytest.raises(SearchError, match="只有 browser"):
+    search("q", 3, engine="startpage")
+
+
+def test_a_dead_browser_service_says_how_to_start_it(monkeypatch):
+  monkeypatch.setattr(search_mod, "_load_config",
+                      lambda: {"backend": "browser"})
+
+  def refuse(url: str, headers: dict[str, str]) -> str:
+    raise search_mod.SearchError("连不上搜索 API: Connection refused")
+
+  monkeypatch.setattr(search_mod, "_http_get", refuse)
+  with pytest.raises(SearchError, match="nemo-browserq"):
+    search("q", 5)
