@@ -23,9 +23,9 @@ from typing import Callable
 
 from .cards import tool_use_summary
 from .turn import (
-  AnswerEvent, CompactNoticeEvent, DoneEvent, ErrorEvent, ProgressEvent,
-  RateLimitNoticeEvent, StaleLeakNoticeEvent, TaskDoneEvent, TaskStartedEvent,
-  TurnEvent, canonical_usage,
+  AnswerDeltaEvent, AnswerEvent, CompactNoticeEvent, DoneEvent, ErrorEvent,
+  ProgressEvent, RateLimitNoticeEvent, StaleLeakNoticeEvent, TaskDoneEvent,
+  TaskStartedEvent, TurnEvent, canonical_usage,
 )
 from .types import JsonObject, TurnClient
 
@@ -771,8 +771,9 @@ async def _single_turn(
   waits for the second one.
   """
   from claude_agent_sdk import (
-    AssistantMessage, TextBlock, ThinkingBlock, ToolUseBlock, ResultMessage,
-    TaskStartedMessage, TaskNotificationMessage, TaskProgressMessage,
+    AssistantMessage, StreamEvent, TextBlock, ThinkingBlock, ToolUseBlock,
+    ResultMessage, TaskStartedMessage, TaskNotificationMessage,
+    TaskProgressMessage,
   )
 
   steered_flag: list[bool] = steered if steered is not None else [False]
@@ -1044,6 +1045,26 @@ async def _single_turn(
     if sys_subtype == "microcompact_boundary":
       log.info("turn msg: SystemMessage[microcompact_boundary] (suppressed)")
       last_progress_at = _time.monotonic()
+      continue
+
+    # --- Token-level stream (Claude with include_partial_messages) --------
+    # A REAL token stream is what makes a typewriter honest: the channel
+    # grows the answer element only as text actually arrives, so nothing is
+    # padded and the answer is never slowed down. An adapter (or gateway)
+    # without partial messages simply never produces a StreamEvent and the
+    # whole answer lands in one step — which is how it actually arrived.
+    # Thinking / tool-input deltas are dropped: only the user-visible answer
+    # text is streamed, and the completed blocks still arrive as
+    # AssistantMessage content right after.
+    if isinstance(message, StreamEvent):
+      last_progress_at = _time.monotonic()
+      raw_event = message.event
+      if isinstance(raw_event, dict) and raw_event.get("type") == "content_block_delta":
+        delta = raw_event.get("delta")
+        if isinstance(delta, dict) and delta.get("type") == "text_delta":
+          text_delta = delta.get("text")
+          if isinstance(text_delta, str) and text_delta:
+            on_event(AnswerDeltaEvent(delta=text_delta))
       continue
 
     if msg_type in _NON_PROGRESS_MESSAGE_TYPES:

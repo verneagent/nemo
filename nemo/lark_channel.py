@@ -8,6 +8,7 @@ import logging
 import os
 import time
 import urllib.error
+from dataclasses import dataclass, field
 from typing import Callable
 
 log = logging.getLogger(__name__)
@@ -55,100 +56,59 @@ EDGE_403_COOLDOWN = 15.0
 _CARDKIT_REGISTRY_KEEP = 8
 
 #: Lark's cap on one element's content (update_element_content takes
-#: 1–100000 chars). An answer over this must NOT be streamed: the over-cap
-#: update is a business error, and treating it as entity damage would replace
-#: the card. The Done path already has a file fallback for huge bodies.
+#: 1–100000 chars). An answer over this must NOT be grown in place: the
+#: over-cap update is a business error, and treating it as entity damage
+#: would replace the card. The Done path already has a file fallback for
+#: huge bodies.
 _MAX_STREAM_TEXT_CHARS = 100_000
 
-#: Stage B reveal speed. The platform types streaming text out at
-#: ``print_step`` chars every ``print_frequency_ms`` (defaults: 1 char /
-#: 70 ms) and — with the default ``print_strategy: "fast"`` — the moment a
-#: newer update arrives, any unprinted backlog is flushed to the screen
-#: instantly ("未上屏的部分将立即全部上屏", cardkit-v1 streaming overview).
-#: Pushing a sequence of growing prefixes faster than the platform prints
-#: therefore renders as jumps, not typing (observed live 2026-12-12: 12
-#: frames 90 ms apart showed no typewriter at all — each frame flushed the
-#: previous one). So the answer goes out as ONE prefix extension of the
-#: placeholder under ``print_strategy: "delay"`` (the backlog keeps typing),
-#: with the print cadence tuned so the whole reveal takes ~
-#: ``_STREAM_TARGET_SECONDS`` — and the Done PUT waits exactly that long
-#: before replacing the card. Both knobs are live env-tunable.
-_STREAM_TARGET_SECONDS = float(
-  os.environ.get("NEMO_CARDKIT_STREAM_SECONDS", "4"))
+#: Minimum gap between two live-answer PATCHes of one card. Lark allows 10
+#: updates/s per card and that budget is shared with progress refreshes, so
+#: deltas arriving faster are COALESCED: every tick sends the accumulated
+#: text, nothing is paced and nothing is padded. The reveal always ends at
+#: the Done card, so a skipped intermediate frame loses nothing.
+_LIVE_ANSWER_MIN_MS = 100
 
 
-def _stream_print_ms() -> int:
-  """Platform print tick in ms (read per call so tests can patch it)."""
-  return max(1, int(os.environ.get("NEMO_CARDKIT_STREAM_PRINT_MS", "70")))
-
-
-def _stream_print_step(chars: int, freq_ms: int | None = None) -> int:
-  """Chars per print tick so ``chars`` reveals in ~_STREAM_TARGET_SECONDS."""
-  freq = _stream_print_ms() if freq_ms is None else freq_ms
-  if chars <= 0:
-    return 1
-  ticks = max(1, round(_STREAM_TARGET_SECONDS * 1000 / freq))
-  return max(1, -(-chars // ticks))
-
-
-def _stream_reveal_seconds(chars: int, step: int,
-                           freq_ms: int | None = None) -> float:
-  """How long the platform will take to type ``chars`` at ``step``/tick."""
-  freq = _stream_print_ms() if freq_ms is None else freq_ms
-  if chars <= 0 or step <= 0:
-    return 0.0
-  return chars * freq / step / 1000.0
-
-
-def _stream_mode() -> str:
-  """How the answer is revealed: ``native`` or ``patch``.
-
-  ``native`` uses CardKit's ``streaming_mode`` typewriter. It is the smooth
-  one, but on the current client exiting streaming repaints the WHOLE card
-  white for one frame in dark mode — measured with a screen recording
-  (2026-12-12): the flash lands exactly when streaming_mode flips off, not
-  when the Done PUT arrives, and a card that never streams never flashes.
-  ``patch`` therefore never opens a stream: it grows the answer element
-  through attribute PATCHes, which re-render only that element. It is a
-  coarser reveal (one update per ``NEMO_CARDKIT_PATCH_MS``, rate-limited
-  by Lark to 10 updates/s per card) but changes no card config, so there
-  is nothing for the client to re-theme.
-  """
-  raw = os.environ.get("NEMO_CARDKIT_STREAM_MODE", "native").strip().lower()
-  if raw not in ("native", "patch"):
-    log.warning("answer stream: unknown NEMO_CARDKIT_STREAM_MODE=%r — "
-                "using native", raw)
-    return "native"
-  return raw
-
-
-def _patch_tick_ms() -> int:
-  """Cadence of the patch-driven reveal (never below 100ms = Lark's cap)."""
+def _live_answer_tick_ms() -> int:
+  """Coalescing window for live answer patches (read per call, tests patch)."""
   try:
-    value = int(os.environ.get("NEMO_CARDKIT_PATCH_MS", "120"))
+    value = int(os.environ.get("NEMO_CARDKIT_PATCH_MS",
+                               str(_LIVE_ANSWER_MIN_MS)))
   except ValueError:
-    log.warning("answer stream: bad NEMO_CARDKIT_PATCH_MS — using 120")
-    return 120
-  return max(100, value)
+    log.warning("answer stream: bad NEMO_CARDKIT_PATCH_MS — using %d",
+                _LIVE_ANSWER_MIN_MS)
+    return _LIVE_ANSWER_MIN_MS
+  return max(_LIVE_ANSWER_MIN_MS, value)
 
 
-def _stream_settle_seconds() -> float:
-  """Pause between closing the stream and the caller's Done PUT.
+@dataclass
+class _LiveAnswer:
+  """One card's live reveal, fed by real model deltas (Stage C).
 
-  Two platform state changes in the same frame — "streaming ended" and
-  "whole card replaced" — repaint the bubble twice; in dark mode that
-  showed up as the card background flashing white right after the
-  typewriter finished (2026-12-12 canary). A short settled gap lets the
-  client finish the first repaint before the second one starts. 0 disables
-  the pause (the pre-2026-12-12 behaviour).
+  ``text`` is the newest accumulated answer, ``task`` the one PATCH allowed
+  in flight, ``last_patch`` the throttle clock (a rate-limit hit pushes it
+  into the future to back off). ``failed`` stops the feed for the rest of
+  the turn — the Done card is the delivery guarantee.
   """
-  raw = os.environ.get("NEMO_CARDKIT_STREAM_SETTLE_SECONDS", "0.8")
-  try:
-    return max(0.0, float(raw))
-  except ValueError:
-    log.warning("answer stream: bad NEMO_CARDKIT_STREAM_SETTLE_SECONDS=%r "
-                "— using 0.8s", raw)
-    return 0.8
+  entity: CardEntity
+  text: str = ""
+  last_patch: float = 0.0
+  task: asyncio.Task[None] | None = field(default=None, repr=False)
+  failed: bool = False
+
+
+def _entity_set_answer(card: JsonObject, content: str) -> bool:
+  """Set the answer element's content in a render; True when it had one."""
+  body = card.get("body")
+  elements = body.get("elements") if isinstance(body, dict) else None
+  if not isinstance(elements, list):
+    return False
+  for el in elements:
+    if isinstance(el, dict) and el.get("element_id") == ANSWER_ELEMENT_ID:
+      el["content"] = content
+      return True
+  return False
 
 
 def _strip_element_ids(card: JsonObject) -> JsonObject:
@@ -871,6 +831,16 @@ class LarkChannel(Channel):
       return await self._cardkit_recover(
         card, "entity unknown to this process")
     entity, stored = entry
+    # A live answer already on the card must survive every re-render of the
+    # working card. The incoming render always carries the blank answer
+    # placeholder, so without this the next progress refresh would PUT the
+    # whole card and wipe the text the user is watching grow (the diff would
+    # see "others" change). Inject the live text into BOTH sides so the diff
+    # ignores it and the working card keeps showing it until Done.
+    live = self._live_answers.get(ref.message_id)
+    if live is not None and live.text:
+      _entity_set_answer(card, " " + live.text)
+      _entity_set_answer(stored, " " + live.text)
     # Edge-403 park (same rule as update_progress_card): during an edge
     # block a progress refresh is disposable — drop it BEFORE consuming any
     # sequence, never duplicate the card.
@@ -894,10 +864,6 @@ class LarkChannel(Channel):
         card, "entity degraded", stale_message_id=ref.message_id)
     if err is None:
       self._edge_park = (0.0, "")
-      if plan.get("kind") == "whole":
-        # Q1 (§2.5): a whole PUT resets streaming_mode platform-side, so the
-        # local stream marker must not claim otherwise.
-        self._cardkit_streaming.discard(entity.card_id)
       self._register_cardkit_entity(ref.message_id, entity, card)
       if log.isEnabledFor(logging.DEBUG):
         log.debug(
@@ -927,234 +893,171 @@ class LarkChannel(Channel):
       stale_message_id=ref.message_id)
 
   @property
-  def _cardkit_streaming(self) -> set[str]:
-    """Card ids whose entity currently has ``streaming_mode`` ON.
+  def _live_answers(self) -> dict[str, _LiveAnswer]:
+    """Per-message live-answer state (lazily created, tests use __new__)."""
+    state = self.__dict__.get("_live_answer_state")
+    if not isinstance(state, dict):
+      state = {}
+      self.__dict__["_live_answer_state"] = state
+    return state
 
-    Lazily created for the same reason as ``_cardkit_entities`` (tests build
-    channels with ``__new__``). The set is bookkeeping for the interaction
-    hook — the platform is the source of truth, and a whole PUT silently
-    clears its side (Q1), so entries are dropped on every PUT.
+  async def live_turn_answer(self, ref: CardRef, text: str) -> None:
+    """Grow the answer element with text that has ACTUALLY arrived (Stage C).
+
+    ``text`` is the accumulated answer so far, fed from the model's own
+    token stream. Nothing here invents or stretches anything: when no
+    deltas arrived, this is never called and the answer lands whole with
+    Done, exactly as it arrived. Deltas closer together than
+    ``_live_answer_tick_ms`` are coalesced — one PATCH carries the newest
+    text — so the 10-updates/s per-card budget is respected without ever
+    sleeping. Always returns immediately; the PATCH runs in the background
+    armed here, and ``stream_turn_answer`` drains it before the Done PUT.
     """
-    streaming = self.__dict__.get("_cardkit_streaming_ids")
-    if not isinstance(streaming, set):
-      streaming = set()
-      self.__dict__["_cardkit_streaming_ids"] = streaming
-    return streaming
+    if not ref.message_id or not ref.card_id or not text:
+      return
+    entry = self._cardkit_entities.get(ref.message_id)
+    if entry is None:
+      return  # not an entity card this process wrote (Done replaces it)
+    state = self._live_answers.get(ref.message_id)
+    if state is None:
+      state = _LiveAnswer(entity=entry[0])
+      self._live_answers[ref.message_id] = state
+    if state.failed:
+      return
+    state.text = text
+    if len(text) > _MAX_STREAM_TEXT_CHARS:
+      # Over the element cap: the update would be a business error. Done
+      # renders the body (or falls back to a file) — stop growing here.
+      return
+    if state.task is not None and not state.task.done():
+      return  # one PATCH in flight; the next delta will send newer text
+    if (time.monotonic() - state.last_patch
+        < _live_answer_tick_ms() / 1000):
+      return
+    state.task = asyncio.create_task(self._flush_live_answer(state))
+
+  async def _flush_live_answer(self, state: _LiveAnswer) -> None:
+    """Send the newest accumulated text as one element PATCH (never raises)."""
+    text = state.text
+    try:
+      await asyncio.to_thread(
+        state.entity.patch_element, ANSWER_ELEMENT_ID,
+        {"content": " " + text})
+      state.last_patch = time.monotonic()
+    except lark_api.CardKitRateLimitError as e:
+      # 230020: the per-card frequency limit. The card is healthy; back off
+      # and let a later delta send the newer, longer text.
+      state.last_patch = time.monotonic() + 1.0
+      log.info("live answer: rate limited (%s) — coalescing for 1s", e)
+    except Exception as e:  # noqa: BLE001 - the Done card still answers
+      state.failed = True
+      log.warning("live answer patch failed (%s: %s) — the full answer still "
+                  "arrives with Done", type(e).__name__, e)
 
   async def stream_turn_answer(self, ref: CardRef, text: str) -> CardRef:
-    """Stage B: type the final answer onto the entity card (CARDKIT_PLAN.md §4).
+    """Write the complete answer onto the entity card; Done follows.
 
-    Sequence: streaming ON → ONE prefix extension → wait out the typing →
-    streaming OFF → settled pause → Done PUT. ``update_content`` answers
-    300309 without streaming on, and 300309 would degrade the entity under
-    ``CardEntity``'s business-error policy — so ON comes first and OFF is
-    attempted on every path. The pause is not cosmetic: closing the stream
-    and replacing the whole card in the same frame repainted a dark-mode
-    bubble white at the end of the typewriter. Every failure degrades to
-    "just let Done replace the card", never to a raised turn error.
+    There is deliberately NO wait here. A typewriter is only honest while
+    text is actually being produced (``live_turn_answer``); once the answer
+    is complete, holding the Done card back would just make the user wait
+    longer for nothing. Whatever was not already shown live lands now, in
+    one element PATCH.
+
+    Every failure degrades to "just let Done replace the card", never to a
+    raised turn error.
     """
+    if ref.message_id:
+      state = self._live_answers.pop(ref.message_id, None)
+      if state is not None and state.task is not None:
+        if not state.task.done():
+          try:
+            await state.task
+          except Exception as e:  # noqa: BLE001 - already reported
+            log.warning("live answer drain failed (%s: %s)",
+                        type(e).__name__, e)
     if not ref.card_id:
-      return ref  # legacy card: nothing animatable
+      return ref  # legacy card: nothing to grow
     if not preflight.cardkit_stream_enabled(self.chat_id):
       return ref
     entry = self._cardkit_entities.get(ref.message_id)
     if entry is None:
-      log.warning("answer stream skipped: entity card %s is unknown to this "
+      log.warning("answer reveal skipped: entity card %s is unknown to this "
                   "process (Done will replace it)", ref.message_id)
       return ref
     if not text.strip():
       return ref
     if len(text) > _MAX_STREAM_TEXT_CHARS:
-      # Lark caps one element's content at 100000 chars; an over-cap update is
-      # a business error that would degrade the entity and split the turn.
-      # The Done path already handles oversized bodies (file fallback).
-      log.info("answer stream skipped: %d chars exceeds the %d-char element "
+      log.info("answer reveal skipped: %d chars exceeds the %d-char element "
                "cap — Done will render it (or fall back to a file)",
                len(text), _MAX_STREAM_TEXT_CHARS)
       return ref
     entity, stored = entry
-    try:
-      await self._cardkit_stream_answer_ops(entity, text)
-    except (urllib.error.HTTPError, lark_api.CardKitAuthError) as e:
-      if isinstance(e, urllib.error.HTTPError):
-        if e.code not in (401, 403):
-          log.warning("answer stream failed (HTTP %s) — Done still follows",
-                      e.code)
-          return ref
-        if self._is_edge_403(e):
-          # An edge/WAF block is transient and says nothing about the token
-          # or the entity. Done follows immediately, so retrying the
-          # animation has nothing to gain — and invalidating the token here
-          # would cost the Done PUT a needless refresh.
-          log.warning("answer stream hit an edge block — Done still follows")
-          return ref
-      # Auth rejection: no op was applied. Refresh the token and retry once.
-      lark_auth.invalidate()
-      entity.refresh_token(self.token)
-      try:
-        await self._cardkit_stream_answer_ops(entity, text)
-      except Exception as retry_err:  # noqa: BLE001 - reported, never fatal
-        log.warning("answer stream failed after token refresh (%s: %s) — "
-                    "Done still follows", type(retry_err).__name__, retry_err)
-        return ref
-    except Exception as e:  # noqa: BLE001 - Stage B must never fail the turn
-      log.warning("answer stream failed (%s: %s) — Done still follows",
-                  type(e).__name__, e)
-      return ref
-    self._cardkit_set_answer_snapshot(stored, " " + text)
+    if await self._cardkit_write_answer(entity, " " + text):
+      self._cardkit_set_answer_snapshot(stored, " " + text)
     return ref
 
-  async def _cardkit_stream_answer_ops(
-      self, entity: CardEntity, text: str) -> None:
-    """Stream the answer as ONE prefix extension; wait out the typing.
+  async def _cardkit_write_answer(self, entity: CardEntity,
+                                  content: str) -> bool:
+    """PATCH the answer element, refreshing the token once on rejection.
 
-    The sent content is ``" " + text``: the answer element's placeholder is
-    a single space, and the platform animates ONLY a prefix extension
-    ("当新旧文本前缀不同时，全量文本将直接上屏输出"), so the leading space is
-    what makes the update animate at all. ``print_strategy: "delay"`` lets
-    the typewriter run to completion instead of flushing the backlog when
-    a later update arrives, and the print cadence is chosen so the whole
-    reveal takes ~``_STREAM_TARGET_SECONDS``. The sleep is the point: the
-    Done PUT that follows replaces the card instantly, so sending Done
-    before the animation finishes would cut it short — exactly the
-    "appears all at once" symptom this replaces.
-
-    OFF is attempted on every path, so a failed reveal can never leave a
-    stream open, and a successful one is followed by a settled pause
-    (``_stream_settle_seconds``) before the caller's Done PUT — closing
-    and replacing in the same frame repainted the bubble twice, which read
-    as a white flash in dark mode.
-
-    ``NEMO_CARDKIT_STREAM_MODE=patch`` takes the other branch: no stream is
-    ever opened (see ``_stream_mode``), because exiting streaming is what
-    flashes the card.
+    Returns True when the write is known to have applied. Never raises: the
+    Done PUT is the delivery guarantee, so a failed pre-write only costs the
+    live reveal.
     """
-    if _stream_mode() == "patch":
-      await self._cardkit_patch_answer(entity, text)
-      return
-    freq = _stream_print_ms()
-    step = _stream_print_step(len(text), freq)
-    content = " " + text
-    entity.set_settings({"config": {
-      "streaming_mode": True,
-      "streaming_config": {
-        "print_frequency_ms": {"default": freq},
-        "print_step": {"default": step},
-        "print_strategy": "delay",
-      },
-    }})
-    self._cardkit_streaming.add(entity.card_id)
     try:
-      entity.update_content(ANSWER_ELEMENT_ID, content)
-      delay = _stream_reveal_seconds(len(text), step, freq)
-      log.info("answer stream: %d chars at %d chars/%dms, typing ~%.1fs "
-               "before the Done PUT", len(text), step, freq, delay)
-      await asyncio.sleep(delay)
-    finally:
-      try:
-        entity.set_settings({"config": {"streaming_mode": False}})
-      except Exception as e:  # noqa: BLE001 - must not block the Done PUT
-        log.warning("answer stream: failed to turn streaming off (%s: %s)",
-                    type(e).__name__, e)
-      self._cardkit_streaming.discard(entity.card_id)
-    # Reached only when the reveal succeeded. A failure has already closed
-    # streaming and the Done PUT follows immediately (nothing to settle).
-    settle = _stream_settle_seconds()
-    if settle > 0:
-      log.info("answer stream: settled %.1fs before the Done PUT", settle)
-      await asyncio.sleep(settle)
-
-  async def _cardkit_patch_answer(self, entity: CardEntity, text: str) -> None:
-    """Grow the answer element with attribute PATCHes — no streaming mode.
-
-    The reveal is the same idea as the native typewriter (keep the text a
-    growing PREFIX so the element only ever extends), but every step is an
-    element-attribute update: it needs no ``streaming_mode``, so Lark never
-    has to transition the card out of streaming and the client never
-    re-themes it. One update per ``_patch_tick_ms``, capped by Lark's
-    10-updates/s per-card limit.
-
-    Errors are handled here, not by the caller: a frequency limit backs off
-    and retries the same step (230020 does not degrade the entity), and any
-    other failure abandons the animation with the Done PUT still to come.
-    """
-    total = len(text)
-    if total <= 0:
-      return
-    tick_ms = _patch_tick_ms()
-    ticks = max(1, round(_STREAM_TARGET_SECONDS * 1000 / tick_ms))
-    step = max(1, -(-total // ticks))
-    log.info("answer stream (patch mode): %d chars, %d per step, one step "
-             "every %dms", total, step, tick_ms)
-    shown = 0
-    while shown < total:
-      shown = min(total, shown + step)
-      started = time.monotonic()
-      try:
-        entity.patch_element(ANSWER_ELEMENT_ID,
-                             {"content": " " + text[:shown]})
-      except lark_api.CardKitRateLimitError as e:
-        # The card is healthy; the platform just wants a quieter stream.
-        # Finish the reveal in ONE final update instead of hammering on.
-        log.warning("answer stream (patch mode): rate limited (%s) — "
-                    "sending the rest in one update", e)
-        self._patch_answer_final(entity, text)
-        return
-      except Exception as e:  # noqa: BLE001 - Stage B must never fail a turn
-        log.warning("answer stream (patch mode) failed at %d/%d chars "
-                    "(%s: %s) — Done still follows",
-                    shown, total, type(e).__name__, e)
-        return
-      if shown >= total:
-        return
-      wait = tick_ms / 1000 - (time.monotonic() - started)
-      if wait > 0:
-        await asyncio.sleep(wait)
-
-  def _patch_answer_final(self, entity: CardEntity, text: str) -> None:
-    """Best-effort last write of the full answer after a rate limit."""
+      await asyncio.to_thread(
+        entity.patch_element, ANSWER_ELEMENT_ID, {"content": content})
+      return True
+    except lark_api.CardKitAuthError as e:
+      log.info("answer reveal: auth rejected (%s) — refreshing token", e)
+    except urllib.error.HTTPError as e:
+      if e.code not in (401, 403):
+        log.warning("answer reveal failed (HTTP %s) — Done still follows",
+                    e.code)
+        return False
+      if self._is_edge_403(e):
+        log.warning("answer reveal hit an edge block — Done still follows")
+        return False
+      log.info("answer reveal: HTTP %s — refreshing token", e.code)
+    except Exception as e:  # noqa: BLE001 - Stage C must never fail a turn
+      log.warning("answer reveal failed (%s: %s) — Done still follows",
+                  type(e).__name__, e)
+      return False
+    lark_auth.invalidate()
+    entity.refresh_token(self.token)
     try:
-      entity.patch_element(ANSWER_ELEMENT_ID, {"content": " " + text})
-    except Exception as e:  # noqa: BLE001 - Done renders it anyway
-      log.warning("answer stream (patch mode): final write failed "
-                  "(%s: %s) — Done still follows", type(e).__name__, e)
+      await asyncio.to_thread(
+        entity.patch_element, ANSWER_ELEMENT_ID, {"content": content})
+      return True
+    except Exception as e:  # noqa: BLE001 - reported, never fatal
+      log.warning("answer reveal failed after token refresh (%s: %s) — "
+                  "Done still follows", type(e).__name__, e)
+      return False
 
   async def stop_turn_answer_stream(self, ref: CardRef | None) -> None:
-    """Close an active answer stream on a card interaction (§3.3 invariant 4).
+    """Stop growing the live answer (card interaction, §3.3 invariant 4).
 
-    Best-effort and never raises: the interaction (Stop, picker) must be
-    handled even if Lark is unreachable. ``streaming_mode`` off is idempotent,
-    and a whole PUT/Done clears it platform-side anyway.
+    No platform stream is ever opened (streaming_mode is what made the
+    client repaint the whole card white), so there is nothing to close: the
+    interaction only needs the live reveal to stop touching the card while
+    it is handled. Never raises — a click must never be swallowed.
     """
-    if ref is None or not ref.card_id:
+    if ref is None or not ref.message_id:
       return
-    entity = self._cardkit_entities.get(ref.message_id, (None, None))[0]
-    if entity is None:
+    state = self._live_answers.pop(ref.message_id, None)
+    if state is None or state.task is None:
       return
-    if entity.card_id not in self._cardkit_streaming:
-      return
-    try:
-      entity.set_settings({"config": {"streaming_mode": False}})
-    except Exception as e:  # noqa: BLE001 - a click must never be swallowed
-      log.warning("answer stream: stop failed (%s: %s)", type(e).__name__, e)
-    finally:
-      self._cardkit_streaming.discard(entity.card_id)
+    if not state.task.done():
+      state.task.cancel()
 
   @staticmethod
   def _cardkit_set_answer_snapshot(card: JsonObject, text: str) -> None:
-    """Record the streamed text in the local render snapshot.
+    """Record the revealed text in the local render snapshot.
 
     A later diff must not believe the answer is still blank; whole PUTs
     replace the card anyway, but keeping the snapshot truthful costs nothing.
     """
-    body = card.get("body")
-    elements = body.get("elements") if isinstance(body, dict) else None
-    if not isinstance(elements, list):
-      return
-    for el in elements:
-      if isinstance(el, dict) and el.get("element_id") == ANSWER_ELEMENT_ID:
-        el["content"] = text
-        return
+    _entity_set_answer(card, text)
 
   def _cardkit_run_ops(self, entity: CardEntity, plan: JsonObject) -> None:
     """Execute a plan's ops (synchronous — the CardKit API is urllib-based).
@@ -1256,9 +1159,8 @@ class LarkChannel(Channel):
     if stale_message_id:
       # The old card will never be written again; drop its writer so no
       # stale ref can reach it (a later update then replaces it again).
-      stale = self._cardkit_entities.pop(stale_message_id, None)
-      if stale is not None:
-        self._cardkit_streaming.discard(stale[0].card_id)
+      self._cardkit_entities.pop(stale_message_id, None)
+      self._live_answers.pop(stale_message_id, None)
     if self.cardkit_entity_ready(self.chat_id):
       try:
         entity = CardEntity.create(self.token, card)

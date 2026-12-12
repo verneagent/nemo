@@ -69,6 +69,23 @@ class ProgressEvent:
 
 
 @dataclass
+class AnswerDeltaEvent:
+  """A piece of the answer text as the model produces it (Stage C).
+
+  Only adapters with a real token stream emit these (Claude with
+  ``include_partial_messages``); every other adapter delivers the whole
+  answer in one ``AnswerEvent``. The channel uses them ONLY to grow the
+  answer element as text actually arrives — there is no artificial pacing:
+  a turn without deltas shows its answer in one step, because that is how
+  the answer actually arrived.
+
+  Never appended to the turn timeline: it is the same text the following
+  ``AnswerEvent`` carries in full.
+  """
+  delta: str
+
+
+@dataclass
 class AnswerEvent:
   """Visible text answer from the agent.
 

@@ -190,12 +190,15 @@ turn event (ProgressEvent)
   boundary drain 与 idle drainer 同理只认 ResultMessage。
 - 当前 dispatch 链（`claude_turn.py:1094` 起）没有 StreamEvent 分支 →
   落入通用 `else`：`log.info("turn msg: StreamEvent")` 并**刷新 progress 时钟**
-  （`last_progress_at`）。Stage C 必须：(a) 在链首加显式 StreamEvent 分支映射
-  `TextDeltaEvent`；(b) 有意识地决定 StreamEvent 是否算 progress——开着
-  partial messages 时长回答生成期间 watchdog 将一直看到“progress”（对真挂死
-  仍然有效：CLI 挂死则不再发 delta）。
-- 结论：**开启该 flag 对现有账目/边界机制安全**；但按计划要求，Stage C 仍需
-  以测试（而非本推理）证明 G3，并覆盖 steer 后 `query_seq` 重置用例。
+  （`last_progress_at`）。Stage C 的实现（2026-12-12）：在链首加显式
+  StreamEvent 分支，只把 `content_block_delta.text_delta` 映射为
+  `AnswerDeltaEvent`，并把它算作 progress——开着 partial messages 时长回答
+  生成期间 watchdog 会一直看到 progress（对真挂死仍然有效：CLI 挂死则不再发
+  delta），且不产生逐 token 的日志。
+- 结论：**开启该 flag 对现有账目/边界机制安全**，且已有测试证明：
+  `test_a_text_delta_stream_is_forwarded_as_answer_deltas` +
+  `test_control_without_stream_events_the_answer_still_arrives_whole`，
+  `tests/test_turn.py` 的全部 ResultLedger/steer 用例在 partial 流下照常绿。
 
 ### 2.6 preflight 能力探测（Phase 0 交付物 3，已实现）
 
@@ -338,20 +341,17 @@ ID 由 turn 级别的分配器产生，不能依赖 `build_turn_card()` 每次�
 
 ```python
 @dataclass
-class TextDeltaEvent:
-  """Accumulated visible text for the CURRENT assistant message.
-
-  CardKit streams full content and computes the prefix delta itself, so the
-  event carries the accumulated string, not a delta. ``query_seq`` identifies
-  the assistant message / steered query this text belongs to; the consumer
-  resets its accumulator when it changes.
-  """
-  text: str
-  query_seq: int = 0
+class AnswerDeltaEvent:
+  """A piece of answer text as the model produces it (one token chunk)."""
+  delta: str
 ```
 
+实现与最初草图的差异（2026-12-12）：事件携带**增量**，累计在 agent 侧完成
+（`_turn_live_answer`），每个完整 `AnswerEvent` 到达时重置为它的全文——
+steer / 多段消息天然被覆盖，不需要 `query_seq`。
+
 - `AnswerEvent` 仍是 Done 卡正文的唯一权威来源。
-- `TextDeltaEvent` 只用于显示，绝不参与“这一回合回答了什么”的判定。
+- `AnswerDeltaEvent` 只用于显示，绝不参与“这一回合回答了什么”的判定。
 
 ---
 
@@ -424,92 +424,92 @@ class TextDeltaEvent:
 - 每回合 CardKit 调用数与字节数低于 legacy（日志统计）。
 - 等价性测试与全部既有回归绿。
 
-### Stage B — 假流式 / 打字机（M）
+### Stage B — 假流式打字机（已废弃，2026-12-12）
 
-**不碰 SDK、不碰 turn 事件。** 在推送最终 `AnswerEvent` 时：
+**不要再启用。** 把已经完整的回答在 Done 之前按固定时长“演”一遍，会让用户
+多等 4 秒，而用户已经明确拒绝这种做法：一次就到的答案就应该一次显示，
+只有真正边生成边推送时才值得做打字机。相关实现（`streaming_mode` 平台
+动画 + 停顿 + 定时 patch 循环）已删除，`NEMO_CARDKIT_STREAM_SECONDS` /
+`NEMO_CARDKIT_STREAM_PRINT_MS` / `NEMO_CARDKIT_STREAM_SETTLE_SECONDS` /
+`NEMO_CARDKIT_STREAM_MODE` 全部失效。
 
-1. `set_settings({"config":{"streaming_mode":true,"streaming_config":{…}}})`：
-   `print_strategy: "delay"`、`print_frequency_ms`/`print_step` 由目标时长反推。
-2. 一次 `update_content("answer", " " + 全文)`——内容以占位符 `" "` 开头的
-   **前缀扩展**。
-3. 等待平台按配置节奏把全文打完（`~NEMO_CARDKIT_STREAM_SECONDS`，默认 4s）。
-4. 关闭流式 `streaming_mode=false`（官方收尾顺序；失败路径同样执行，
-   绝不把流留在开着——关闭前卡片不可转发）。
-5. **停顿** `~NEMO_CARDKIT_STREAM_SETTLE_SECONDS`（默认 0.8s）。
-6. 推送最终 Done 卡（整卡 PUT）。
+它同时暴露了白闪的根因（2026-12-12 canary，用户录屏逐帧确认）：Dark 模式下
+打字结束瞬间整卡纯白约 1 帧（30–40ms）。各种顺序都试过：先 OFF 再立刻 PUT
+→ 闪；不发 OFF、靠 PUT 隐式重置 → 闪；OFF 后停 5s 再 PUT → 闪的时刻是 OFF
+本身、不是 PUT；`NEMO_CARDKIT_STREAM=0` → 不闪。结论：**客户端在
+`streaming_mode` true→false 时对整卡重新上色一帧**，与 Done PUT 机制无关。
+所以当前实现也**从不打开 `streaming_mode`**。
 
-第 5 步的来源（2026-12-12 canary）：Dark 模式下打字结束瞬间整卡背景白闪。
-已排除/未排除的顺序：先 OFF 再立刻 PUT（同一帧两次状态变更）→ 闪；
-不发 OFF、靠 PUT 隐式重置 → 同样闪；OFF 后停 5s 再 PUT → 闪的时刻是 OFF
-本身、不是 PUT；`NEMO_CARDKIT_STREAM=0`（不流式，Done PUT 照常）→ 不闪。
-用户录屏逐帧确认：白闪是整卡纯白约 1 帧（30–40ms），Dark 模式，发生在流式
-收尾。结论：**闪的根因是客户端在 `streaming_mode` true→false 时对整卡重新
-上色一帧**，与 Done PUT 的机制无关；元素级 Done、header 颜色都无法规避。
-停下 0.8s 只是把两次重绘分开，闪本身还在。
+### Stage C — 真流式打字机（已实现，Claude）
 
-#### Stage B2 — patch 模式打字机（无 streaming_mode，默认 `native` 可选）
+只有真实到达的文本才被显示，绝不补齐、不定时、不等待：
 
-既然闪来自流式开关，唯一保留打字机又不上色的路径是**从不进入
-`streaming_mode`**：用元素属性 PATCH 逐帧增长 `answer` markdown 元素的
-`content`。PATCH 只重绘该元素（status 元素的既有 PATCH 从不闪，已证），
-不改卡片 config，谈不上重新上色。
-
-- `NEMO_CARDKIT_STREAM_MODE=native|patch`（默认 `native`，未知值告警后回退）。
-- 节奏：`NEMO_CARDKIT_PATCH_MS`（默认 120ms，**下限 100ms**——Lark 单卡
-  10 次/秒是硬限）；总步数按 `NEMO_CARDKIT_STREAM_SECONDS` 反推，每步
-  增长一个定长前缀，末步就是全文。
-- 频率超限 `230020` 是**操作级**，不是实体损坏：`CardKitRateLimitError`
-  走非降级通道（与 300309 / token 过期同类），patch 循环捕获后用**一次
-  全量写入**收尾，Done 照常——绝不能因为一次限流换掉一条健康的卡片。
-  其它异常同样放弃动画、不抛错，Done 仍会把全文渲染出来。
-- 该模式不发任何 `set_settings`，`stop_turn_answer_stream` 对它天然 no-op。
-
-
-平台只对**前缀扩展**做打字机动画（"当新旧文本前缀不同时，全量文本将直接
-上屏输出，无打字机效果"），且默认 `print_strategy: "fast"` 会在下一条更新到达时
-把未上屏的积压**立即全量上屏**（"未上屏的部分将立即全部上屏"）。所以逐帧推送
-前缀会被下一帧冲掉——2026-12-12 实测 12 帧 / 90ms 无任何打字机效果。结论：
-**一次前缀扩展 + `delay` 策略 + 按目标时长配置打印节奏 + Done 等它打完**。
-Done 是整卡 PUT，会瞬间替换卡片，提前返回就等于把动画截断（"一次性出来"）。
-该阶段独立开关 `NEMO_CARDKIT_STREAM=0`。
+1. `claude_agent.py:_build_options()` 打开 `include_partial_messages=True`，
+   SDK 把 `StreamEvent` 送进 `claude_turn` 的消息循环。
+2. `claude_turn._single_turn` 只在 `content_block_delta.text_delta` 时发出
+   `AnswerDeltaEvent`（thinking / tool-input delta 丢弃），并把它算作进度；
+   `ResultLedger` 的计数逻辑不变（StreamEvent 不是 Result）。
+3. `agent.py:_on_event` 累加 delta，按“距上次 ≥120ms 或新增 ≥40 字符”
+   （先到者为准）调用 `channel.live_turn_answer(ref, 累计文本)`。
+   `AnswerEvent` 到达时以完整文本重置累加器并送一次（工具前叙述被最终答案替换）。
+4. `LarkChannel.live_turn_answer` 把累计文本以元素属性 PATCH 写到 `answer`
+   元素（`" " + 文本`，占位符是单个空格）。同一卡上最多一个 PATCH 在飞行，
+   间隔 `NEMO_CARDKIT_PATCH_MS`（默认=下限 100ms，即 Lark 单卡 10 次/秒），
+   更快的 delta 被**合并**——下一次携带最新文本，不睡、不丢内容。
+5. `stream_turn_answer(ref, 全文)` 在 Done 之前把完整答案再写一次（先 await
+   在飞的 PATCH），**没有任何 sleep**；没有 delta 的 adapter（codex /
+   opencode / antigravity / 不支持 partial 的网关）就是这一步一次性上屏，
+   因为答案本来就是这样到达的。
+6. 工作卡刷新（状态、时间线追加、结构整卡 PUT）会把实时文本注入到 diff 两侧，
+   所以进度刷新永远不会把正在生长的答案擦成空白。
 
 **风险与规则**
 
-- 任何卡片交互到达时，先关流式再处理（见 §3.3 不变量 4）。
-- 关闭流式失败时，仍然执行最终整卡更新；日志记录，不阻塞 Done。
-- 流式卡片在关闭前不可转发——Done 前必须关闭。
-- **流式阶段的失败不得换卡。** `300309`（未开流式）是操作级前置条件，
-  `99991663/99991668`（token 过期）是凭证问题，两者都不代表实体损坏：
-  前者放弃本次动画、Done 照常原地渲染；后者刷新 token 重试一次。
-  把这两类当成实体降级会让一次流式抖动多出一条重复消息。
-  另外，超过 100000 字符（单元素上限）的回答不流式——Done 已有文件回退。
+- `230020`（单卡频率上限）与 `300309`（未开流式）、`99991663/99991668`
+  （token 过期）一样是**操作级**、非降级：`CardKitRateLimitError` 让实时
+  刷新退避 1s 再合并发送，绝不换卡。
+- 实时刷新失败（任意异常）只标记该卡停止实时刷新，Done 照常投递——绝不抛错。
+- 超过 100000 字符（单元素上限）的回答不做实时刷新，Done 已有文件回退。
+- 卡片交互（Stop / picker）调用 `stop_turn_answer_stream` 取消在飞的实时
+  PATCH；没有平台流需要关闭。
+- 该阶段独立开关 `NEMO_CARDKIT_STREAM=0`；`NEMO_CARDKIT_PATCH_MS` 调合并窗口。
 
 **出口条件**
 
-- 临时群目视确认打字机效果。
-- Stop 点击在流式中仍然即时生效（测一个显式用例）。
+- 临时群目视确认：真流式时文本逐段出现且无白闪；无 delta 时一次性上屏，
+  Done 时间不比实际生成晚（`test_control_a_paced_reveal_would_be_observable_as_a_sleep`
+  永久钉住“不许 sleep”）。
+- Stop 点击在实时刷新中仍然即时生效。
 
-### Stage C — 真流式 / token 级（L，依赖适配器）
+### Stage C — 实现细节与剩余工作
 
-**改动**
+**已实现（Claude）**：`AnswerDeltaEvent`（`turn.py`）、
+`include_partial_messages=True`（`claude_agent.py:_build_options`）、
+`StreamEvent` → `AnswerDeltaEvent`（`claude_turn._single_turn`，只取
+`text_delta`，算 progress）、agent 侧累加与 ≥120ms/≥40 字符节流、
+`Channel.live_turn_answer` 的合并 PATCH（`nemo/lark_channel.py`）。
+详细顺序见上面「Stage C — 真流式打字机（已实现，Claude）」。
 
-- `turn.py`：`TextDeltaEvent`（累计文本 + query_seq）。
-- `claude_agent.py:1930` `_build_options()`：`include_partial_messages=True`
-  （`claude_agent_sdk` 已确认支持该字段）。
-- `claude_turn.py`：在 SDK loop 的消息分发处识别 `StreamEvent`，
-  把 `content_block_delta.text_delta` 映射为事件；不修改 `ResultLedger` 的计数逻辑。
-- `agent.py`：首个 delta → 开流式；按“≥120ms 且新增 ≥40 字符”推送；
-  `query_seq` 变化时清空累加器。
-- `codex_agent.py` / `opencode_agent.py`：sidecar 能提供增量就接，不能则不产生事件，
-  自动退化为 Stage B 的效果。
+**与最初设计的差异**
 
-**必须先证明**
+- 事件用**增量** `delta` 而不是累计文本 + `query_seq`：累计在 agent 侧完成，
+  `AnswerEvent`（每条完整消息）负责重置，天然覆盖 steer / 多段消息；没有引入
+  query 序号，因为 ledger 已经用 Result 计数表达了“哪一段属于本回合”。
+- 不再需要“query_seq 变化时清空”的机制：每个 `AnswerEvent` 到达时
+  `_turn_live_answer = event.text` 重置，下一段 delta 只会拼在新文本之后。
+- 不打开 `streaming_mode`（见 Stage B 废弃说明），所以不存在“流式开启时长 /
+  按时关闭”的指标。
 
-- G3：partial 流不影响 `ResultLedger`、steer 边界、idle drainer。
-  以测试而非推理证明。
-- steer 后第二段回答的 delta 不会拼进第一段（`query_seq` 用例）。
+**剩余工作**
 
-**开关**：`NEMO_STREAM_ANSWER=0` 独立关闭。
+- codex / opencode / antigravity：sidecar 能提供增量事件就接；不能则保持
+  “一次性上屏”，这是当前自动行为，不需要额外代码。
+- G3 已由测试覆盖（`test_a_text_delta_stream_is_forwarded_as_answer_deltas`、
+  `test_control_without_stream_events_the_answer_still_arrives_whole`，
+  以及 `tests/test_turn.py` 全部既有 ResultLedger/steer 用例在 partial 流下照常绿）。
+- 灰度后的观测量：首个可见文本延迟、实时 PATCH 次数（含被合并的 delta 数）。
+
+**开关**：`NEMO_CARDKIT_STREAM=0` 关闭整个实时呈现（含 Done 前的写入）。
 
 ### Phase 4 — 持久化与恢复（S）
 
@@ -537,13 +537,8 @@ Done 是整卡 PUT，会瞬间替换卡片，提前返回就等于把动画截�
 | 环境变量 | 作用 | 默认 |
 | --- | --- | --- |
 | `NEMO_CARDKIT` | `0` 强制全量 legacy（含不启用流式） | `1` |
-| `NEMO_CARDKIT_STREAM` | Stage B 打字机 | `1`（Stage B 上线后） |
-| `NEMO_CARDKIT_STREAM_SECONDS` | Stage B 打字目标总时长（秒），Done 等它打完 | `4` |
-| `NEMO_CARDKIT_STREAM_PRINT_MS` | 平台打印 tick（毫秒，默认即平台默认 70） | `70` |
-| `NEMO_CARDKIT_STREAM_SETTLE_SECONDS` | 关流式与 Done 整卡 PUT 之间的停顿（秒），0 = 关闭该停顿 | `0.8` |
-| `NEMO_CARDKIT_STREAM_MODE` | `native`（streaming_mode）或 `patch`（元素 PATCH 增长，无白闪） | `native` |
-| `NEMO_CARDKIT_PATCH_MS` | patch 模式每步间隔（毫秒，下限 100 = Lark 单卡 10 次/秒） | `120` |
-| `NEMO_STREAM_ANSWER` | Stage C token 级流式 | `0`（灰度后开） |
+| `NEMO_CARDKIT_STREAM` | 实时答案呈现（真流式；无 delta 时一次性写入） | `1` |
+| `NEMO_CARDKIT_PATCH_MS` | 实时刷新的合并窗口（毫秒，下限 100 = Lark 单卡 10 次/秒） | `100` |
 | `NEMO_CARDKIT_CHATS` | 允许使用 CardKit 的 chat 白名单（金丝雀） | 空 = 全部 |
 | `NEMO_CARDKIT_MIN_INTERVAL` | 元素级节流（秒） | `0.25` |
 
@@ -570,8 +565,8 @@ Done 是整卡 PUT，会瞬间替换卡片，提前返回就等于把动画截�
 | 实体消息不可 PATCH，回退链设计错误 | ~~中~~ ✅已证实 | 高 | G1 实测：legacy PATCH 摧毁实体元素结构 → 回退链定稿为新实体+新卡（§2.5） |
 | thread 不支持实体卡 | ~~中~~ ✅已证伪 | 中 | G2 实测：in-thread reply code=0；但绑定 1:1，替换必须新卡（§2.5） |
 | 流式中丢弃用户交互反馈 | 中 | 高 | 状态机 + 交互入口集中关闭 + 显式用例 |
-| partial 流破坏 ResultLedger | 低 | 极高 | G3；测试证明后才开 Stage C |
-| steer 文本串段 | 中 | 中 | `query_seq` 累加器重置 |
+| partial 流破坏 ResultLedger | 低 | 极高 | G3 已由 `tests/test_turn.py` 覆盖（StreamEvent 非 Result，计数不变） |
+| steer 文本串段 | 中 | 中 | 每个完整 `AnswerEvent` 重置累加器 |
 | `cardkit:card:write` 未授权 | 中 | 低 | 自动降级 + preflight 明确报错 |
 | 230099 兜底卡无法实体化 | 低 | 低 | 该路径固定 legacy |
 | 10 次/秒配额与流式推送冲突 | ~~中~~ ✅已实测无冲突 | 中 | G4b：流式 15 连发 0 拒绝（§2.5）；节流仍参数化（250ms） |

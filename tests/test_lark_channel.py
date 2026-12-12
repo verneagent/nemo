@@ -1605,13 +1605,16 @@ def test_control_a_done_card_updated_as_progress_is_dropped_on_edge_403():
 
 
 # ---------------------------------------------------------------------------
-# Stage B — streaming answer (CARDKIT_PLAN.md §4)
+# Stage C — live answer reveal (CARDKIT_PLAN.md)
 # ---------------------------------------------------------------------------
 #
 # The answer element exists on every entity working card (blank " " until
-# answered). The Done PUT replaces the whole card, so the stream only ever
-# targets the working card; these tests pin the one order Lark accepts
-# (ON → content → OFF) and the invariant that OFF is attempted on every path.
+# answered). With a real token stream the channel grows it as text ACTUALLY
+# arrives (``live_turn_answer``), coalescing to Lark's 10-updates/s per-card
+# cap. There is no pacing: a turn without deltas lands the whole answer in one
+# patch, and the Done PUT never waits on anything. ``streaming_mode`` is never
+# opened at all — transitioning out of it repainted the whole card white for
+# one frame in dark mode (measured 2026-12-12).
 
 
 def _answer_element(card: dict) -> dict:
@@ -1621,7 +1624,7 @@ def _answer_element(card: dict) -> dict:
   raise AssertionError("entity working card has no answer element")
 
 
-def _stage_b_patches():
+def _stage_c_patches():
   return (
     mock.patch("nemo.lark_channel.preflight.cardkit_stream_enabled",
                return_value=True),
@@ -1630,228 +1633,224 @@ def _stage_b_patches():
   )
 
 
+def _patch_contents(entity) -> list[str]:
+  return [c.args[1]["content"] for c in entity.method_calls
+          if c[0] == "patch_element" and c.args[0] == "answer"]
+
+
 def test_entity_working_card_has_a_blank_answer_element():
   card = _work_card(current_tool="Read")
   assert _answer_element(card)["content"] == " "
 
 
-def test_stream_turn_answer_closes_streaming_before_the_done_put():
-  from nemo.lark_channel import (
-    _stream_print_ms, _stream_print_step, _stream_reveal_seconds,
-    _stream_settle_seconds)
+def test_stream_turn_answer_writes_the_answer_in_one_patch():
+  """No token stream → the answer arrived complete → it is shown complete.
 
+  No streaming_mode (entering/leaving it is what flashed the card) and no
+  sleeps: holding the Done card back would only make the user wait for
+  nothing after the answer was already produced.
+  """
+  async def _forbidden_sleep(seconds: float) -> None:
+    raise AssertionError(f"answer reveal must never sleep (got {seconds})")
+
+  ch = _entity_channel()
+  ref, entity = _register_entity_card(ch, _work_card())
+  entity.reset_mock()
+  p1, p2, p3 = _stage_c_patches()
+  with p1, p2, p3, mock.patch("nemo.lark_channel.asyncio.sleep",
+                              new=_forbidden_sleep):
+    out = asyncio.run(ch.stream_turn_answer(ref, "final answer"))
+
+  assert out is ref
+  assert entity.set_settings.call_count == 0
+  assert entity.update_content.call_count == 0
+  assert entity.patch_element.call_args.args == (
+    "answer", {"content": " final answer"})
+  # The local snapshot is no longer allowed to believe the answer is blank.
+  assert _answer_element(
+    ch._cardkit_entities["om_e1"][1])["content"] == " final answer"
+  assert ch._live_answers == {}
+
+
+def test_control_a_paced_reveal_would_be_observable_as_a_sleep():
+  """Permanent control: pacing shows up as a sleep, and the real path must
+  take none. A future "make it smoother" change cannot sneak the old
+  artificial delay back in without this failing."""
   ch = _entity_channel()
   ref, entity = _register_entity_card(ch, _work_card())
   entity.reset_mock()
   sleeps: list[float] = []
 
-  async def _record_sleep(seconds: float) -> None:
+  async def record(seconds: float) -> None:
     sleeps.append(seconds)
 
-  p1, p2, p3 = _stage_b_patches()
-  with p1, p2, p3, mock.patch("nemo.lark_channel.asyncio.sleep",
-                              new=_record_sleep):
-    out = asyncio.run(ch.stream_turn_answer(ref, "final answer"))
-
-  assert out is ref
-  # ON → prefix extension → OFF, in that order.
-  assert [c[0] for c in entity.method_calls] == [
-    "set_settings", "update_content", "set_settings"]
-  on = entity.method_calls[0].args[0]["config"]
-  assert on["streaming_mode"] is True
-  # delay: the typewriter runs to completion instead of having the backlog
-  # flushed the moment a later update arrives (the "fast" default).
-  sc = on["streaming_config"]
-  assert sc["print_strategy"] == "delay"
-  assert sc["print_frequency_ms"]["default"] == _stream_print_ms()
-  assert sc["print_step"]["default"] == _stream_print_step(
-    len("final answer"), _stream_print_ms())
-  # ONE prefix extension of the blank placeholder — never a replacement.
-  assert entity.method_calls[1].args == ("answer", " final answer")
-  # ... and the stream is closed BEFORE the caller's Done PUT.
-  assert entity.method_calls[2].args == (
-    {"config": {"streaming_mode": False}},)
-  # The local snapshot is no longer allowed to believe the answer is blank.
-  assert _answer_element(
-    ch._cardkit_entities["om_e1"][1])["content"] == " final answer"
-  assert ch._cardkit_streaming == set()
-  # The reveal is waited out, then a settled pause separates the close from
-  # the Done PUT (two repaints in one frame flashed the bubble in dark mode).
-  reveal = _stream_reveal_seconds(
-    len("final answer"), _stream_print_step(len("final answer"),
-                                            _stream_print_ms()),
-    _stream_print_ms())
-  assert sleeps == [pytest.approx(reveal), pytest.approx(_stream_settle_seconds())]
-  assert _stream_settle_seconds() > 0
-
-
-def test_stream_print_step_reveals_in_about_the_target_seconds():
-  from nemo.lark_channel import (
-    _STREAM_TARGET_SECONDS,
-    _stream_print_step,
-    _stream_reveal_seconds,
-  )
-
-  assert _stream_print_step(0, freq_ms=70) == 1
-  assert _stream_reveal_seconds(0, 1, freq_ms=70) == 0.0
-  for chars in (1, 10, 200, 700, 5000, 100_000):
-    step = _stream_print_step(chars, freq_ms=70)
-    assert step >= 1
-    seconds = _stream_reveal_seconds(chars, step, freq_ms=70)
-    # At most one tick over the target, never far under it for long text.
-    assert seconds <= _STREAM_TARGET_SECONDS + 0.07
-    if chars >= 200:
-      assert seconds >= _STREAM_TARGET_SECONDS * 0.75
-
-
-def test_stream_turn_answer_waits_out_the_typewriter_before_returning():
-  """The sleep IS the animation: the Done PUT that follows replaces the card
-  instantly, so returning before the platform finished typing is precisely
-  the "answer appears all at once" defect."""
-  from nemo.lark_channel import (
-    _stream_print_step, _stream_reveal_seconds, _stream_settle_seconds)
-
-  ch = _entity_channel()
-  ref, entity = _register_entity_card(ch, _work_card())
-  entity.reset_mock()
-  delays: list[float] = []
-
-  async def record(delay: float) -> None:
-    delays.append(delay)
-
-  text = "a" * 700
-  p1, p2, p3 = _stage_b_patches()
-  with p1, p2, p3, \
-       mock.patch("nemo.lark_channel.asyncio.sleep", new=record):
-    asyncio.run(ch.stream_turn_answer(ref, text))
-
-  updates = [c.args[1] for c in entity.method_calls
-             if c[0] == "update_content"]
-  assert updates == [" " + text]  # one prefix extension of the placeholder
-  expected = _stream_reveal_seconds(700, _stream_print_step(700, 70), 70)
-  # Reveal first, then the settled pause before the Done PUT.
-  assert delays == [pytest.approx(expected),
-                    pytest.approx(_stream_settle_seconds())]
-  assert expected > 3.0  # the reveal is actually waited out
-
-
-def test_control_without_the_settle_pause_close_and_done_share_a_frame(
-    monkeypatch):
-  """The pause exists because close + replace in the same frame repainted a
-  dark-mode bubble white. With the knob at 0 there is NO second sleep —
-  this is the pre-fix behaviour, kept as a permanent control."""
-  from nemo.lark_channel import _stream_settle_seconds
-
-  monkeypatch.setenv("NEMO_CARDKIT_STREAM_SETTLE_SECONDS", "0")
-  assert _stream_settle_seconds() == 0.0
-
-  ch = _entity_channel()
-  ref, entity = _register_entity_card(ch, _work_card())
-  entity.reset_mock()
-  delays: list[float] = []
-
-  async def record(delay: float) -> None:
-    delays.append(delay)
-
-  p1, p2, p3 = _stage_b_patches()
+  p1, p2, p3 = _stage_c_patches()
   with p1, p2, p3, mock.patch("nemo.lark_channel.asyncio.sleep", new=record):
-    asyncio.run(ch.stream_turn_answer(ref, "a" * 700))
-
-  assert len(delays) == 1  # the reveal only
-  # The close still happens — the pause is the only thing missing.
-  assert entity.method_calls[-1].args == (
-    {"config": {"streaming_mode": False}},)
+    asyncio.run(ch.stream_turn_answer(ref, "answer"))
+  assert sleeps == []
 
 
-# --- Stage B: patch-driven reveal (no streaming_mode) ----------------------
-#
-# Exiting streaming_mode repaints the whole card white for one frame in dark
-# mode (measured 2026-12-12), and a card that never streams never flashes.
-# Patch mode grows the answer element through attribute updates instead.
-
-def _patch_mode(monkeypatch):
-  monkeypatch.setenv("NEMO_CARDKIT_STREAM_MODE", "patch")
-
-
-def test_patch_mode_grows_the_answer_without_ever_streaming(monkeypatch):
-  from nemo.lark_channel import _patch_tick_ms
-
-  _patch_mode(monkeypatch)
+def test_live_turn_answer_grows_the_element_as_text_arrives():
+  """Each update carries the accumulated text that has ACTUALLY arrived; the
+  throttle only skips intermediate frames — the next one carries them."""
   ch = _entity_channel()
   ref, entity = _register_entity_card(ch, _work_card())
   entity.reset_mock()
-  p1, p2, p3 = _stage_b_patches()
-  with p1, p2, p3, mock.patch("nemo.lark_channel.asyncio.sleep",
-                              new=_async_noop):
-    out = asyncio.run(ch.stream_turn_answer(ref, "final answer"))
+  clock = {"t": 1000.0}
+  p1, p2, p3 = _stage_c_patches()
+  with p1, p2, p3, mock.patch(
+      "nemo.lark_channel.time.monotonic", side_effect=lambda: clock["t"]):
+    async def scenario() -> None:
+      await ch.live_turn_answer(ref, "Hel")
+      state = ch._live_answers[ref.message_id]
+      assert state.task is not None
+      await state.task
+      # Inside the coalescing window: text accumulates, no extra PATCH.
+      await ch.live_turn_answer(ref, "Hello")
+      assert _patch_contents(entity) == [" Hel"]
+      clock["t"] += 0.2
+      await ch.live_turn_answer(ref, "Hello world")
+      await ch._live_answers[ref.message_id].task
+    asyncio.run(scenario())
 
-  assert out is ref
-  # No streaming_mode at all: entering or leaving it is what flashes.
-  assert entity.set_settings.call_count == 0
-  assert entity.update_content.call_count == 0
-  contents = [c.args[1]["content"] for c in entity.method_calls
-              if c[0] == "patch_element"]
-  assert len(contents) >= 2
-  # Growing prefixes of the placeholder + answer, ending with the full text.
-  assert contents[-1] == " final answer"
-  assert all(contents[i].startswith(contents[i - 1])
-             for i in range(1, len(contents)))
-  assert all(c.startswith(" ") for c in contents)
-  # The cadence is Lark's per-card cap, not faster.
-  assert _patch_tick_ms() >= 100
-  assert ch._cardkit_streaming == set()
+  assert _patch_contents(entity) == [" Hel", " Hello world"]
 
 
-def test_patch_mode_rate_limit_finishes_the_reveal_in_one_update(monkeypatch):
+def test_live_turn_answer_backs_off_after_a_rate_limit():
   from nemo.lark.api import CardKitRateLimitError
 
-  _patch_mode(monkeypatch)
   ch = _entity_channel()
   ref, entity = _register_entity_card(ch, _work_card())
   entity.reset_mock()
-  entity.patch_element.side_effect = [
-    CardKitRateLimitError(230020, "too many updates"), None]
-  p1, p2, p3 = _stage_b_patches()
-  with p1, p2, p3, mock.patch("nemo.lark_channel.asyncio.sleep",
-                              new=_async_noop):
-    assert asyncio.run(ch.stream_turn_answer(ref, "a" * 500)) is ref
+  entity.patch_element.side_effect = CardKitRateLimitError(230020, "slow down")
+  clock = {"t": 1000.0}
+  p1, p2, p3 = _stage_c_patches()
+  with p1, p2, p3, mock.patch(
+      "nemo.lark_channel.time.monotonic", side_effect=lambda: clock["t"]):
+    async def scenario() -> None:
+      await ch.live_turn_answer(ref, "one")
+      await ch._live_answers[ref.message_id].task  # rate limited, no raise
+      clock["t"] += 0.5
+      await ch.live_turn_answer(ref, "one two")    # still backing off
+    asyncio.run(scenario())
+  assert entity.patch_element.call_count == 1
 
-  assert entity.patch_element.call_count == 2
-  assert entity.patch_element.call_args.args[1] == {"content": " " + "a" * 500}
 
-
-def test_patch_mode_failure_abandons_without_raising(monkeypatch):
-  _patch_mode(monkeypatch)
+def test_live_turn_answer_failure_stops_the_feed_without_raising():
   ch = _entity_channel()
   ref, entity = _register_entity_card(ch, _work_card())
   entity.reset_mock()
   entity.patch_element.side_effect = RuntimeError("boom")
-  p1, p2, p3 = _stage_b_patches()
+  p1, p2, p3 = _stage_c_patches()
   with p1, p2, p3:
-    assert asyncio.run(ch.stream_turn_answer(ref, "answer")) is ref
-  assert entity.set_settings.call_count == 0  # nothing to close
-  assert ch._cardkit_streaming == set()
+    async def scenario() -> None:
+      await ch.live_turn_answer(ref, "one")
+      await ch._live_answers[ref.message_id].task
+      await ch.live_turn_answer(ref, "one two")  # failed state: a no-op
+    asyncio.run(scenario())
+  assert entity.patch_element.call_count == 1
 
 
-def test_control_native_mode_still_uses_streaming_mode(monkeypatch):
-  """Without the mode switch the native typewriter path is unchanged."""
-  monkeypatch.delenv("NEMO_CARDKIT_STREAM_MODE", raising=False)
+def test_stream_turn_answer_drains_a_pending_live_patch_first():
+  """The final write must be the LAST word: a live PATCH still in flight is
+  awaited first, so a stale prefix can never land after the full text."""
   ch = _entity_channel()
   ref, entity = _register_entity_card(ch, _work_card())
   entity.reset_mock()
-  p1, p2, p3 = _stage_b_patches()
-  with p1, p2, p3, mock.patch("nemo.lark_channel.asyncio.sleep",
-                              new=_async_noop):
-    asyncio.run(ch.stream_turn_answer(ref, "answer"))
-  assert entity.set_settings.call_count == 2  # ON and OFF
-  assert entity.patch_element.call_count == 0
+  p1, p2, p3 = _stage_c_patches()
+  with p1, p2, p3:
+    async def scenario() -> None:
+      await ch.live_turn_answer(ref, "partial")
+      await ch.stream_turn_answer(ref, "partial and the rest")
+    asyncio.run(scenario())
+  assert _patch_contents(entity)[-1] == " partial and the rest"
+  assert ch._live_answers == {}
 
 
-def test_control_without_the_placeholder_prefix_the_update_is_not_an_extension():
-  """Lark types only a prefix EXTENSION ("当新旧文本前缀不同时，全量文本将直接
-  上屏输出"). The answer element starts as a single space; sending the bare
-  text would be a full replacement rendered instantly. This control keeps
-  the "streamed content starts with the placeholder" pin meaningful."""
+def test_stop_turn_answer_stream_cancels_the_live_reveal():
+  ch = _entity_channel()
+  ref, entity = _register_entity_card(ch, _work_card())
+  entity.reset_mock()
+  p1, p2, p3 = _stage_c_patches()
+  with p1, p2, p3, mock.patch("nemo.lark_channel.time.monotonic",
+                              return_value=1000.0):
+    async def scenario() -> None:
+      async def _blocked_worker(state) -> None:
+        await asyncio.Event().wait()
+      with mock.patch.object(ch, "_flush_live_answer", new=_blocked_worker):
+        await ch.live_turn_answer(ref, "typing")
+        state = ch._live_answers[ref.message_id]
+        assert state.task is not None and not state.task.done()
+        await ch.stop_turn_answer_stream(ref)
+        with pytest.raises(asyncio.CancelledError):
+          await state.task
+    asyncio.run(scenario())
+  assert entity.method_calls == []  # no platform stream to close
+  assert ch._live_answers == {}
+
+
+def test_stop_turn_answer_stream_is_a_noop_without_a_live_answer():
+  ch = _entity_channel()
+  ref, entity = _register_entity_card(ch, _work_card())
+  entity.reset_mock()
+  asyncio.run(ch.stop_turn_answer_stream(ref))
+  assert entity.method_calls == []
+
+
+def test_a_working_card_refresh_keeps_the_live_answer_visible():
+  """A structural refresh (here: an answered question appears) re-renders the
+  whole card with a BLANK answer element; the live text must survive it (it
+  is injected into both diff sides), or the user watches the answer disappear
+  mid-generation and come back at Done."""
+  from nemo.channel import AnsweredQuestion
+
+  ch = _entity_channel()
+  ref, entity = _register_entity_card(ch, _work_card())
+  entity.reset_mock()
+  incoming = build_entity_working_card(answered_questions=[
+    AnsweredQuestion(header="Q", question="pick one", answer="A")])
+  p1, p2, p3 = _stage_c_patches()
+  with p1, p2, p3, mock.patch("nemo.lark_channel.time.monotonic",
+                              return_value=1000.0):
+    async def scenario() -> None:
+      await ch.live_turn_answer(ref, "half an ans")
+      await ch._live_answers[ref.message_id].task
+      await ch.update_turn_card(ref, incoming)
+    asyncio.run(scenario())
+  assert entity.update_whole.call_count == 1
+  put = entity.update_whole.call_args.args[0]
+  assert _answer_element(put)["content"] == " half an ans"
+
+
+def test_control_without_injection_a_refresh_wipes_the_answer():
+  """Permanent control: with the injection disabled, the SAME whole PUT
+  carries the blank placeholder — the wipe this pins."""
+  from nemo.channel import AnsweredQuestion
+
+  ch = _entity_channel()
+  ref, entity = _register_entity_card(ch, _work_card())
+  entity.reset_mock()
+  incoming = build_entity_working_card(answered_questions=[
+    AnsweredQuestion(header="Q", question="pick one", answer="A")])
+  p1, p2, p3 = _stage_c_patches()
+  with p1, p2, p3, mock.patch("nemo.lark_channel.time.monotonic",
+                              return_value=1000.0), \
+       mock.patch("nemo.lark_channel._entity_set_answer",
+                  side_effect=lambda card, content: False):
+    async def scenario() -> None:
+      await ch.live_turn_answer(ref, "half an ans")
+      await ch._live_answers[ref.message_id].task
+      await ch.update_turn_card(ref, incoming)
+    asyncio.run(scenario())
+  assert entity.update_whole.call_count == 1
+  wiped = entity.update_whole.call_args.args[0]
+  assert _answer_element(wiped)["content"] == " "
+
+
+def test_control_without_the_placeholder_prefix_content_is_not_an_extension():
+  """The answer element starts as a single space (Lark rejects empty markdown
+  content), so every write keeps that leading space — including the Done-time
+  full write. This pins the shape both paths share."""
   placeholder = _answer_element(_work_card())["content"]
   assert placeholder == " "
   assert not "final answer".startswith(placeholder)
@@ -1864,10 +1863,10 @@ def test_stream_turn_answer_is_a_noop_for_a_legacy_ref():
   with mock.patch("nemo.lark_channel.preflight.cardkit_stream_enabled",
                   return_value=True):
     assert asyncio.run(ch.stream_turn_answer(ref, "text")) is ref
-  assert ch._cardkit_streaming == set()
+  assert ch._live_answers == {}
 
 
-def test_stream_turn_answer_respects_the_stage_b_switch():
+def test_stream_turn_answer_respects_the_stage_c_switch():
   ch = _entity_channel()
   ref, entity = _register_entity_card(ch, _work_card())
   entity.reset_mock()
@@ -1877,173 +1876,53 @@ def test_stream_turn_answer_respects_the_stage_b_switch():
   assert entity.method_calls == []
 
 
-def test_stream_turn_answer_turns_streaming_off_when_the_update_fails():
-  """A failed content update must never leave streaming ON — the Done PUT
-  follows, and an open stream is exactly the state invariant 4 forbids."""
-  ch = _entity_channel()
-  ref, entity = _register_entity_card(ch, _work_card())
-  entity.reset_mock()
-  entity.update_content.side_effect = RuntimeError("boom")
-  p1, p2, p3 = _stage_b_patches()
-  with p1, p2, p3:
-    asyncio.run(ch.stream_turn_answer(ref, "text"))  # must not raise
-
-  assert [c[0] for c in entity.method_calls] == [
-    "set_settings", "update_content", "set_settings"]
-  assert entity.method_calls[-1].args == (
-    {"config": {"streaming_mode": False}},)
-  assert ch._cardkit_streaming == set()
-
-
-def test_stop_turn_answer_stream_closes_an_open_stream():
-  ch = _entity_channel()
-  ref, entity = _register_entity_card(ch, _work_card())
-  ch._cardkit_streaming.add("card_1")
-  entity.reset_mock()
-  asyncio.run(ch.stop_turn_answer_stream(ref))
-
-  assert entity.method_calls == [
-    mock.call.set_settings({"config": {"streaming_mode": False}})]
-  assert ch._cardkit_streaming == set()
-
-
-def test_stop_turn_answer_stream_is_a_noop_without_an_open_stream():
-  ch = _entity_channel()
-  ref, entity = _register_entity_card(ch, _work_card())
-  entity.reset_mock()
-  asyncio.run(ch.stop_turn_answer_stream(ref))
-  assert entity.method_calls == []
-
-
-def test_a_whole_put_clears_the_stream_marker():
-  """Q1: the platform resets streaming on a whole PUT; the local marker must
-  not keep claiming the stream is open afterwards."""
-  ch = _entity_channel()
-  ref, entity = _register_entity_card(ch, _work_card())
-  ch._cardkit_streaming.add("card_1")
-  p1, p2, p3 = _stage_b_patches()
-  with p1, p2, p3:
-    asyncio.run(ch.update_turn_card(
-      ref, build_turn_card("done", body="answer"), force=True))
-  assert entity.update_whole.called
-  assert ch._cardkit_streaming == set()
-
-
-def test_control_content_update_before_enabling_streaming_is_rejected():
-  """Enforces Lark's real rule (300309 without streaming_mode ON) so the
-  order above is demonstrably load-bearing, not stylistic."""
-  from nemo.lark.api import CardKitError
-
-  class _RuleEntity:
-    card_id = "card_rule"
-
-    def __init__(self) -> None:
-      self.streaming = False
-      self.text = ""
-
-    def set_settings(self, settings: dict) -> None:
-      self.streaming = bool(settings["config"]["streaming_mode"])
-
-    def update_content(self, _element_id: str, text: str) -> None:
-      if not self.streaming:
-        raise CardKitError(300309, "streaming mode not enabled")
-      self.text = text
-
-  entity = _RuleEntity()
-  with pytest.raises(CardKitError):
-    entity.update_content("answer", "hello")
-  entity.set_settings({"config": {"streaming_mode": True}})
-  entity.update_content("answer", "hello")
-  assert entity.text == "hello"
-
-
-# --- Stage B: failures that must NOT replace the card ----------------------
-
-def test_update_turn_card_a_lark_token_error_refreshes_and_retries():
-  """Lark reports an expired token as a JSON-body business code
-  (99991663), not an HTTP 401 — the entity transport must classify it as an
-  auth problem and retry, never as entity damage (which would replace a
-  perfectly good card)."""
-  from nemo.lark import api as lark_api_mod
-
-  ch = _entity_channel()
-  ref, entity = _register_entity_card(ch, _work_card())
-  entity.patch_element.side_effect = [
-    lark_api_mod.CardKitAuthError(99991663, "token expired"), None]
-  with mock.patch("nemo.lark_channel.preflight.cardkit_ready",
-                  return_value=True), \
-       mock.patch("nemo.lark_channel.lark_auth.get_token", return_value="t"), \
-       mock.patch("nemo.lark_channel.lark_auth.invalidate") as invalidate:
-    result = asyncio.run(
-      ch.update_turn_card(ref, _work_card(current_tool="Read")))
-
-  assert result == ref
-  invalidate.assert_called_once()
-  entity.refresh_token.assert_called_once_with("t")
-  assert entity.patch_element.call_count == 2
-
-
 def test_stream_turn_answer_retries_after_a_lark_token_error():
   from nemo.lark import api as lark_api_mod
 
   ch = _entity_channel()
   ref, entity = _register_entity_card(ch, _work_card())
   entity.reset_mock()
-  entity.set_settings.side_effect = [
-    lark_api_mod.CardKitAuthError(99991668, "token expired"), None, None]
-  p1, p2, p3 = _stage_b_patches()
+  entity.patch_element.side_effect = [
+    lark_api_mod.CardKitAuthError(99991668, "token expired"), None]
+  p1, p2, p3 = _stage_c_patches()
   with p1, p2, p3, \
-       mock.patch("nemo.lark_channel.lark_auth.invalidate") as invalidate, \
-       mock.patch("nemo.lark_channel.asyncio.sleep", new=_async_noop):
+       mock.patch("nemo.lark_channel.lark_auth.invalidate") as invalidate:
     out = asyncio.run(ch.stream_turn_answer(ref, "text"))
 
   assert out is ref
   invalidate.assert_called_once()
   assert entity.refresh_token.call_count == 1
-  # The retried ON succeeded, so the reveal ran: one prefix extension of
-  # the blank placeholder.
-  contents = [c.args[1] for c in entity.method_calls
-              if c[0] == "update_content"]
-  assert contents == [" text"]
-  # The failed attempt and the retry both turn streaming ON; the successful
-  # retry then closes it, before the caller's Done PUT.
-  settings = [c.args[0]["config"] for c in entity.method_calls
-              if c[0] == "set_settings"]
-  assert [cfg["streaming_mode"] for cfg in settings] == [True, True, False]
-  assert ch._cardkit_streaming == set()
+  assert entity.patch_element.call_count == 2
+  assert entity.patch_element.call_args.args[1] == {"content": " text"}
 
 
 def test_stream_turn_answer_gives_up_on_an_edge_403_without_refreshing():
   """An edge/WAF 403 has no X-Request-Id and is transient: it says nothing
-  about the token, so the budget must not be spent on a refresh — the
-  animation is dropped and Done lands on the same card."""
+  about the token, so no refresh is spent — Done still lands on the card."""
   ch = _entity_channel()
   ref, entity = _register_entity_card(ch, _work_card())
   entity.reset_mock()
-  entity.update_content.side_effect = _make_edge_403()
-  p1, p2, p3 = _stage_b_patches()
+  entity.patch_element.side_effect = _make_edge_403()
+  p1, p2, p3 = _stage_c_patches()
   with p1, p2, p3, \
        mock.patch("nemo.lark_channel.lark_auth.invalidate") as invalidate:
     assert asyncio.run(ch.stream_turn_answer(ref, "text")) == ref
 
   invalidate.assert_not_called()
   entity.refresh_token.assert_not_called()
-  assert entity.update_content.call_count == 1
-  assert entity.method_calls[-1].args == (
-    {"config": {"streaming_mode": False}},)
-  assert ch._cardkit_streaming == set()
+  assert entity.patch_element.call_count == 1
 
 
 def test_stream_turn_answer_skips_an_answer_over_the_element_cap():
   """Lark caps element content at 100000 chars; an over-cap update is a
-  business error, so the stream must not even try (the Done path already
+  business error, so the reveal must not even try (the Done path already
   has a file fallback for huge bodies)."""
   from nemo.lark_channel import _MAX_STREAM_TEXT_CHARS
 
   ch = _entity_channel()
   ref, entity = _register_entity_card(ch, _work_card())
   entity.reset_mock()
-  p1, p2, p3 = _stage_b_patches()
+  p1, p2, p3 = _stage_c_patches()
   with p1, p2, p3:
     out = asyncio.run(
       ch.stream_turn_answer(ref, "x" * (_MAX_STREAM_TEXT_CHARS + 1)))
@@ -2055,24 +1934,20 @@ def test_stream_turn_answer_skips_an_answer_over_the_element_cap():
 def test_stream_turn_answer_is_a_noop_for_an_entity_unknown_to_this_process():
   ch = _entity_channel()
   ref = CardRef(message_id="om_gone", card_id="card_gone")
-  p1, p2, p3 = _stage_b_patches()
+  p1, p2, p3 = _stage_c_patches()
   with p1, p2, p3:
     out = asyncio.run(ch.stream_turn_answer(ref, "text"))
   assert out is ref  # logged, not raised; the Done PUT replaces it
 
 
-def test_a_streaming_off_failure_still_puts_done_on_the_same_card():
-  """300309 says the STREAMING setting was off — the entity itself is
-  healthy. Stage B gives up on the animation, and the Done PUT must land
-  on the SAME card (no replacement, no duplicate message)."""
-  from nemo.lark import api as lark_api_mod
-
+def test_a_failed_live_write_still_puts_done_on_the_same_card():
+  """A live-reveal PATCH is best-effort: the Done PUT is the delivery
+  guarantee, and it must land on the SAME card (no replacement)."""
   ch = _entity_channel()
   ref, entity = _register_entity_card(ch, _work_card())
   entity.reset_mock()
-  entity.update_content.side_effect = lark_api_mod.CardKitStreamingOffError(
-    300309, "streaming mode not enabled")
-  p1, p2, p3 = _stage_b_patches()
+  entity.patch_element.side_effect = RuntimeError("boom")
+  p1, p2, p3 = _stage_c_patches()
   with p1, p2, p3:
     assert asyncio.run(ch.stream_turn_answer(ref, "answer")) == ref
 
@@ -2084,7 +1959,7 @@ def test_a_streaming_off_failure_still_puts_done_on_the_same_card():
   assert result == ref
   create.assert_not_called()
   entity.update_whole.assert_called_once_with(done)
-  assert ch._cardkit_streaming == set()
+
 
 
 def test_control_a_generic_business_error_on_the_done_put_replaces_the_card():

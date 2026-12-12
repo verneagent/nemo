@@ -11,7 +11,7 @@ import pytest
 CLAUDE_TURN_PATH = Path(__file__).resolve().parents[1] / "nemo" / "claude_turn.py"
 
 from nemo.turn import (
-  ProgressEvent, AnswerEvent,
+  AnswerDeltaEvent, ProgressEvent, AnswerEvent,
   TaskStartedEvent, TaskDoneEvent, DoneEvent, ErrorEvent,
   RateLimitNoticeEvent, CompactNoticeEvent, TurnEvent,
   canonical_usage,
@@ -158,6 +158,15 @@ class FakeTaskProgressMessage:
   description: str = ""
 
 
+@dataclass
+class FakeStreamEvent:
+  """SDK partial-message event (Claude with include_partial_messages)."""
+  event: dict
+  uuid: str = ""
+  session_id: str = ""
+  parent_tool_use_id: str | None = None
+
+
 # ---------------------------------------------------------------------------
 # Helper: mock client
 # ---------------------------------------------------------------------------
@@ -216,6 +225,7 @@ def _sdk_modules():
   return {
     "claude_agent_sdk": mock.MagicMock(
       AssistantMessage=FakeAssistantMessage,
+      StreamEvent=FakeStreamEvent,
       TextBlock=FakeTextBlock,
       ThinkingBlock=FakeThinkingBlock,
       ToolUseBlock=FakeToolUseBlock,
@@ -248,6 +258,53 @@ def test_text_only_turn():
   asyncio.run(_run())
   assert any(isinstance(e, AnswerEvent) and e.text == "Hello world" for e in events)
   assert any(isinstance(e, DoneEvent) for e in events)
+
+
+def test_a_text_delta_stream_is_forwarded_as_answer_deltas():
+  """Stage C: only the user-visible answer text is forwarded, and only while
+  it is actually arriving. Thinking / tool-input deltas are dropped; the
+  completed AssistantMessage still carries the authoritative answer."""
+  messages = [
+    FakeStreamEvent(event={"type": "content_block_start", "index": 0}),
+    FakeStreamEvent(event={"type": "content_block_delta", "index": 0,
+                           "delta": {"type": "thinking_delta",
+                                     "thinking": "hmm"}}),
+    FakeStreamEvent(event={"type": "content_block_delta", "index": 0,
+                           "delta": {"type": "text_delta", "text": "Hel"}}),
+    FakeStreamEvent(event={"type": "content_block_delta", "index": 0,
+                           "delta": {"type": "text_delta", "text": "lo"}}),
+    FakeStreamEvent(event={"type": "content_block_stop", "index": 0}),
+    FakeAssistantMessage(content=[FakeTextBlock(text="Hello")]),
+    FakeResultMessage(),
+  ]
+  events = []
+  async def _run():
+    with mock.patch.dict("sys.modules", _sdk_modules()):
+      client = FakeClient(messages)
+      await run_turn(client, "say hello", events.append)
+  asyncio.run(_run())
+  deltas = [e.delta for e in events if isinstance(e, AnswerDeltaEvent)]
+  assert deltas == ["Hel", "lo"]
+  # The complete message is still the answer (deltas never replace it).
+  assert [e.text for e in events if isinstance(e, AnswerEvent)] == ["Hello"]
+
+
+def test_control_without_stream_events_the_answer_still_arrives_whole():
+  """A gateway/adapter that ignores partial messages emits no StreamEvent;
+  the turn is unchanged — one complete AnswerEvent and no deltas."""
+  messages = [
+    FakeAssistantMessage(content=[FakeTextBlock(text="complete answer")]),
+    FakeResultMessage(),
+  ]
+  events = []
+  async def _run():
+    with mock.patch.dict("sys.modules", _sdk_modules()):
+      client = FakeClient(messages)
+      await run_turn(client, "q", events.append)
+  asyncio.run(_run())
+  assert [e for e in events if isinstance(e, AnswerDeltaEvent)] == []
+  assert [e.text for e in events if isinstance(e, AnswerEvent)] == [
+    "complete answer"]
 
 
 def test_tool_use_turn():

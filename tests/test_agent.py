@@ -38,7 +38,7 @@ from nemo.agent import (
   MAX_IDLE_AUTO_TURNS,
   main_loop,
 )
-from nemo.channel import CardRef, IncomingMessage
+from nemo.channel import CardRef, Channel, IncomingMessage
 from nemo.turn import (
   AnswerEvent, BackgroundTaskDoneEvent, BackgroundTurnDoneEvent,
   CompactNoticeEvent, CompactStartedEvent, DoneEvent,
@@ -71,7 +71,7 @@ class _FakeDB:
   def clear_working(self, _session_id):
     pass
 
-  def set_working(self, _session_id, _card_id):
+  def set_working(self, _session_id, _message_id, card_id=None):
     pass
 
   def get_session(self, _session_id):
@@ -154,6 +154,23 @@ class _FakeChannel:
   async def stop_turn_answer_stream(self, _ref):
     return None
 
+  # Stage C contract (Channel default): a legacy fake renders the answer
+  # once, when it is final. Without this the AnswerEvent branch raises
+  # AttributeError and the turn dies before the Done card.
+  async def live_turn_answer(self, _ref, _text):
+    return None
+
+  # The remaining Channel defaults the agent loop may reach. Present so the
+  # conformance test below stays honest; none of them are exercised here.
+  def supports_threads(self):
+    return False
+
+  async def send_card_in_thread(self, *_args, **_kwargs):
+    return "om_thread"
+
+  async def update_workspace_tag(self, _project_dir):
+    return None
+
   async def send_text(self, _chat_id, _text):
     return "om_text"
 
@@ -219,6 +236,37 @@ class _QueuedChannel(_FakeChannel):
     if self._messages:
       return self._messages.pop(0)
     return None
+
+
+def _missing_channel_defaults(cls: type) -> list[str]:
+  """Every non-abstract Channel member this duck-typed fake does not have.
+
+  A real Channel subclass inherits each new default for free; a fake that
+  merely mimics the surface does not. Stage C added
+  ``Channel.live_turn_answer`` and ``_FakeChannel`` lacked it, so the
+  AnswerEvent branch raised AttributeError mid-turn and the Done card never
+  landed — every main-loop test using the fake failed as if it hung.
+  """
+  missing = []
+  for name, value in vars(Channel).items():
+    if name.startswith("_") or name in ("turn_ctx",):
+      continue
+    if name in Channel.__abstractmethods__:
+      continue
+    if isinstance(value, property) or callable(value):
+      if not hasattr(cls, name):
+        missing.append(name)
+  return missing
+
+
+def test_the_agent_channel_double_covers_every_channel_default():
+  assert _missing_channel_defaults(_FakeChannel) == []
+
+
+def test_control_the_channel_double_check_catches_a_missing_default(
+    monkeypatch):
+  monkeypatch.delattr(_FakeChannel, "live_turn_answer")
+  assert "live_turn_answer" in _missing_channel_defaults(_FakeChannel)
 
 
 class _FakeAgent:

@@ -224,16 +224,29 @@ class Channel(ABC):
       message_id = await self.update_progress_card(ref.message_id, card)
     return CardRef(message_id=message_id)
 
-  async def stream_turn_answer(self, ref: CardRef, text: str) -> CardRef:
-    """Type the final answer onto the turn card before the Done PUT.
+  async def live_turn_answer(self, ref: CardRef, text: str) -> None:
+    """Show the answer as it is actually being produced (Stage C).
 
-    Stage B (CARDKIT_PLAN.md §4): only an entity card can animate — the
-    platform types out the delta of an element content update while
-    ``streaming_mode`` is on. The default is a no-op (legacy cards simply
-    show the Done body), and the entity implementation must ALWAYS leave
-    streaming off: a card interaction, the Done PUT and anything the
-    platform does with an open stream assume the closed state (§3.3
-    invariant 4).
+    ``text`` is the accumulated answer text so far, fed from real model
+    deltas (``AnswerDeltaEvent``). It is NOT a cue to pace anything: an
+    implementation may coalesce updates, but it must never sleep to stretch
+    the reveal, and it must never invent text that has not arrived. A
+    channel whose card cannot grow in place simply returns.
+
+    Never raises: the answer is still delivered by the Done card, so a
+    failed live update must not fail the turn.
+    """
+    return None
+
+  async def stream_turn_answer(self, ref: CardRef, text: str) -> CardRef:
+    """Write the complete answer onto the turn card before the Done PUT.
+
+    Called once per turn with the final answer. On an entity card this puts
+    the text on the card immediately (Done follows and renders the same
+    body); on a legacy card it is a no-op. It must not delay the Done card:
+    with Stage C the text was already revealed live, and without a token
+    stream the answer arrived complete — in both cases there is nothing to
+    wait for.
     """
     return ref
 

@@ -34,8 +34,8 @@ from .db import Database, is_truncated_text
 from .lark_channel import LarkChannel
 from .types import JsonObject
 from .turn import (
-  AnswerEvent, BackgroundTaskDoneEvent, BackgroundTurnDoneEvent,
-  CompactNoticeEvent, CompactStartedEvent, DoneEvent,
+  AnswerDeltaEvent, AnswerEvent, BackgroundTaskDoneEvent,
+  BackgroundTurnDoneEvent, CompactNoticeEvent, CompactStartedEvent, DoneEvent,
   ProgressEvent, RateLimitNoticeEvent, StaleLeakNoticeEvent, TaskDoneEvent,
   TaskStartedEvent,
 )
@@ -3803,6 +3803,14 @@ async def main_loop(
       _turn_card_segments: list[_TurnCardSegment] = []
       _turn_active_start = 0
       _turn_steps: list[cards.ThinkingStep] = []
+      # Stage C live reveal: the answer text that has ACTUALLY arrived this
+      # turn, plus the send watermark/throttle. Deltas are accumulated here
+      # and forwarded at most ~8 times per second — the channel coalesces
+      # further. Nothing is ever paced or padded: no deltas → no reveal, and
+      # the answer lands whole with Done (exactly as it arrived).
+      _turn_live_answer = ""
+      _turn_live_sent = 0
+      _turn_live_at = 0.0
       _turn_start = time.time()
       _turn_current_tool = ""
       _turn_interrupt_phase: str | None = None
@@ -4086,6 +4094,7 @@ async def main_loop(
         nonlocal _turn_card_id, _sdk_session_id, _turn_current_tool
         nonlocal _turn_rate_limit_notice, _turn_compact_notice
         nonlocal _turn_status_notice, _turn_saw_tool
+        nonlocal _turn_live_answer, _turn_live_sent, _turn_live_at
 
         if isinstance(event, ProgressEvent):
           _turn_steps.append(cards.ThinkingStep(event.kind, event.summary))
@@ -4121,8 +4130,35 @@ async def main_loop(
           # must SAY it is final, or a stopped watch reads as a live one.
           _finish_monitor_card(event.task_id, event.status)
 
+        elif isinstance(event, AnswerDeltaEvent):
+          # Stage C: the model is producing the answer RIGHT NOW. Show that
+          # text as it arrives — no pacing, no padding, and no wait: the
+          # channel coalesces to Lark's per-card update cap, and a turn
+          # without a card (text-only reply) has nothing to grow. Without
+          # deltas (any other adapter) this never fires and the answer lands
+          # whole with Done, exactly as it arrived.
+          _turn_live_answer += event.delta
+          if _turn_card_ref is not None:
+            now = time.monotonic()
+            if (now - _turn_live_at >= 0.12
+                or len(_turn_live_answer) - _turn_live_sent >= 40):
+              _turn_live_sent = len(_turn_live_answer)
+              _turn_live_at = now
+              _await_channel(channel.live_turn_answer(
+                _turn_card_ref, _turn_live_answer))
+
         elif isinstance(event, AnswerEvent):
           _turn_steps.append(cards.ThinkingStep("answer", event.text))
+          # The completed message is authoritative: reset the live buffer to
+          # its full text (the earlier deltas were pieces of it) and show it
+          # once. A turn with narration before a tool call replaces the
+          # narration with the newest complete message this way.
+          _turn_live_answer = event.text
+          _turn_live_sent = len(_turn_live_answer)
+          _turn_live_at = time.monotonic()
+          if _turn_card_ref is not None:
+            _await_channel(channel.live_turn_answer(
+              _turn_card_ref, _turn_live_answer))
           # Don't create card for text-only responses — let them go as
           # plain text messages. Only update if card already exists.
           _update_working()
@@ -4235,12 +4271,13 @@ async def main_loop(
           # body, but keeping answer steps here preserves the working-phase
           # grouping inside the collapsible Thinking panel.
           thinking = list(_turn_steps[_turn_active_start:])
-          # Stage B (CARDKIT_PLAN.md §4): type the final answer onto the
-          # entity card before the Done PUT replaces it. A legacy card (and
-          # any channel without the entity transport) is a no-op, so the
-          # agent stays channel-agnostic. The channel closes streaming and
-          # pauses briefly before returning, so the Done PUT below does not
-          # land in the same client frame as the stream close.
+          # Stage C (CARDKIT_PLAN.md): put the COMPLETE answer on the entity
+          # card right before the Done PUT. With a real token stream the user
+          # has already watched it grow (live_turn_answer); without one this
+          # is where the answer first appears — in one step, because that is
+          # how it arrived. No artificial pacing either way: the channel
+          # returns immediately. A legacy card (and any channel without the
+          # entity transport) is a no-op, so the agent stays channel-agnostic.
           if _turn_card_ref is not None and final_text:
             _adopt_turn_card(_await_channel(
               channel.stream_turn_answer(_turn_card_ref, final_text)))

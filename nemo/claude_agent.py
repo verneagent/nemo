@@ -2010,6 +2010,12 @@ class ClaudeCodingAgent(CodingAgent):
       # a tool result (large file read, heavy bash output) lands in one chunk.
       # Raise to 16 MB so the reader doesn't kill the turn with a decode error.
       max_buffer_size=16 * 1024 * 1024,
+      # Stage C (CARDKIT_PLAN.md): forward the model's token stream so the
+      # answer can be shown as it is ACTUALLY produced (AnswerDeltaEvent →
+      # channel.live_turn_answer). This adds no latency: the host consumes
+      # the same stream it already reads, and a gateway that ignores the
+      # flag just yields no StreamEvents — the answer then lands in one step.
+      include_partial_messages=True,
     )
     if resume:
       opts["resume"] = resume
