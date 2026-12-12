@@ -110,6 +110,32 @@ Lark-connected coding agent daemon. Repo focus:
   `test_the_elapsed_timer_never_costs_a_whole_put`,
   `test_the_entity_card_renders_the_native_thinking_panel_collapsed` and
   the permanent control `test_control_a_header_change_would_rebuild_the_card`.
+- **The elapsed clock ticks on a fixed cadence, and only the status
+  element.** The ⏱ line used to be repainted only when the turn emitted an
+  event, so a silent stretch (a long tool call, a slow first token) froze
+  the number and the next event LEAPT it 2–3 s forward — read by the user
+  as "the timer runs fast" although every value was a true second count
+  (2026-12-12, oc_623b670a…: six Done cards matched real turn durations
+  within ~1 s). `_run_elapsed_clock` (agent, `CARDKIT_CLOCK_INTERVAL` =
+  1.0 s, `NEMO_CARDKIT_CLOCK_INTERVAL`) calls
+  `Channel.tick_entity_clock`, whose only write is a `patch_element` of
+  the status element — never a plan, a whole PUT or a replacement, so it
+  cannot reset the tapped-open panel or resurrect a finished card. It is
+  armed only when `cardkit_entity_ready` is true (the legacy card's ⏱ is
+  in its header, so that transport has nothing element-shaped to tick —
+  the default returns False), and the time can never move INTO the header
+  for the reason above: CardKit has no header-only update endpoint (its
+  read endpoints for cards/elements are 404, and a header change is a
+  whole PUT). Disarming is structural, not remembered: the channel marks
+  a card finished when it serves a `force=True` write (the final-card
+  marker) or replaces it after a degradation, and refuses later ticks —
+  pinned by `test_the_elapsed_clock_patches_only_the_status_element`,
+  `test_the_clock_skips_a_status_it_already_painted`,
+  `test_the_clock_ends_when_the_turn_card_is_final`,
+  `test_the_clock_ignores_a_legacy_card`, the agent-side
+  `test_the_elapsed_clock_ticks_through_a_silent_turn` and the permanent
+  controls `test_control_without_the_finished_marker_a_late_tick_repaints_the_card`
+  + `test_control_without_the_clock_a_silent_turn_produces_no_repaint`.
 - Card V2 rich blocks come from the model's reply: `cards.rich_elements()`
   turns a ```` ```chart ```` fence (VChart spec) into a native `chart`
   component, ```` ```panel <colour> ```` into an `interactive_container`
