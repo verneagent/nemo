@@ -772,6 +772,16 @@ class CardKitStreamingOffError(CardKitError):
   """
 
 
+class CardKitRateLimitError(CardKitError):
+  """230020 — the per-card update frequency limit was hit.
+
+  An op-level condition, like auth: the entity is healthy and the request
+  was simply refused. The patch-driven typewriter issues many updates per
+  second, so this must NOT degrade the entity (degradation replaces the
+  card mid-answer); the caller backs off and retries.
+  """
+
+
 def _cardkit_error(code: object, msg: str) -> CardKitError:
   if code in (99991663, 99991668):
     return CardKitAuthError(99991663, msg)
@@ -785,6 +795,8 @@ def _cardkit_error(code: object, msg: str) -> CardKitError:
     return CardKitUuidConflictError(200770, msg)
   if code == 300309:
     return CardKitStreamingOffError(300309, msg)
+  if code == 230020:
+    return CardKitRateLimitError(230020, msg)
   return CardKitError(code if isinstance(code, int) else -1, msg)
 
 

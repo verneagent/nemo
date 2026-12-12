@@ -100,6 +100,38 @@ def _stream_reveal_seconds(chars: int, step: int,
   return chars * freq / step / 1000.0
 
 
+def _stream_mode() -> str:
+  """How the answer is revealed: ``native`` or ``patch``.
+
+  ``native`` uses CardKit's ``streaming_mode`` typewriter. It is the smooth
+  one, but on the current client exiting streaming repaints the WHOLE card
+  white for one frame in dark mode — measured with a screen recording
+  (2026-12-12): the flash lands exactly when streaming_mode flips off, not
+  when the Done PUT arrives, and a card that never streams never flashes.
+  ``patch`` therefore never opens a stream: it grows the answer element
+  through attribute PATCHes, which re-render only that element. It is a
+  coarser reveal (one update per ``NEMO_CARDKIT_PATCH_MS``, rate-limited
+  by Lark to 10 updates/s per card) but changes no card config, so there
+  is nothing for the client to re-theme.
+  """
+  raw = os.environ.get("NEMO_CARDKIT_STREAM_MODE", "native").strip().lower()
+  if raw not in ("native", "patch"):
+    log.warning("answer stream: unknown NEMO_CARDKIT_STREAM_MODE=%r — "
+                "using native", raw)
+    return "native"
+  return raw
+
+
+def _patch_tick_ms() -> int:
+  """Cadence of the patch-driven reveal (never below 100ms = Lark's cap)."""
+  try:
+    value = int(os.environ.get("NEMO_CARDKIT_PATCH_MS", "120"))
+  except ValueError:
+    log.warning("answer stream: bad NEMO_CARDKIT_PATCH_MS — using 120")
+    return 120
+  return max(100, value)
+
+
 def _stream_settle_seconds() -> float:
   """Pause between closing the stream and the caller's Done PUT.
 
@@ -992,7 +1024,14 @@ class LarkChannel(Channel):
     (``_stream_settle_seconds``) before the caller's Done PUT — closing
     and replacing in the same frame repainted the bubble twice, which read
     as a white flash in dark mode.
+
+    ``NEMO_CARDKIT_STREAM_MODE=patch`` takes the other branch: no stream is
+    ever opened (see ``_stream_mode``), because exiting streaming is what
+    flashes the card.
     """
+    if _stream_mode() == "patch":
+      await self._cardkit_patch_answer(entity, text)
+      return
     freq = _stream_print_ms()
     step = _stream_print_step(len(text), freq)
     content = " " + text
@@ -1024,6 +1063,61 @@ class LarkChannel(Channel):
     if settle > 0:
       log.info("answer stream: settled %.1fs before the Done PUT", settle)
       await asyncio.sleep(settle)
+
+  async def _cardkit_patch_answer(self, entity: CardEntity, text: str) -> None:
+    """Grow the answer element with attribute PATCHes — no streaming mode.
+
+    The reveal is the same idea as the native typewriter (keep the text a
+    growing PREFIX so the element only ever extends), but every step is an
+    element-attribute update: it needs no ``streaming_mode``, so Lark never
+    has to transition the card out of streaming and the client never
+    re-themes it. One update per ``_patch_tick_ms``, capped by Lark's
+    10-updates/s per-card limit.
+
+    Errors are handled here, not by the caller: a frequency limit backs off
+    and retries the same step (230020 does not degrade the entity), and any
+    other failure abandons the animation with the Done PUT still to come.
+    """
+    total = len(text)
+    if total <= 0:
+      return
+    tick_ms = _patch_tick_ms()
+    ticks = max(1, round(_STREAM_TARGET_SECONDS * 1000 / tick_ms))
+    step = max(1, -(-total // ticks))
+    log.info("answer stream (patch mode): %d chars, %d per step, one step "
+             "every %dms", total, step, tick_ms)
+    shown = 0
+    while shown < total:
+      shown = min(total, shown + step)
+      started = time.monotonic()
+      try:
+        entity.patch_element(ANSWER_ELEMENT_ID,
+                             {"content": " " + text[:shown]})
+      except lark_api.CardKitRateLimitError as e:
+        # The card is healthy; the platform just wants a quieter stream.
+        # Finish the reveal in ONE final update instead of hammering on.
+        log.warning("answer stream (patch mode): rate limited (%s) — "
+                    "sending the rest in one update", e)
+        self._patch_answer_final(entity, text)
+        return
+      except Exception as e:  # noqa: BLE001 - Stage B must never fail a turn
+        log.warning("answer stream (patch mode) failed at %d/%d chars "
+                    "(%s: %s) — Done still follows",
+                    shown, total, type(e).__name__, e)
+        return
+      if shown >= total:
+        return
+      wait = tick_ms / 1000 - (time.monotonic() - started)
+      if wait > 0:
+        await asyncio.sleep(wait)
+
+  def _patch_answer_final(self, entity: CardEntity, text: str) -> None:
+    """Best-effort last write of the full answer after a rate limit."""
+    try:
+      entity.patch_element(ANSWER_ELEMENT_ID, {"content": " " + text})
+    except Exception as e:  # noqa: BLE001 - Done renders it anyway
+      log.warning("answer stream (patch mode): final write failed "
+                  "(%s: %s) — Done still follows", type(e).__name__, e)
 
   async def stop_turn_answer_stream(self, ref: CardRef | None) -> None:
     """Close an active answer stream on a card interaction (§3.3 invariant 4).

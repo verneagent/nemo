@@ -1763,6 +1763,90 @@ def test_control_without_the_settle_pause_close_and_done_share_a_frame(
     {"config": {"streaming_mode": False}},)
 
 
+# --- Stage B: patch-driven reveal (no streaming_mode) ----------------------
+#
+# Exiting streaming_mode repaints the whole card white for one frame in dark
+# mode (measured 2026-12-12), and a card that never streams never flashes.
+# Patch mode grows the answer element through attribute updates instead.
+
+def _patch_mode(monkeypatch):
+  monkeypatch.setenv("NEMO_CARDKIT_STREAM_MODE", "patch")
+
+
+def test_patch_mode_grows_the_answer_without_ever_streaming(monkeypatch):
+  from nemo.lark_channel import _patch_tick_ms
+
+  _patch_mode(monkeypatch)
+  ch = _entity_channel()
+  ref, entity = _register_entity_card(ch, _work_card())
+  entity.reset_mock()
+  p1, p2, p3 = _stage_b_patches()
+  with p1, p2, p3, mock.patch("nemo.lark_channel.asyncio.sleep",
+                              new=_async_noop):
+    out = asyncio.run(ch.stream_turn_answer(ref, "final answer"))
+
+  assert out is ref
+  # No streaming_mode at all: entering or leaving it is what flashes.
+  assert entity.set_settings.call_count == 0
+  assert entity.update_content.call_count == 0
+  contents = [c.args[1]["content"] for c in entity.method_calls
+              if c[0] == "patch_element"]
+  assert len(contents) >= 2
+  # Growing prefixes of the placeholder + answer, ending with the full text.
+  assert contents[-1] == " final answer"
+  assert all(contents[i].startswith(contents[i - 1])
+             for i in range(1, len(contents)))
+  assert all(c.startswith(" ") for c in contents)
+  # The cadence is Lark's per-card cap, not faster.
+  assert _patch_tick_ms() >= 100
+  assert ch._cardkit_streaming == set()
+
+
+def test_patch_mode_rate_limit_finishes_the_reveal_in_one_update(monkeypatch):
+  from nemo.lark.api import CardKitRateLimitError
+
+  _patch_mode(monkeypatch)
+  ch = _entity_channel()
+  ref, entity = _register_entity_card(ch, _work_card())
+  entity.reset_mock()
+  entity.patch_element.side_effect = [
+    CardKitRateLimitError(230020, "too many updates"), None]
+  p1, p2, p3 = _stage_b_patches()
+  with p1, p2, p3, mock.patch("nemo.lark_channel.asyncio.sleep",
+                              new=_async_noop):
+    assert asyncio.run(ch.stream_turn_answer(ref, "a" * 500)) is ref
+
+  assert entity.patch_element.call_count == 2
+  assert entity.patch_element.call_args.args[1] == {"content": " " + "a" * 500}
+
+
+def test_patch_mode_failure_abandons_without_raising(monkeypatch):
+  _patch_mode(monkeypatch)
+  ch = _entity_channel()
+  ref, entity = _register_entity_card(ch, _work_card())
+  entity.reset_mock()
+  entity.patch_element.side_effect = RuntimeError("boom")
+  p1, p2, p3 = _stage_b_patches()
+  with p1, p2, p3:
+    assert asyncio.run(ch.stream_turn_answer(ref, "answer")) is ref
+  assert entity.set_settings.call_count == 0  # nothing to close
+  assert ch._cardkit_streaming == set()
+
+
+def test_control_native_mode_still_uses_streaming_mode(monkeypatch):
+  """Without the mode switch the native typewriter path is unchanged."""
+  monkeypatch.delenv("NEMO_CARDKIT_STREAM_MODE", raising=False)
+  ch = _entity_channel()
+  ref, entity = _register_entity_card(ch, _work_card())
+  entity.reset_mock()
+  p1, p2, p3 = _stage_b_patches()
+  with p1, p2, p3, mock.patch("nemo.lark_channel.asyncio.sleep",
+                              new=_async_noop):
+    asyncio.run(ch.stream_turn_answer(ref, "answer"))
+  assert entity.set_settings.call_count == 2  # ON and OFF
+  assert entity.patch_element.call_count == 0
+
+
 def test_control_without_the_placeholder_prefix_the_update_is_not_an_extension():
   """Lark types only a prefix EXTENSION ("当新旧文本前缀不同时，全量文本将直接
   上屏输出"). The answer element starts as a single space; sending the bare

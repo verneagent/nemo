@@ -439,10 +439,31 @@ class TextDeltaEvent:
 6. 推送最终 Done 卡（整卡 PUT）。
 
 第 5 步的来源（2026-12-12 canary）：Dark 模式下打字结束瞬间整卡背景白闪。
-已排除/未排除的两种顺序：先 OFF 再立刻 PUT（同一帧两次状态变更）→ 闪；
-不发 OFF、靠 PUT 隐式重置 → 同样闪。当前假设是**关闭与整卡替换落在同一
-客户端帧**导致两次重绘，故用一次停顿把两者分开。停顿与打字时长是两个独立
-旋钮（后者控制手感，前者只影响收尾间隔）。
+已排除/未排除的顺序：先 OFF 再立刻 PUT（同一帧两次状态变更）→ 闪；
+不发 OFF、靠 PUT 隐式重置 → 同样闪；OFF 后停 5s 再 PUT → 闪的时刻是 OFF
+本身、不是 PUT；`NEMO_CARDKIT_STREAM=0`（不流式，Done PUT 照常）→ 不闪。
+用户录屏逐帧确认：白闪是整卡纯白约 1 帧（30–40ms），Dark 模式，发生在流式
+收尾。结论：**闪的根因是客户端在 `streaming_mode` true→false 时对整卡重新
+上色一帧**，与 Done PUT 的机制无关；元素级 Done、header 颜色都无法规避。
+停下 0.8s 只是把两次重绘分开，闪本身还在。
+
+#### Stage B2 — patch 模式打字机（无 streaming_mode，默认 `native` 可选）
+
+既然闪来自流式开关，唯一保留打字机又不上色的路径是**从不进入
+`streaming_mode`**：用元素属性 PATCH 逐帧增长 `answer` markdown 元素的
+`content`。PATCH 只重绘该元素（status 元素的既有 PATCH 从不闪，已证），
+不改卡片 config，谈不上重新上色。
+
+- `NEMO_CARDKIT_STREAM_MODE=native|patch`（默认 `native`，未知值告警后回退）。
+- 节奏：`NEMO_CARDKIT_PATCH_MS`（默认 120ms，**下限 100ms**——Lark 单卡
+  10 次/秒是硬限）；总步数按 `NEMO_CARDKIT_STREAM_SECONDS` 反推，每步
+  增长一个定长前缀，末步就是全文。
+- 频率超限 `230020` 是**操作级**，不是实体损坏：`CardKitRateLimitError`
+  走非降级通道（与 300309 / token 过期同类），patch 循环捕获后用**一次
+  全量写入**收尾，Done 照常——绝不能因为一次限流换掉一条健康的卡片。
+  其它异常同样放弃动画、不抛错，Done 仍会把全文渲染出来。
+- 该模式不发任何 `set_settings`，`stop_turn_answer_stream` 对它天然 no-op。
+
 
 平台只对**前缀扩展**做打字机动画（"当新旧文本前缀不同时，全量文本将直接
 上屏输出，无打字机效果"），且默认 `print_strategy: "fast"` 会在下一条更新到达时
@@ -520,6 +541,8 @@ Done 是整卡 PUT，会瞬间替换卡片，提前返回就等于把动画截�
 | `NEMO_CARDKIT_STREAM_SECONDS` | Stage B 打字目标总时长（秒），Done 等它打完 | `4` |
 | `NEMO_CARDKIT_STREAM_PRINT_MS` | 平台打印 tick（毫秒，默认即平台默认 70） | `70` |
 | `NEMO_CARDKIT_STREAM_SETTLE_SECONDS` | 关流式与 Done 整卡 PUT 之间的停顿（秒），0 = 关闭该停顿 | `0.8` |
+| `NEMO_CARDKIT_STREAM_MODE` | `native`（streaming_mode）或 `patch`（元素 PATCH 增长，无白闪） | `native` |
+| `NEMO_CARDKIT_PATCH_MS` | patch 模式每步间隔（毫秒，下限 100 = Lark 单卡 10 次/秒） | `120` |
 | `NEMO_STREAM_ANSWER` | Stage C token 级流式 | `0`（灰度后开） |
 | `NEMO_CARDKIT_CHATS` | 允许使用 CardKit 的 chat 白名单（金丝雀） | 空 = 全部 |
 | `NEMO_CARDKIT_MIN_INTERVAL` | 元素级节流（秒） | `0.25` |
