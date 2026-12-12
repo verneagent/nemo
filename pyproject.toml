@@ -32,6 +32,8 @@ nemo = "nemo.__main__:main"
 nemo-send = "nemo.send:main"
 nemo-vision = "nemo.vision_cli:main"
 nemo-search = "nemo.search_cli:main"
+nemo-browserq = "nemo.browserq:main"
+nemo-browse = "nemo.browse_cli:main"
 
 [tool.setuptools.packages.find]
 include = ["nemo*"]

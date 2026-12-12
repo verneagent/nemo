@@ -1001,8 +1001,9 @@ class ClaudeCodingAgent(CodingAgent):
     return _deny_tool(
       "WebSearch 是 Anthropic 的服务端工具，当前模型上游没有实现它，"
       "调用会返回伪造的搜索结果（看起来和真结果一模一样）。"
-      "改用客户端搜索：`nemo-search \"<query>\"`，需要读具体页面时用 "
-      "WebFetch。"
+      "改用客户端搜索：`nemo-search \"<query>\"`；需要未被审查/更接近 "
+      "Google 的结果时用 `nemo-search --backend browser \"<query>\"`；"
+      "需要读 JS 渲染的具体页面时用 `nemo-browse <url>`（都在本机跑）。"
     )
 
   async def _on_pre_tool_use(
@@ -1701,6 +1702,11 @@ class ClaudeCodingAgent(CodingAgent):
       "  nemo-send file /path/to/document.pdf\n\n"
       "Web search: run `nemo-search \"<query>\"` (optionally `--count N`) and "
       "read its stdout — one block per result with title, URL and snippet. "
+      "Its default backend is the local SearXNG (fast, but the proxy's exit "
+      "IP gets censored Bing / CAPTCHA'd Google). For uncensored results or "
+      "when a page needs JS, the local browser service is there: "
+      "`nemo-search --backend browser \"<query>\"` (engine=startpage is "
+      "Google's index) and `nemo-browse <url>` to read a rendered page. "
       "The WebSearch tool only works on Anthropic's own API; on a "
       "third-party model endpoint it is denied because the gateway answers "
       "with FABRICATED results that look real. Do not work around that "
