@@ -2260,6 +2260,63 @@ def build_entity_working_card(
   }
 
 
+def build_stale_card(reason: str = "") -> JsonObject:
+  """A one-line pointer card for a turn card that had to be abandoned.
+
+  Written through the LEGACY message PATCH: a degraded entity accepts no
+  further CardKit op, so without this its message sits in the chat showing
+  the last "Working…" render for ever (2026-12-13: a rolled-over part
+  degraded on a CardKit 300308 and stayed on screen above the real answer).
+  Destroying the dead entity's element structure (G1) is the point here —
+  the card is being replaced, not updated. ``reason`` is logged by the
+  caller; it is deliberately not shown to the user.
+  """
+  del reason  # internal detail: the caller logs it
+  return _markdown_card([
+    "<font color='grey'>⚠️ 这张卡片已失效，最终结果见下方新卡片。</font>",
+  ])
+
+
+def build_working_card(
+  *,
+  steps: list[ThinkingStep] | None = None,
+  current_tool: str = "",
+  chat_id: str = "",
+  stop_action: str = "__stop__",
+  status_notice: str = "",
+  rate_limit_notice: str = "",
+  compact_notice: str = "",
+  answered_questions: list["AnsweredQuestion"] | None = None,
+  pending_question: "PendingQuestion | None" = None,
+) -> JsonObject:
+  """Build the working-phase card — the entity card, on every path.
+
+  Both the main turn and a /fork branch render through this one builder, so
+  a chat cannot show a legacy-looking working card on one path and an entity
+  card on another (the fork used to call ``build_turn_card`` unconditionally
+  and every branch card carried the grey header — 2026-12-13,
+  oc_9d7ad8e2…).
+
+  It is a thin alias for :func:`build_entity_working_card` kept as the single
+  call site both renderers name. There is no ``entity`` switch: the legacy
+  working-card transport was removed, and a daemon without the CardKit scope
+  refuses to start (``preflight.announce_cardkit_capability``). The FINAL
+  cards (done / error / stopped) still use the canonical
+  :func:`build_turn_card`, which is transport-neutral.
+  """
+  return build_entity_working_card(
+    steps=steps,
+    current_tool=current_tool,
+    chat_id=chat_id,
+    stop_action=stop_action,
+    status_notice=status_notice,
+    rate_limit_notice=rate_limit_notice,
+    compact_notice=compact_notice,
+    answered_questions=answered_questions,
+    pending_question=pending_question,
+  )
+
+
 def build_turn_card(
   phase: str,
   *,

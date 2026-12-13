@@ -18,6 +18,7 @@ from .cards import (
   ANSWER_ELEMENT_ID,
   STATUS_ELEMENT_ID,
   TIMELINE_ELEMENT_ID,
+  build_stale_card,
   entity_answer_content,
 )
 from .channel import CardRef, Channel, IncomingMessage
@@ -135,21 +136,27 @@ def _entity_answer_text(card: JsonObject) -> str | None:
   return None
 
 
-def _strip_element_ids(card: JsonObject) -> JsonObject:
-  """Recursively drop ``element_id`` fields — for the LEGACY send fallback.
+def _is_transient_cardkit_failure(err: BaseException) -> bool:
+  """Whether a failed entity create/send is worth another attempt.
 
-  ``element_id`` is CardKit's element-addressing field. Whether the legacy
-  im/v1/messages endpoint accepts it inside card JSON was never verified,
-  and a rejected send would lose the turn's first card; stripping costs
-  nothing (the legacy PATCH path never addresses elements), so the
-  fallback strips by default instead of gambling.
+  Only transport-class failures qualify: an edge/WAF 403 (no request id),
+  5xx, 429, and network-level errors. A business rejection (Lark answered
+  code != 0 — a malformed card, a revoked scope) is definitive and is NOT
+  retried: a second identical call cannot succeed, and the retry budget is
+  what keeps a transient block from costing the turn its card.
   """
-  if isinstance(card, dict):
-    return {k: _strip_element_ids(v) for k, v in card.items()
-            if k != "element_id"}
-  if isinstance(card, list):
-    return [_strip_element_ids(v) for v in card]
-  return card
+  if isinstance(err, urllib.error.HTTPError):
+    if err.code >= 500 or err.code == 429:
+      return True
+    return LarkChannel._is_edge_403(err)
+  # Lark also answers "slow down" as HTTP 200 + a JSON code, so the typed
+  # error is the only signal: 230020 is CardKit's per-card frequency limit
+  # and 99991400 the IM message-frequency limit. Both wrote nothing and can
+  # succeed on the next attempt.
+  if isinstance(err, lark_api.CardKitError) and err.code in (230020, 99991400):
+    return True
+  # URLError / TimeoutError / ConnectionError / SSL EOF are all OSError.
+  return isinstance(err, OSError)
 
 
 def _video_block(path: str, model_sees_video: bool, vision_helper: bool) -> str:
@@ -789,66 +796,126 @@ class LarkChannel(Channel):
       if isinstance(locks, dict):
         locks.pop(evicted, None)
 
-  def cardkit_entity_ready(self, chat_id: str = "") -> bool:
-    """Whether turn cards may run as CardKit entities in this chat.
+  def _turn_card_anchor(self, chat_id: str) -> str:
+    """The message a topic-mode card must reply to (else "" for a plain send).
 
-    Two conditions beyond the process-level probe (``preflight.cardkit_ready``
-    — config canary + the startup scope probe): topic mode stays LEGACY for
-    now. G2 verified that an in-thread entity send works, but the topic
-    routing path (reply anchoring) has not been exercised end-to-end against
-    the entity wire format — until that is proven, topic chats keep the
-    transport they already have.
+    Topic chats route every card as a reply to the user's triggering message
+    (``_should_thread``), and the entity send must do the same or the card
+    lands outside the topic. The threaded entity send is the same
+    ``reply_in_thread`` call a /fork branch uses (verified live 2026-12-13).
     """
-    if not preflight.cardkit_ready(chat_id):
-      return False
-    return self._chat_mode != "topic"
+    return self._reply_anchor if self._should_thread(chat_id) else ""
+
+  async def _send_entity_card(
+    self, card: JsonObject, *, anchor: str, chat_id: str,
+  ) -> tuple[CardEntity, str, str]:
+    """Create and send one card entity. Raises when it cannot be sent.
+
+    There is no fallback card kind: a create/send failure surfaces to the
+    caller, whose turn then runs cardless (the Done path delivers the answer
+    as text when no card exists). What IS retried is a transient transport
+    failure — an edge/WAF 403, a 5xx, a dropped connection — because this is
+    the one card write no later event can make up for, and the block is by
+    nature temporary. The ladder is the same one the PATCH path uses.
+
+    A business rejection (Lark answered code != 0) is definitive and never
+    retried: the same request cannot start succeeding.
+    """
+    # Create the entity ONCE per attempt. An unreferenced entity is
+    # invisible (nothing is sent to the chat), so re-sending with the SAME
+    # card_id keeps a retry from producing two cards via its create half.
+    # Only the send itself can duplicate, and only if its response was lost
+    # AFTER the message was created — a plain POST carries no idempotency
+    # key, so that residual risk is the price of not losing the turn's card
+    # to a single edge blip. A create failure never produced an entity, so it
+    # is safe to retry the create; it rides the same ladder plus the
+    # auth-retry path (a stale token is a credential blip, not an entity
+    # failure).
+    entity: CardEntity | None = None
+    last: BaseException | None = None
+    for delay in (0.0,) + tuple(EDGE_403_BACKOFF[:2]):
+      if delay:
+        await asyncio.sleep(delay)
+      if entity is None:
+        try:
+          entity = self._retry_on_auth_error(CardEntity.create, card)
+        except Exception as e:
+          if not _is_transient_cardkit_failure(e):
+            raise
+          last = e
+          log.warning("card entity create failed (%s: %s) — retrying",
+                      type(e).__name__, e)
+          continue
+      try:
+        if anchor:
+          message_id, thread_id = self._retry_on_auth_error(
+            lark_api.cardkit_send_entity_in_thread, anchor, entity.card_id)
+        else:
+          message_id, thread_id = self._retry_on_auth_error(
+            lark_api.cardkit_send_entity, chat_id, entity.card_id), ""
+        return entity, message_id, thread_id
+      except Exception as e:
+        if not _is_transient_cardkit_failure(e):
+          raise
+        last = e
+        log.warning("card entity send failed (%s: %s) — retrying",
+                    type(e).__name__, e)
+    # Every attempt was transient; the last one is the real cause.
+    log.error("card entity create/send failed after %d attempts (%s: %s)",
+              len(EDGE_403_BACKOFF[:2]) + 1, type(last).__name__, last)
+    if last is None:  # pragma: no cover — the loop always runs once
+      raise RuntimeError("card entity send failed with no recorded error")
+    raise last
 
   async def send_turn_card(self, chat_id: str, card: JsonObject) -> CardRef:
-    """Send a turn card, preferring the CardKit entity transport.
+    """Send a turn card as a CardKit entity — the ONLY card transport.
 
-    On any entity-path failure (create or send) this falls back to a legacy
-    send of the same card — with ``element_id`` fields stripped, since the
-    legacy endpoint's tolerance for them was never verified. The returned
-    ref then carries no card_id, so every later update takes the legacy
-    path. A fallback is never silent: it logs at WARNING with the cause.
+    Raises on failure. Callers already handle a cardless turn (the first
+    progress event retries, and Done sends the answer as text when no card
+    was ever created), so the failure is never converted into a second card
+    kind.
     """
-    if not self.cardkit_entity_ready(chat_id):
-      # Legacy transport: strip CardKit's element ids for the same reason as
-      # the fallback below (the legacy endpoint's tolerance was never
-      # verified). A legacy-shaped card is unaffected.
-      return CardRef(
-        message_id=await self.send_card(chat_id, _strip_element_ids(card)))
-    try:
-      entity = CardEntity.create(self.token, card)
-      message_id = self._retry_on_auth_error(
-        lark_api.cardkit_send_entity, chat_id, entity.card_id)
-    except Exception as e:
-      # Justified broad catch: ANY entity-path failure (scope revoked
-      # mid-flight, edge block, business error) must not cost the turn its
-      # first card. Logged, then the legacy transport delivers it.
-      log.warning("cardkit turn-card send failed (%s: %s) — legacy send",
-                  type(e).__name__, e)
-      message_id = await self.send_card(
-        chat_id, _strip_element_ids(card))
-      return CardRef(message_id=message_id)
+    anchor = self._turn_card_anchor(chat_id)
+    entity, message_id, _ = await self._send_entity_card(
+      card, anchor=anchor, chat_id=chat_id)
     self._register_cardkit_entity(message_id, entity, card)
-    # Canary evidence: a successful entity send is otherwise silent, so a
-    # rollout run cannot tell this transport from the legacy one in the log.
     log.info("turn card sent via CardKit entity (message=%s card=%s)",
              message_id, entity.card_id)
-    return CardRef(message_id=message_id, card_id=entity.card_id)
+    # Carry the anchor so a REPLACEMENT (degradation) lands in the same
+    # place — in a topic chat that card is a threaded reply too.
+    return CardRef(message_id=message_id, card_id=entity.card_id, anchor=anchor)
+
+  async def send_turn_card_in_thread(
+    self, anchor_message_id: str, card: JsonObject,
+  ) -> tuple[CardRef, str]:
+    """Send a turn card as a threaded reply — the ONLY card transport.
+
+    A /fork branch renders the same card shape as the main turn for this
+    chat (create → reply with ``reply_in_thread`` → element PATCH → whole
+    PUT, all verified live 2026-12-13), and every later update rides
+    ``update_turn_card`` exactly like the main card. Raises on failure;
+    there is no legacy threaded fallback.
+    """
+    entity, message_id, thread_id = await self._send_entity_card(
+      card, anchor=anchor_message_id, chat_id=self.chat_id)
+    self._register_cardkit_entity(message_id, entity, card)
+    log.info(
+      "turn card sent via CardKit entity in thread (message=%s card=%s "
+      "thread=%s)", message_id, entity.card_id, thread_id)
+    # The anchor is the branch's own root: a degraded card replaced later
+    # must be re-posted INTO the same thread, never at the chat root.
+    return CardRef(
+      message_id=message_id, card_id=entity.card_id,
+      anchor=anchor_message_id), thread_id
 
   async def update_turn_card(
     self, ref: CardRef, card: JsonObject, *, force: bool = False,
   ) -> CardRef:
-    """Update a turn card through its owning transport.
+    """Update a turn card by diffing the render and applying the cheapest ops.
 
-    Legacy ref (no card_id): base routing (``update_card`` /
-    ``update_progress_card``). Entity ref: diff the incoming render
-    against the last-rendered card (``plan_entity_update``) and apply the
-    cheapest safe op set — timeline appends and status patches when
-    possible, a whole-card PUT for any structural change. Error policy
-    mirrors the legacy path: edge 403 parks a progress refresh (force:
+    ``plan_entity_update`` picks an element PATCH, a timeline append or a
+    whole-card PUT for a structural change. Error policy: edge 403 parks a
+    progress refresh (force:
     replace), a genuine rejection replaces the card, a degraded entity is
     replaced. The returned ref is the EFFECTIVE handle — a replacement
     carries a new message_id AND card_id.
@@ -861,14 +928,15 @@ class LarkChannel(Channel):
     via a whole PUT, and that collapses the panel).
     """
     if not ref.card_id:
-      # Legacy transport. Strip CardKit's element ids exactly like the
-      # legacy SEND path does: the card may have been BUILT for the entity
-      # transport (the capability probe said yes) while the send fell back
-      # to legacy, and the legacy endpoint's tolerance for ``element_id``
-      # was never verified — a rejected PATCH would silently swallow every
-      # working-card refresh for the rest of the turn.
-      return await super().update_turn_card(
-        ref, _strip_element_ids(card), force=force)
+      # A ref with no card_id can only come from persisted state written by
+      # an older build (the legacy transport no longer sends turn cards).
+      # Its entity state is unknown, so treat it like any other unknown
+      # entity: post a fresh card rather than PATCH a message we cannot
+      # address by element.
+      log.warning("turn card %s has no card entity (pre-migration state) "
+                  "— replacing with a new card", ref.message_id)
+      return await self._cardkit_recover(
+        card, "ref without a card entity", anchor=ref.anchor)
     return await self._apply_entity_update(ref, card, force=force)
 
   async def _apply_entity_update(
@@ -894,7 +962,7 @@ class LarkChannel(Channel):
       log.warning("turn card %s is an entity card unknown to this process "
                   "— replacing with a new card", ref.message_id)
       return await self._cardkit_recover(
-        card, "entity unknown to this process")
+        card, "entity unknown to this process", anchor=ref.anchor)
     # Edge-403 park (same rule as update_progress_card): during an edge
     # block a progress refresh is disposable — drop it BEFORE consuming any
     # sequence, never duplicate the card.
@@ -911,7 +979,7 @@ class LarkChannel(Channel):
       entry = self._cardkit_entities.get(ref.message_id)
       if entry is None:
         return await self._cardkit_recover(
-          card, "entity unknown to this process")
+          card, "entity unknown to this process", anchor=ref.anchor)
       entity, stored = entry
       # A live answer already on the card must survive every re-render of
       # the working card. The incoming render always carries the blank
@@ -935,7 +1003,8 @@ class LarkChannel(Channel):
         log.warning("entity %s degraded during turn-card update (%s) — "
                     "replacing with a new card", entity.card_id, e)
         return await self._cardkit_recover(
-          card, "entity degraded", stale_message_id=ref.message_id)
+          card, "entity degraded", stale_message_id=ref.message_id,
+          anchor=ref.anchor, retire_stale=True)
       if err is None:
         self._edge_park = (0.0, "")
         if force:
@@ -960,15 +1029,18 @@ class LarkChannel(Channel):
             "card", getattr(err, "server", "") or "?", ref.message_id,
             EDGE_403_COOLDOWN)
           return ref
-        # A FINAL card must not be dropped — replace it with a new card.
+        # A FINAL card must not be dropped — replace it with a new card,
+        # inside the same thread (a branch/topic card must not escape it).
         return await self._cardkit_recover(
           card, "edge 403 persisted through the backoff window",
-          stale_message_id=ref.message_id)
+          stale_message_id=ref.message_id, anchor=ref.anchor,
+          retire_stale=True)
       # A genuine Lark rejection that survived the token refresh inside
       # _cardkit_apply: this entity/message really is unusable. Replace.
       return await self._cardkit_recover(
         card, f"Lark rejected the entity update (HTTP {err.code})",
-        stale_message_id=ref.message_id)
+        stale_message_id=ref.message_id, anchor=ref.anchor,
+        retire_stale=True)
 
   def _inject_live_answer(self, message_id: str, card: JsonObject) -> None:
     """Normalise the answer element on BOTH diff sides to the live state.
@@ -1117,7 +1189,7 @@ class LarkChannel(Channel):
     """
     if not ref.message_id or not ref.card_id or not text:
       return
-    if not preflight.cardkit_stream_enabled(self.chat_id):
+    if not preflight.cardkit_stream_enabled():
       # The NEMO_CARDKIT_STREAM=0 kill switch owns BOTH halves of the
       # reveal: with it off the answer must not be repainted per delta
       # either, or the switch silently does nothing.
@@ -1209,7 +1281,7 @@ class LarkChannel(Channel):
                         type(e).__name__, e)
     if not ref.card_id:
       return ref  # legacy card: nothing to grow
-    if not preflight.cardkit_stream_enabled(self.chat_id):
+    if not preflight.cardkit_stream_enabled():
       return ref
     entry = self._cardkit_entities.get(ref.message_id)
     if entry is None:
@@ -1396,14 +1468,22 @@ class LarkChannel(Channel):
 
   async def _cardkit_recover(
     self, card: JsonObject, reason: str, *, stale_message_id: str = "",
+    anchor: str = "", retire_stale: bool = False,
   ) -> CardRef:
-    """The entity is unusable — post the card again as a NEW card.
+    """The entity is unusable — post the card again as a NEW entity.
 
-    Never legacy-PATCH the old message (G1). Tries a fresh entity first (the
-    card stays on the transport that can serve element updates); if the
-    entity path itself fails, falls back to a legacy send with element_ids
-    stripped. The reason is always logged — a recovery is a degraded turn,
-    never a silent one.
+    Never PATCH the old message THROUGH CARDKIT: a degraded entity must not
+    receive another operation. A fresh entity keeps the card on the only
+    transport. Raises if even that fails; the turn's caller handles a
+    cardless turn. The reason is always logged — a recovery is a degraded
+    turn, never a silent one.
+
+    ``retire_stale`` turns the abandoned message into a plain pointer note
+    via the LEGACY PATCH (its only remaining writable path), so the chat
+    does not keep a frozen "Working…" card above the replacement. It is set
+    only when THIS process knows the entity is dead (degraded / rejected /
+    edge-blocked); never for "entity unknown to this process", where a
+    duplicate daemon may still own that live entity.
     """
     log.warning("replacing turn card with a new card (%s)", reason)
     if stale_message_id:
@@ -1412,20 +1492,34 @@ class LarkChannel(Channel):
       self._cardkit_entities.pop(stale_message_id, None)
       self._live_answers.pop(stale_message_id, None)
       self._mark_entity_finished(stale_message_id)
-    if self.cardkit_entity_ready(self.chat_id):
-      try:
-        entity = CardEntity.create(self.token, card)
-        message_id = self._retry_on_auth_error(
-          lark_api.cardkit_send_entity, self.chat_id, entity.card_id)
-        self._register_cardkit_entity(message_id, entity, card)
-        return CardRef(message_id=message_id, card_id=entity.card_id)
-      except Exception as e:
-        # Justified broad catch: recovery must not dead-end. The legacy
-        # send below still delivers the card; the cause is logged.
-        log.warning("entity recovery failed (%s: %s) — legacy send",
-                    type(e).__name__, e)
-    message_id = await self.send_card(self.chat_id, _strip_element_ids(card))
-    return CardRef(message_id=message_id)
+      if retire_stale:
+        await self._retire_stale_card(stale_message_id, reason)
+    # A threaded card (a /fork branch, or a topic chat) must be replaced
+    # INSIDE its thread: the caller passes the original ref's anchor, and a
+    # plain card falls back to the chat's own threading rule.
+    anchor = anchor or self._turn_card_anchor(self.chat_id)
+    entity, message_id, _ = await self._send_entity_card(
+      card, anchor=anchor, chat_id=self.chat_id)
+    self._register_cardkit_entity(message_id, entity, card)
+    return CardRef(
+      message_id=message_id, card_id=entity.card_id, anchor=anchor)
+
+  async def _retire_stale_card(self, message_id: str, reason: str) -> None:
+    """Best-effort close of a card this process has abandoned.
+
+    The degraded entity takes no more CardKit ops, so the message would sit
+    in the chat showing its last "Working…" render for ever. The message
+    itself can still be PATCHed — and on a dead entity, losing its element
+    structure (G1) is exactly the goal: it becomes a one-line pointer to the
+    replacement. Deliberately NOT ``update_card``: that path posts ANOTHER
+    card when the PATCH fails, which is the duplicate we are avoiding.
+    """
+    try:
+      self._retry_on_auth_error(
+        lark_api.update_card, message_id, build_stale_card(reason))
+      log.info("stale turn card %s retired to a pointer note", message_id)
+    except Exception as e:
+      log.warning("could not retire stale turn card %s: %s", message_id, e)
 
   async def send_text(self, chat_id: str, text: str) -> str:
     if self._should_thread(chat_id):
@@ -1438,6 +1532,18 @@ class LarkChannel(Channel):
     # threads; degrade by reporting no support there so /fork declines cleanly
     # instead of opening a thread that collapses into the main timeline.
     return self._chat_mode in ("group", "topic")
+
+  async def send_text_in_thread(
+    self, anchor_message_id: str, text: str,
+  ) -> str:
+    """Post plain text INSIDE a message thread (the last-resort answer path).
+
+    A /fork branch's cards are threaded replies; when its only card transport
+    fails at Done, the answer must still reach the user — but it must land in
+    the branch, not the chat root where the main conversation lives.
+    """
+    return self._retry_on_auth_error(
+      lark_api.reply_message, anchor_message_id, text, True)
 
   async def send_card_in_thread(
     self, anchor_message_id: str, card: JsonObject,

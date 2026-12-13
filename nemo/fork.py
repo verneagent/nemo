@@ -30,10 +30,13 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
-from . import cards, fork_workspace
-from .channel import Channel
+from . import cards, fork_workspace, turn_cards
+from .channel import CardRef, Channel
 from .coding_agent import CodingAgent, ForkWorkspaceSpec
-from .turn import AnswerEvent, DoneEvent, ErrorEvent, ProgressEvent, TurnEvent
+from .turn import (
+  AnswerDeltaEvent, AnswerEvent, DoneEvent, ErrorEvent, ProgressEvent,
+  TurnEvent,
+)
 from .types import JsonObject
 
 log = logging.getLogger(__name__)
@@ -157,12 +160,23 @@ class ForkSession:
 class _ForkRenderer:
   """Renders one fork turn's cards into the fork's sub-thread.
 
-  Uses the SAME ``build_turn_card`` as a main turn (full thinking timeline,
-  current tool, elapsed title) but with a FORK-SCOPED stop button — its action
-  is ``fork_stop:<thread_id>`` so a click interrupts this fork's turn, not the
-  main one. ``on_event`` runs on the fork's SDK thread, so channel calls are
-  marshalled onto the main loop via run_coroutine_threadsafe (mirrors the main
-  turn's ``_await_channel``).
+  A fork is a turn like any other, so it renders through the SAME builder as
+  the main turn: ``cards.build_working_card`` — the entity card (no header,
+  ⏱ on the answer line, live answer streaming, per-second clock). Card I/O
+  goes through the turn-card API (``send_turn_card_in_thread`` /
+  ``update_turn_card`` / ``live_turn_answer`` / ``tick_entity_clock``),
+  which owns the per-message write lock and the degradation policy. There is
+  one transport; nothing here chooses between two.
+
+  Before this, the renderer built ``build_turn_card`` and called
+  ``update_card`` directly, so every branch card carried the legacy grey
+  header even in a chat whose main turn was on the entity transport
+  (2026-12-13, oc_9d7ad8e2…).
+
+  The stop button is FORK-SCOPED — its action is ``fork_stop:<thread_id>`` so
+  a click interrupts this fork's turn, not the main one. ``on_event`` runs on
+  the fork's SDK thread, so channel calls are marshalled onto the main loop
+  via run_coroutine_threadsafe (mirrors the main turn's ``_await_channel``).
   """
 
   def __init__(self, channel: Channel, sess: ForkSession,
@@ -171,13 +185,28 @@ class _ForkRenderer:
     self._sess = sess
     self._loop = loop
     self._steps: list[cards.ThinkingStep] = []
-    self._card_id = ""
+    # The EFFECTIVE handle to the working card: an entity card carries a
+    # card_id, and the channel may replace it (degradation) — so this, not
+    # the first message id, is what later updates use.
+    self._card_ref: CardRef | None = None
     self._start = time.time()
     self._current_tool = ""
+    # The tool shown in the status line RIGHT NOW ("" once the turn moves on
+    # to thinking/answering). Same split as the main turn: the stop card
+    # keeps the last tool, the live status line must not.
+    self._status_tool = ""
+    # What the ⏱ line shows right now: the streaming answer, or the grey
+    # tail of the newest thinking block while the model reasons.
+    self._preview = ""
+    # The live-reveal buffer + coalescing watermark, shared with the main
+    # turn (same rules, different paint callback).
+    self._live = turn_cards.LiveAnswer()
+    self._last_progress_patch = 0.0
+    self._clock: turn_cards.ElapsedClock | None = None
 
   @property
   def card_id(self) -> str:
-    return self._card_id
+    return self._card_ref.message_id if self._card_ref is not None else ""
 
   @property
   def start(self) -> float:
@@ -186,82 +215,233 @@ class _ForkRenderer:
   def _elapsed(self) -> int:
     return int(time.time() - self._start)
 
+  def _adopt(self, expected: CardRef | None, actual: CardRef) -> None:
+    """Adopt a replacement handle, unless another writer beat us to it.
+
+    ``self._card_ref`` is written from the fork's SDK thread
+    (``_update_working`` / the Done render) and from the main loop
+    (``render_stopping`` / ``render_final``). A write that STARTED with ref
+    A must not overwrite a replacement ref B that landed while it was in
+    flight: the stale A points at an entity the channel has already popped,
+    so the next update would recover AGAIN and post a duplicate branch card.
+    """
+    if self._card_ref is expected:
+      self._card_ref = actual
+
   def _await(self, coro: Awaitable[object]) -> object:
     return asyncio.run_coroutine_threadsafe(coro, self._loop).result()
 
   def _progress_card(self, phase: str = "working") -> JsonObject:
+    if phase == "working":
+      return cards.build_working_card(
+        steps=self._steps,
+        current_tool=self._status_tool,
+        chat_id=self._sess.chat_id,
+        stop_action=f"fork_stop:{self._sess.thread_id}")
+    # stopping / stopped / error are terminal phase renders: they carry no
+    # answer element, so the entity transport degrades them to one whole PUT.
+    # A full rebuild at the END of a turn cannot disturb a live panel.
     return cards.build_turn_card(
       phase, steps=self._steps, current_tool=self._current_tool,
-      elapsed=self._elapsed(), chat_id=self._sess.chat_id,
-      stop_action=f"fork_stop:{self._sess.thread_id}")
+      elapsed=self._elapsed())
 
   def stopped_card(self) -> JsonObject:
-    thinking = [s for s in self._steps if s.kind != "answer"]
-    return cards.build_turn_card("stopped", steps=thinking, elapsed=self._elapsed())
+    return cards.build_turn_card(
+      "stopped", steps=self._steps, elapsed=self._elapsed())
 
   def _ensure_card(self) -> None:
-    if self._card_id:
+    if self._card_ref is not None:
       return
     try:
-      mid, _ = self._await(
-        self._ch.send_card_in_thread(self._sess.root_msg_id, self._progress_card()))
-      self._card_id = mid
+      ref, _ = self._await(
+        self._ch.send_turn_card_in_thread(
+          self._sess.root_msg_id, self._progress_card()))
+      self._adopt(None, ref)
     except Exception as e:
       log.warning("fork: failed to create working card: %s", e)
 
-  def _update_working(self) -> None:
-    if not self._card_id:
-      return
+  def _update_working(self, force: bool = False) -> None:
+    """Refresh the working card (progress: disposable and coalesced).
+
+    ``force`` is only the LOCAL throttle override (a first event must paint
+    immediately). The channel write is ALWAYS a progress write
+    (``force=False``), exactly like the main turn: a working card is never
+    final, so it may be dropped during an edge block and must never be
+    marked finished (doing so would stop the elapsed clock for the rest of
+    the turn and turn one edge blip into a duplicate card).
+    """
+    ref = self._card_ref
+    if ref is None:
+      self._ensure_card()
+      ref = self._card_ref
+      if ref is None:
+        return
+    if not force:
+      now = time.monotonic()
+      if now - self._last_progress_patch < turn_cards.CARDKIT_PROGRESS_MIN_INTERVAL:
+        return
+      self._last_progress_patch = now
     try:
-      self._card_id = self._await(
-        self._ch.update_card(self._card_id, self._progress_card()))
+      self._adopt(
+        ref,
+        self._await(
+          self._ch.update_turn_card(ref, self._progress_card(), force=False)))
     except Exception as e:
       log.debug("fork: working card update failed: %s", e)
+
+  def _stream_preview(self) -> None:
+    """Push the current ⏱ line onto the entity card (legacy: no-op)."""
+    ref = self._card_ref
+    if ref is None:
+      return
+    try:
+      self._await(self._ch.live_turn_answer(
+        ref, self._preview, elapsed=self._elapsed()))
+    except Exception as e:
+      log.debug("fork: live answer update failed: %s", e)
+
+  async def _elapsed_tick(self) -> bool:
+    """One clock tick: patch only the answer element. False ends the clock."""
+    ref = self._card_ref
+    if ref is None:
+      return True  # the first progress event has not created the card yet
+    return await self._ch.tick_entity_clock(
+      ref,
+      cards.entity_answer_content(
+        self._preview, elapsed=self._elapsed()))
+
+  def start_clock(self) -> "asyncio.Task[None]":
+    """Arm the ⏱ ticker for this turn.
+
+    Returns the task so the caller can cancel it when the turn ends. The
+    clock patches only the answer element, so it is safe on every card.
+    """
+    self._clock = turn_cards.ElapsedClock()
+    return asyncio.create_task(turn_cards.run_elapsed_clock(
+      self._clock, self._elapsed_tick,
+      turn_cards.CARDKIT_CLOCK_INTERVAL))
 
   async def render_stopping(self) -> None:
     """PATCH the working card to the 'stopping' state. Called from the main
     loop (ForkManager.interrupt), so awaits the channel directly."""
-    if not self._card_id:
+    if self._card_ref is None:
       return
+    ref = self._card_ref
     try:
-      await self._ch.update_card(self._card_id, self._progress_card("stopping"))
+      self._adopt(ref, await self._ch.update_turn_card(
+        ref, self._progress_card("stopping"), force=True))
     except Exception as e:
       log.debug("fork: stopping-card patch failed: %s", e)
+
+  async def render_final(self, card: JsonObject) -> None:
+    """Render a terminal card (stopped / error) through the turn-card API.
+
+    Called from the main loop. A final card must never be dropped
+    (``force=True``), and the channel may replace it, so the effective ref is
+    adopted. With no card yet, the terminal card opens the branch's card.
+    """
+    try:
+      ref = self._card_ref
+      if ref is not None:
+        self._adopt(ref, await self._ch.update_turn_card(
+          ref, card, force=True))
+        return
+      sent, _ = await self._ch.send_turn_card_in_thread(
+        self._sess.root_msg_id, card)
+      self._adopt(None, sent)
+    except Exception as e:
+      log.warning("fork: failed to render terminal card: %s", e)
 
   def on_event(self, ev: TurnEvent) -> None:
     if isinstance(ev, ProgressEvent):
       self._steps.append(cards.ThinkingStep(ev.kind, ev.summary))
       if ev.kind == "tool":
         self._current_tool = ev.summary
+        self._status_tool = ev.summary
+      else:
+        self._status_tool = ""
       if ev.first:
         self._ensure_card()
-      self._update_working()
+      if ev.kind in ("thinking", "reasoning"):
+        # The ⏱ line follows the newest ACTIVITY text (same rule as the main
+        # turn): a reasoning block produces no answer deltas, so without
+        # this the line froze on an old narration while Thinking kept
+        # growing. The next answer delta overwrites it.
+        preview = cards.thinking_preview(ev.summary)
+        if preview:
+          self._preview = preview
+          self._stream_preview()
+      self._update_working(force=ev.first)
+    elif isinstance(ev, AnswerDeltaEvent):
+      push = self._live.on_delta(
+        ev.delta, reset=ev.reset, now=time.monotonic(),
+        active=self._card_ref is not None)
+      self._preview = self._live.text
+      if push:
+        self._stream_preview()
     elif isinstance(ev, AnswerEvent):
       self._steps.append(cards.ThinkingStep("answer", ev.text))
+      # The completed message is authoritative; the earlier deltas were
+      # pieces of it.
+      self._live.on_answer(ev.text, now=time.monotonic())
+      self._preview = self._live.text
+      self._status_tool = ""
+      self._stream_preview()
+      self._update_working()
     elif isinstance(ev, DoneEvent):
-      thinking = [s for s in self._steps if s.kind != "answer"]
+      self._finish_clock()
+      # Keep EVERY step in the Thinking panel — including answer steps — the
+      # way the main turn does. Filtering answer steps out here made a
+      # narration block (text before a tool call) vanish: it was neither the
+      # body (only the LAST answer is) nor in the panel, so the branch
+      # silently lost text the main chat would show.
+      thinking = list(self._steps)
+      answers = [s.content for s in self._steps if s.kind == "answer"]
+      final = answers[-1] if answers else ""
       if self._sess.interrupt_requested:
-        # Interrupted mid-turn — show "stopped" (matches the main-turn stop UX)
-        # rather than a "done" card for a turn the user cut short.
+        # Interrupted mid-turn — show "stopped" (matches the main-turn stop
+        # UX) rather than a "done" card for a turn the user cut short.
         card = self.stopped_card()
       else:
-        answers = [s.content for s in self._steps if s.kind == "answer"]
-        final = answers[-1] if answers else ""
         card = cards.build_turn_card(
           "done", body=final, steps=thinking, elapsed=self._elapsed(),
           usage=ev.usage, session_id=ev.session_id)
       try:
-        if self._card_id:
-          self._await(self._ch.update_card(self._card_id, card))
+        ref = self._card_ref
+        if ref is not None:
+          # Put the complete answer on the entity card before the Done PUT
+          # (the main turn does the same); a legacy card is a no-op.
+          if final and not self._sess.interrupt_requested:
+            self._await(self._ch.stream_turn_answer(
+              ref, final, elapsed=self._elapsed()))
+          self._adopt(ref, self._await(self._ch.update_turn_card(
+            ref, card, force=True)))
         else:
           # Pure text answer, no tools → no working card was created.
-          self._await(
-            self._ch.send_card_in_thread(self._sess.root_msg_id, card))
+          sent, _ = self._await(
+            self._ch.send_turn_card_in_thread(
+              self._sess.root_msg_id, card))
+          self._adopt(None, sent)
       except Exception as e:
+        # The card is the branch's only transport, so a failed Done write
+        # must not swallow the answer. Post it as plain text INSIDE the
+        # branch thread (CardRef.anchor / the root message), never at the
+        # chat root where the main conversation lives.
         log.warning("fork: failed to render final card: %s", e)
+        if final and not self._sess.interrupt_requested:
+          try:
+            self._await(self._ch.send_text_in_thread(
+              self._sess.root_msg_id, final))
+            log.warning("fork: answer sent as threaded text instead")
+          except Exception as e2:
+            log.error("fork: threaded text fallback failed too: %s", e2)
     elif isinstance(ev, ErrorEvent):
       self._steps.append(cards.ThinkingStep("reasoning", f"⚠️ {ev.message}"))
       self._update_working()
+
+  def _finish_clock(self) -> None:
+    if self._clock is not None:
+      self._clock.finished = True
 
 
 class ForkManager:
@@ -579,6 +759,9 @@ class ForkManager:
       sess.interrupt_requested = False
       renderer = _ForkRenderer(self._ch, sess, self._loop)
       sess.renderer = renderer
+      # Same cadence as the main turn: an entity card's ⏱ line is repainted
+      # on a fixed clock, not only when an event happens to arrive.
+      clock_task = renderer.start_clock()
       try:
         await sess.agent.run_turn(prompt, renderer.on_event)
       except Exception as e:
@@ -587,8 +770,7 @@ class ForkManager:
           # turn) rather than a DoneEvent — render "stopped", not "error".
           log.info("fork turn interrupted: thread=%s", sess.thread_id)
           try:
-            if renderer.card_id:
-              await self._ch.update_card(renderer.card_id, renderer.stopped_card())
+            await renderer.render_final(renderer.stopped_card())
           except Exception as e2:
             log.debug("fork: stopped-card render failed: %s", e2)
         else:
@@ -597,13 +779,12 @@ class ForkManager:
             "error", body=f"⚠️ fork turn failed: {e}",
             elapsed=int(time.time() - renderer.start))
           try:
-            if renderer.card_id:
-              await self._ch.update_card(renderer.card_id, card)
-            else:
-              await self._ch.send_card_in_thread(sess.root_msg_id, card)
+            await renderer.render_final(card)
           except Exception as e2:
             log.warning("fork: failed to render error card: %s", e2)
       finally:
+        renderer._finish_clock()
+        clock_task.cancel()
         sess.renderer = None
         if sess.active_seq == seq:
           sess.active_seq = 0

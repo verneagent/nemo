@@ -13,7 +13,7 @@ def _stub_cardkit_probe():
   at startup; unit tests driving main() must stay hermetic. The probe's own
   behavior is covered in tests/test_preflight.py."""
   with mock.patch("nemo.preflight.announce_cardkit_capability",
-                  return_value="off"):
+                  return_value="ok"):
     yield
 
 
@@ -326,6 +326,41 @@ def test_preflight_failure_logged_and_returns_1(tmp_path, caplog):
   )
   assert any("Bot info check failed" in r.getMessage() for r in preflight_errors)
   assert any("Chat access check failed" in r.getMessage() for r in preflight_errors)
+
+
+def test_missing_cardkit_scope_refuses_startup(tmp_path, caplog):
+  """There is ONE card transport, so a daemon without CardKit must NOT run.
+
+  ``announce_cardkit_capability`` raises when the app lacks
+  ``cardkit:card:write`` (or the probe stays inconclusive after its
+  retries). Startup must turn that into a clean exit-1 — before the event
+  loop starts — instead of silently running a second, legacy card kind.
+  The permanent control is the user's decision recorded here: an operational
+  gate, not a degradation.
+  """
+  import logging
+
+  from nemo.preflight import CardKitUnavailableError
+
+  project = str(tmp_path)
+  with mock.patch("sys.argv",
+                  ["nemo", "--chat-id", "oc_x", "--project-dir", project]):
+    with mock.patch("nemo.__main__._ensure_agent_runtime"):
+      with mock.patch("nemo.config.load_credentials",
+                      return_value={"app_id": "a", "app_secret": "s", "email": ""}):
+        with mock.patch("nemo.preflight.run_preflight", return_value=[]):
+          with mock.patch(
+              "nemo.preflight.announce_cardkit_capability",
+              side_effect=CardKitUnavailableError("missing cardkit:card:write")):
+            with mock.patch("nemo.__main__.asyncio") as mock_asyncio:
+              with caplog.at_level(logging.ERROR, logger="nemo"):
+                result = main()
+
+  assert result == 1
+  assert not mock_asyncio.run.called, (
+    "startup must refuse before entering the event loop")
+  assert any("CardKit" in r.getMessage() or "cardkit" in r.getMessage()
+             for r in caplog.records), caplog.text
 
 
 def test_invalid_project_dir_logged(tmp_path, caplog):

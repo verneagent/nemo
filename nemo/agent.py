@@ -24,7 +24,7 @@ import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Awaitable, Callable
 
-from . import cards, commands, messages, monitor, shell_command
+from . import cards, commands, messages, monitor, shell_command, turn_cards
 from .agent_factory import AGENT_KINDS, AgentKind, build_coding_agent, is_model_compatible
 from .coding_agent import CodingAgent, EndpointConfig
 from .channel import CardRef, Channel, IncomingMessage, TurnCardCtx
@@ -63,69 +63,16 @@ _CODEX_BACKEND_FAILURE_MARKERS = (
 TURN_CARD_ROLLOVER_BYTE_LIMIT = int(
   os.environ.get("NEMO_TURN_CARD_ROLLOVER_BYTE_LIMIT", "22000"))
 
-# Minimum seconds between working-card PATCHes driven by progress events. The
-# card is re-rendered on every event, and an agentic burst (tool call, result,
-# thinking, tool call…) meant several PATCHes per second — the window in which
-# Lark's edge started answering 403 for a full minute (2026-11-15,
-# oc_9d7ad8e2…). Progress refreshes coalesce; answer / notice / Done updates
-# are never throttled.
-PROGRESS_PATCH_MIN_INTERVAL = float(
-  os.environ.get("NEMO_PROGRESS_PATCH_MIN_INTERVAL", "1.0"))
-# Coalescing interval for the CardKit entity path: an element-level update is
-# far cheaper than a whole-card PATCH (one status patch / one timeline append),
-# so the same burst that made the legacy PATCH path hammer the edge can run at
-# a finer grain. Overridable per CARDKIT_PLAN.md Stage A.
-CARDKIT_PROGRESS_MIN_INTERVAL = float(
-  os.environ.get("NEMO_CARDKIT_MIN_INTERVAL", "0.25"))
-# Cadence of the working card's elapsed clock (entity transport only). The
-# status element used to be repainted only when the turn produced an event, so
-# a silent stretch (a long tool call, a slow first token) froze the ⏱ line and
-# the next event made it LEAP two or three seconds at once — which reads as
-# "the timer runs fast" even though every value is a true second count
-# (2026-12-12, oc_623b670a…: "体感过了一秒，它那边好像写了两秒"; the Done
-# card's elapsed matched the real turn duration on all six turns measured).
-# A fixed tick makes the clock a clock instead of an event byproduct.
-CARDKIT_CLOCK_INTERVAL = float(
-  os.environ.get("NEMO_CARDKIT_CLOCK_INTERVAL", "1.0"))
-
-
-@dataclasses.dataclass
-class _ElapsedClock:
-  """Liveness of one turn's elapsed ticker.
-
-  ``finished`` is flipped when the turn reaches its final card (Done, stopped,
-  error). The ticker checks it between ticks; the CHANNEL also refuses to
-  patch a card it has finalized, so a tick that is already in flight can never
-  repaint a finished card (a status patch has nothing to reassemble — it can
-  only write the one element).
-  """
-
-  finished: bool = False
-
-
-async def _run_elapsed_clock(
-  clock: _ElapsedClock,
-  tick: Callable[[], Awaitable[bool]],
-  interval: float,
-) -> None:
-  """Repaint the working card's ⏱ line once per ``interval``.
-
-  ``tick`` returns False when there is nothing left to tick (the card was
-  finalized or is not an entity card), which ends the clock. A failing tick is
-  logged and the clock keeps going: the elapsed line is cosmetic, and one bad
-  patch must not cost the rest of the turn its clock.
-  """
-  while not clock.finished:
-    await asyncio.sleep(interval)
-    if clock.finished:
-      return
-    try:
-      if not await tick():
-        return
-    except asyncio.CancelledError:
-      raise
-    except Exception as e:
-      log.debug("Elapsed clock tick failed: %s", e)
+# The main turn and a /fork branch share the live-card timing rules: the
+# progress throttle (per transport) and the elapsed clock. They live in
+# ``turn_cards`` because ``fork`` must not import this module (cycle).
+# Aliased here so the existing call sites and tests
+# (``mock.patch("nemo.agent.CARDKIT_CLOCK_INTERVAL")``,
+# ``mock.patch("nemo.agent._run_elapsed_clock")`) keep working.
+CARDKIT_PROGRESS_MIN_INTERVAL = turn_cards.CARDKIT_PROGRESS_MIN_INTERVAL
+CARDKIT_CLOCK_INTERVAL = turn_cards.CARDKIT_CLOCK_INTERVAL
+_ElapsedClock = turn_cards.ElapsedClock
+_run_elapsed_clock = turn_cards.run_elapsed_clock
 
 
 @dataclasses.dataclass
@@ -1182,11 +1129,14 @@ def _upload_body_as_file(
   final_text: str,
   build_card,
   patch,
+  send_text_fallback: Callable[[str], object] | None = None,
 ) -> CardRef:
   """Upload `final_text` as a .md file and patch the card with a short preview.
 
   Used as the terminal fallback when the body itself is too large to render
-  inline. Returns the resulting card handle.
+  inline. Returns the resulting card handle. This is the LAST card attempt,
+  so if it fails there is nothing left to render the answer into — the text
+  fallback posts it plainly rather than losing it.
   """
   try:
     import tempfile
@@ -1205,26 +1155,32 @@ def _upload_body_as_file(
     turn_card = patch(build_card(preview))
   except Exception as e:
     log.warning("Failed to send overflow fallback: %s", e)
+    if final_text and send_text_fallback is not None:
+      try:
+        send_text_fallback(final_text)
+        log.warning("Done card and file fallback both failed (%s) — "
+                    "answer sent as text", e)
+      except Exception as text_err:
+        log.error("Text fallback for the Done card failed too: %s", text_err)
   return turn_card
 
 
 def _build_working_card(
   channel: Channel, chat_id: str, *, elapsed: int = 0, **kwargs: object,
 ) -> JsonObject:
-  """Build a working-phase card for the transport this chat will use.
+  """Build the working-phase card (the CardKit entity card).
 
-  The entity card is a different SHAPE (an answer element + a status element
-  + an append-only timeline), not merely a different send call, so the
-  builder has to follow the transport the channel is going to use for this
-  chat. ``elapsed`` is the LEGACY card's header timer only — the entity card
-  renders the timer on the answer line, written directly by the elapsed
-  clock, so its builder does not take it. The Done card is always the
-  canonical ``build_turn_card`` so the final render is transport-neutral.
+  A thin wrapper over ``cards.build_working_card`` so a /fork branch and the
+  main turn name the same builder. ``channel``/``chat_id``/``elapsed`` are
+  accepted for the call sites' convenience — there is no transport choice
+  left to make, and the entity card renders its ⏱ on the answer line (the
+  elapsed clock writes it), not in a header. ``elapsed`` is unused here.
+  ``chat_id`` is NOT: it is baked into the Stop / AskUserQuestion buttons'
+  ``value.chat_id``, and dropping it left every main-turn button routing on
+  a fallback the relay only sometimes provides.
   """
-  if channel.cardkit_entity_ready(chat_id):
-    return cards.build_entity_working_card(chat_id=chat_id, **kwargs)
-  return cards.build_turn_card(
-    "working", chat_id=chat_id, elapsed=elapsed, **kwargs)
+  del channel, elapsed
+  return cards.build_working_card(chat_id=chat_id, **kwargs)
 
 
 def _update_done_card_with_fallback(
@@ -1242,6 +1198,7 @@ def _update_done_card_with_fallback(
   register_msg,
   compact_notice: str = "",
   answered_questions=None,
+  send_text_fallback: Callable[[str], object] | None = None,
 ) -> CardRef:
   """Update the done card with tiered fallback; return the resulting handle.
 
@@ -1255,6 +1212,10 @@ def _update_done_card_with_fallback(
     is bounded) — that goes straight to the body-as-file fallback.
   - A transport blip (exception) still retries with a truncated preview, then
     the file fallback, as before.
+  - If the card cannot be written at all, there is no second card transport
+    to fall back to — but the ANSWER must not be lost, so it is posted as
+    plain text (``send_text_fallback``). A cardless turn is the only
+    degradation left.
   """
   # Preserve the full timeline as a file when the inline panel was trimmed.
   if cards.timeline_overflows(thinking):
@@ -1295,7 +1256,8 @@ def _update_done_card_with_fallback(
       return turn_card
     return _upload_body_as_file(
       channel=channel, chat_id=chat_id, turn_card=turn_card,
-      final_text=combined, build_card=_build, patch=_patch)
+      final_text=combined, build_card=_build, patch=_patch,
+      send_text_fallback=send_text_fallback)
 
   try:
     return _patch(full_card)
@@ -1308,6 +1270,13 @@ def _update_done_card_with_fallback(
     isinstance(first_err, urllib.error.HTTPError)
     and first_err.code in (401, 403, 404)
   ) or not final_text:
+    if final_text and send_text_fallback is not None:
+      try:
+        send_text_fallback(final_text)
+        log.warning("Done card unwritable (%s) — answer sent as text",
+                    first_err)
+      except Exception as text_err:
+        log.error("Text fallback for the Done card failed too: %s", text_err)
     return turn_card
 
   preview_card = _build(_truncate_for_preview(combined))
@@ -1319,7 +1288,8 @@ def _update_done_card_with_fallback(
 
   return _upload_body_as_file(
     channel=channel, chat_id=chat_id, turn_card=turn_card,
-    final_text=combined, build_card=_build, patch=_patch)
+    final_text=combined, build_card=_build, patch=_patch,
+    send_text_fallback=send_text_fallback)
 
 
 async def _handle_turn_error(
@@ -3970,13 +3940,12 @@ async def main_loop(
       _turn_active_start = 0
       _turn_steps: list[cards.ThinkingStep] = []
       # Stage C live reveal: the answer text that has ACTUALLY arrived this
-      # turn, plus the send watermark/throttle. Deltas are accumulated here
-      # and forwarded at most ~8 times per second — the channel coalesces
-      # further. Nothing is ever paced or padded: no deltas → no reveal, and
-      # the answer lands whole with Done (exactly as it arrived).
-      _turn_live_answer = ""
-      _turn_live_sent = 0
-      _turn_live_at = 0.0
+      # turn, plus the send watermark/throttle. The state machine is shared
+      # with a /fork branch (``turn_cards.LiveAnswer``) so the two renderers
+      # cannot drift; only the paint callback differs. Nothing is ever paced
+      # or padded: no deltas → no reveal, and the answer lands whole with
+      # Done (exactly as it arrived).
+      _turn_live = turn_cards.LiveAnswer()
       # What the ⏱ answer line shows RIGHT NOW: the answer text as it
       # streams, or — while the model is still reasoning — a grey tail of the
       # newest thinking block (cards.thinking_preview). The answer stream, the
@@ -4015,7 +3984,7 @@ async def main_loop(
       _turn_status_notice = ""
       # When the working card was last PATCHed purely from a progress event
       # (monotonic). Used to coalesce progress refreshes — see
-      # PROGRESS_PATCH_MIN_INTERVAL.
+      # CARDKIT_PROGRESS_MIN_INTERVAL.
       _last_progress_patch = 0.0
 
       async def _update_interrupt_card(phase: str) -> None:
@@ -4124,10 +4093,7 @@ async def main_loop(
         if _turn_interrupt_phase:
           return
         if not force:
-          interval = (
-            CARDKIT_PROGRESS_MIN_INTERVAL
-            if channel.cardkit_entity_ready(chat_id)
-            else PROGRESS_PATCH_MIN_INTERVAL)
+          interval = CARDKIT_PROGRESS_MIN_INTERVAL
           now = time.monotonic()
           if now - _last_progress_patch < interval:
             return
@@ -4301,7 +4267,7 @@ async def main_loop(
         nonlocal _turn_status_tool
         nonlocal _turn_rate_limit_notice, _turn_compact_notice
         nonlocal _turn_status_notice, _turn_saw_tool
-        nonlocal _turn_live_answer, _turn_live_sent, _turn_live_at
+        nonlocal _turn_live
         nonlocal _turn_preview
 
         if isinstance(event, ProgressEvent):
@@ -4361,24 +4327,14 @@ async def main_loop(
           # without a card (text-only reply) has nothing to grow. Without
           # deltas (any other adapter) this never fires and the answer lands
           # whole with Done, exactly as it arrived.
-          if event.reset:
-            # A new assistant message began. Its text REPLACES the preview:
-            # leaving the previous message (usually narration before a tool
-            # call) in the buffer glued it to the front of the streaming
-            # answer until the completed message arrived.
-            _turn_live_answer = ""
-            _turn_live_sent = 0
-          _turn_live_answer += event.delta
-          _turn_preview = _turn_live_answer
-          if _turn_card_ref is not None:
-            now = time.monotonic()
-            if (now - _turn_live_at >= 0.12
-                or len(_turn_live_answer) - _turn_live_sent >= 40):
-              _turn_live_sent = len(_turn_live_answer)
-              _turn_live_at = now
-              _await_channel(channel.live_turn_answer(
-                _turn_card_ref, _turn_preview,
-                elapsed=int(time.time() - _turn_start)))
+          push = _turn_live.on_delta(
+            event.delta, reset=event.reset, now=time.monotonic(),
+            active=_turn_card_ref is not None)
+          _turn_preview = _turn_live.text
+          if push:
+            _await_channel(channel.live_turn_answer(
+              _turn_card_ref, _turn_preview,
+              elapsed=int(time.time() - _turn_start)))
 
         elif isinstance(event, AnswerEvent):
           _turn_steps.append(cards.ThinkingStep("answer", event.text))
@@ -4386,10 +4342,8 @@ async def main_loop(
           # its full text (the earlier deltas were pieces of it) and show it
           # once. A turn with narration before a tool call replaces the
           # narration with the newest complete message this way.
-          _turn_live_answer = event.text
-          _turn_preview = _turn_live_answer
-          _turn_live_sent = len(_turn_live_answer)
-          _turn_live_at = time.monotonic()
+          _turn_live.on_answer(event.text, now=time.monotonic())
+          _turn_preview = _turn_live.text
           if _turn_card_ref is not None:
             _await_channel(channel.live_turn_answer(
               _turn_card_ref, _turn_preview,
@@ -4538,6 +4492,8 @@ async def main_loop(
               await_channel=_await_channel,
               register_msg=_register_msg,
               answered_questions=list(channel.turn_ctx.answered_questions),
+              send_text_fallback=lambda text: _await_channel(
+                _send_response(channel, chat_id, text, db)),
             ))
             if _turn_card_id != prev_id and _turn_card_segments:
               _turn_card_segments[-1].message_id = _turn_card_id
@@ -4608,9 +4564,8 @@ async def main_loop(
       sdk_task = asyncio.create_task(
         coding_agent.run_turn(prompt_for_agent, _on_event)
       )
-      if channel.cardkit_entity_ready(chat_id):
-        elapsed_task = asyncio.create_task(_run_elapsed_clock(
-          _elapsed_clock, _elapsed_tick, CARDKIT_CLOCK_INTERVAL))
+      elapsed_task = asyncio.create_task(_run_elapsed_clock(
+        _elapsed_clock, _elapsed_tick, CARDKIT_CLOCK_INTERVAL))
 
       # Concurrent signal watcher: read events during SDK execution
       signal_detected = None

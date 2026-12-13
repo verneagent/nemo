@@ -151,6 +151,38 @@ def test_uuid_conflict_is_an_idempotent_success():
   assert not entity.degraded
 
 
+def test_a_server_internal_error_is_retried_with_the_same_uuid():
+  """300308 "Server Internal Error" says NOTHING about the entity: the
+  server failed, the request is fine. Degrading on the first one froze a
+  live rollover card for the rest of a 20-minute turn (the chat kept a
+  "Working…" card above the replacement). Retry with the same uuid so a
+  server that DID apply the op answers 200770 (idempotent no-op)."""
+  err = api.CardKitServerError(300308, "Server Internal Error")
+  with patch("nemo.lark.cardkit.api.cardkit_patch_element",
+             side_effect=[err, None]) as mock_patch:
+    entity = CardEntity("tok", "card_1")
+    entity.patch_element("status", {"content": "x"})
+  assert mock_patch.call_count == 2
+  first, second = mock_patch.call_args_list
+  assert first.kwargs["uuid"] == second.kwargs["uuid"]
+  assert first.kwargs["sequence"] == second.kwargs["sequence"]
+  assert not entity.degraded
+
+
+def test_a_persistent_server_internal_error_still_degrades():
+  """Two 300308s in a row mean the entity (or its shard) really is
+  unwritable; the caller must replace the card rather than keep retrying
+  a dead message for the rest of the turn."""
+  err = api.CardKitServerError(300308, "Server Internal Error")
+  with patch("nemo.lark.cardkit.api.cardkit_patch_element",
+             side_effect=[err, err]) as mock_patch:
+    entity = CardEntity("tok", "card_1")
+    with pytest.raises(CardKitDegradedError, match="server error persisted"):
+      entity.patch_element("status", {"content": "x"})
+  assert mock_patch.call_count == 2
+  assert entity.degraded
+
+
 @pytest.mark.parametrize("error,match", [
     (api.CardKitSequenceError(300317, "seq"), "sequence conflict"),
     (api.CardKitEntityExpiredError(200750, "expired"), "expired"),

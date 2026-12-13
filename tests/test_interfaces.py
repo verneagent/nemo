@@ -149,15 +149,10 @@ def test_channel_send_text():
 # ---------------------------------------------------------------------------
 # Turn-card transport defaults (CARDKIT_PLAN.md Stage A2)
 #
-# The defaults ARE the legacy transport: a Channel that never hears of
-# CardKit must keep working unchanged, and must never let an entity ref
-# reach the legacy PATCH path (which destroys the entity — gate G1).
+# The defaults are the minimal implementation a non-Lark channel inherits;
+# LarkChannel overrides them with the CardKit entity transport (the only
+# turn-card transport there).
 # ---------------------------------------------------------------------------
-
-def test_cardkit_entity_ready_defaults_false():
-  ch = FakeChannel()
-  assert ch.cardkit_entity_ready("oc_1") is False
-
 
 def test_send_turn_card_defaults_to_a_plain_send():
   async def _run():

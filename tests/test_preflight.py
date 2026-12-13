@@ -5,11 +5,12 @@ import json
 import logging
 import urllib.error
 
+import pytest
 from unittest.mock import patch, MagicMock
 import nemo.preflight as preflight
 from nemo.preflight import (
+  CardKitUnavailableError,
   run_preflight,
-  cardkit_enabled,
   probe_cardkit,
   announce_cardkit_capability,
 )
@@ -178,143 +179,92 @@ def test_probe_never_raises_on_token_failure():
   assert "bad creds" in detail
 
 
-# --- cardkit_enabled gating -------------------------------------------------
+# --- announce_cardkit_capability: the hard requirement ---------------------
 
-def test_cardkit_enabled_by_default():
-  assert cardkit_enabled("oc_x", env={}) is True
-
-
-def test_cardkit_kill_switch():
-  assert cardkit_enabled("oc_x", env={"NEMO_CARDKIT": "0"}) is False
-
-
-def test_cardkit_canary_hit():
-  env = {"NEMO_CARDKIT_CHATS": "oc_a, oc_b"}
-  assert cardkit_enabled("oc_b", env=env) is True
-
-
-def test_cardkit_canary_miss():
-  env = {"NEMO_CARDKIT_CHATS": "oc_a, oc_b"}
-  assert cardkit_enabled("oc_c", env=env) is False
-
-
-def test_cardkit_kill_switch_wins_over_canary():
-  env = {"NEMO_CARDKIT": "0", "NEMO_CARDKIT_CHATS": "oc_a"}
-  assert cardkit_enabled("oc_a", env=env) is False
-
-
-# --- announce_cardkit_capability: the degradation path ----------------------
-
-def test_announce_off_when_disabled(monkeypatch, caplog):
-  monkeypatch.setenv("NEMO_CARDKIT", "0")
-  with patch("nemo.preflight.probe_cardkit") as mock_probe:
-    with caplog.at_level(logging.INFO, logger="nemo.preflight"):
-      result = announce_cardkit_capability(
-        {"app_id": "id", "app_secret": "secret"}, "oc_x")
-  assert result == "off"
-  mock_probe.assert_not_called()
-  assert "legacy card transport" in caplog.text
-
-
-def test_announce_missing_warns_and_returns(monkeypatch, caplog):
-  monkeypatch.setenv("NEMO_CARDKIT", "1")
-  with patch("nemo.preflight.probe_cardkit",
-             return_value=("missing", "Access denied ... "
-                                    "[cardkit:card:write]")):
-    with caplog.at_level(logging.WARNING, logger="nemo.preflight"):
-      result = announce_cardkit_capability(
-        {"app_id": "id", "app_secret": "secret"}, "oc_x")
-  assert result == "missing"
-  assert "legacy card transport" in caplog.text
-
-
-def test_announce_ok_logs_info(monkeypatch, caplog):
-  monkeypatch.setenv("NEMO_CARDKIT", "1")
+def test_announce_ok_logs_info(caplog):
   with patch("nemo.preflight.probe_cardkit",
              return_value=("ok", "scope authorized")):
     with caplog.at_level(logging.INFO, logger="nemo.preflight"):
       result = announce_cardkit_capability(
-        {"app_id": "id", "app_secret": "secret"}, "oc_x")
+        {"app_id": "id", "app_secret": "secret"})
   assert result == "ok"
+  assert "CardKit capability: ok" in caplog.text
 
 
-@patch("nemo.lark.api.get_chat_info", return_value={"chat_id": "oc_123"})
-@patch("nemo.lark.api.get_bot_info", return_value={"open_id": "ou_bot"})
-@patch("nemo.lark.auth.get_token", return_value="tok123")
-def test_cardkit_missing_does_not_block_startup(mock_token, mock_bot,
-                                                mock_chat, monkeypatch,
-                                                caplog):
-  """Phase 0 exit criterion: with the scope missing, the legacy path still
-  starts — run_preflight stays green and the probe only warns."""
-  monkeypatch.delenv("NEMO_CARDKIT", raising=False)
-  monkeypatch.delenv("NEMO_CARDKIT_CHATS", raising=False)
-  errors = run_preflight({"app_id": "id", "app_secret": "secret"},
-                         chat_id="oc_123")
-  assert errors == []
+def test_a_missing_scope_refuses_startup():
+  """A definitive scope denial is a STARTUP FAILURE, not a degraded mode.
+
+  There is one card transport; a process that cannot render a card must not
+  pretend to serve the chat. The message names the scope to grant.
+  """
   with patch("nemo.preflight.probe_cardkit",
-             return_value=("missing", "Access denied")):
-    with caplog.at_level(logging.WARNING, logger="nemo.preflight"):
-      capability = announce_cardkit_capability(
-        {"app_id": "id", "app_secret": "secret"}, "oc_123")
-  assert capability == "missing"
-  assert "legacy card transport" in caplog.text
+             return_value=("missing", "Access denied ... "
+                                    "[cardkit:card:write]")):
+    with pytest.raises(CardKitUnavailableError,
+                       match="cardkit:card:write"):
+      announce_cardkit_capability(
+        {"app_id": "id", "app_secret": "secret"})
 
 
-# ---------------------------------------------------------------------------
-# cardkit_ready — the entity-transport gate (CARDKIT_PLAN.md §2.6/§5.2).
-# The startup probe is cached once; the per-chat gate reads the cache and
-# never probes (a network round-trip must not sit on a turn's hot path).
-# ---------------------------------------------------------------------------
-
-def test_cardkit_ready_false_until_probed(monkeypatch):
-  """Not probed yet → legacy transport. A missed announce degrades
-  instead of guessing."""
-  monkeypatch.delenv("NEMO_CARDKIT", raising=False)
-  monkeypatch.delenv("NEMO_CARDKIT_CHATS", raising=False)
-  with patch.object(preflight, "_cached_capability", None):
-    assert not preflight.cardkit_ready("oc_1")
+def test_a_missing_scope_is_not_retried():
+  """Retrying cannot grant a scope — one call, then fail."""
+  with patch("nemo.preflight.probe_cardkit",
+             return_value=("missing", "denied")) as probe, \
+       patch("nemo.preflight.time.sleep") as sleep:
+    with pytest.raises(CardKitUnavailableError):
+      announce_cardkit_capability({"app_id": "id", "app_secret": "s"})
+  assert probe.call_count == 1
+  sleep.assert_not_called()
 
 
-def test_cardkit_ready_requires_ok_probe(monkeypatch):
-  monkeypatch.delenv("NEMO_CARDKIT", raising=False)
-  monkeypatch.delenv("NEMO_CARDKIT_CHATS", raising=False)
-  with patch.object(preflight, "_cached_capability", "ok"):
-    assert preflight.cardkit_ready("oc_1")
-  with patch.object(preflight, "_cached_capability", "missing"):
-    assert not preflight.cardkit_ready("oc_1")
-  with patch.object(preflight, "_cached_capability", "unknown"):
-    assert not preflight.cardkit_ready("oc_1")
+def test_an_unknown_probe_is_retried_and_then_succeeds():
+  """The probe runs ONCE at startup, so a single edge/WAF blip or network
+  hiccup must not crash-loop the daemon: "unknown" is retried."""
+  with patch("nemo.preflight.probe_cardkit",
+             side_effect=[("unknown", "HTTPError 403"),
+                          ("ok", "scope authorized")]) as probe, \
+       patch("nemo.preflight.time.sleep"):
+    assert announce_cardkit_capability(
+      {"app_id": "id", "app_secret": "s"}) == "ok"
+  assert probe.call_count == 2
 
 
-def test_cardkit_ready_respects_canary_and_kill_switch(monkeypatch):
-  monkeypatch.setenv("NEMO_CARDKIT_CHATS", "oc_a, oc_b")
-  with patch.object(preflight, "_cached_capability", "ok"):
-    assert preflight.cardkit_ready("oc_a")
-    assert not preflight.cardkit_ready("oc_c")
-  monkeypatch.setenv("NEMO_CARDKIT", "0")
-  with patch.object(preflight, "_cached_capability", "ok"):
-    assert not preflight.cardkit_ready("oc_a")
+def test_an_unknown_probe_refuses_startup_after_the_retries():
+  with patch("nemo.preflight.probe_cardkit",
+             return_value=("unknown", "edge 403")) as probe, \
+       patch("nemo.preflight.time.sleep") as sleep:
+    with pytest.raises(CardKitUnavailableError, match="unknown"):
+      announce_cardkit_capability({"app_id": "id", "app_secret": "s"})
+  assert probe.call_count == preflight._PROBE_ATTEMPTS
+  assert sleep.call_count == preflight._PROBE_ATTEMPTS - 1
 
 
-def test_announce_caches_the_probe_outcome(monkeypatch):
-  monkeypatch.delenv("NEMO_CARDKIT", raising=False)
-  monkeypatch.delenv("NEMO_CARDKIT_CHATS", raising=False)
+def test_control_without_the_retry_a_single_blip_refuses_startup():
+  """Permanent control: zero retries turns the same single blip into the
+  refusal — proving the retry (not the probe) is what saves startup."""
+  with patch.object(preflight, "_PROBE_ATTEMPTS", 1), \
+       patch("nemo.preflight.probe_cardkit",
+             side_effect=[("unknown", "edge 403"),
+                          ("ok", "scope authorized")]) as probe:
+    with pytest.raises(CardKitUnavailableError):
+      announce_cardkit_capability({"app_id": "id", "app_secret": "s"})
+  assert probe.call_count == 1
+
+
+def test_cardkit_stream_enabled_is_only_the_kill_switch(monkeypatch):
+  """Streaming is optional; the transport is not. Only the stream kill
+  switch remains."""
+  monkeypatch.delenv("NEMO_CARDKIT_STREAM", raising=False)
+  assert preflight.cardkit_stream_enabled() is True
+  monkeypatch.setenv("NEMO_CARDKIT_STREAM", "0")
+  assert preflight.cardkit_stream_enabled() is False
+
+
+def test_announce_caches_the_probe_outcome():
   with patch.object(preflight, "_cached_capability", None), \
        patch.object(preflight, "_cached_detail", ""), \
        patch("nemo.preflight.probe_cardkit", return_value=("ok", "d")):
     assert announce_cardkit_capability(
-        {"app_id": "id", "app_secret": "s"}, "oc_1") == "ok"
-    assert preflight.cardkit_ready("oc_1")
+        {"app_id": "id", "app_secret": "s"}) == "ok"
     capability, detail = preflight.cardkit_capability()
     assert (capability, detail) == ("ok", "d")
-
-
-def test_announce_off_clears_the_cache_and_skips_the_probe(monkeypatch):
-  monkeypatch.setenv("NEMO_CARDKIT", "0")
-  with patch.object(preflight, "_cached_capability", "ok"), \
-       patch("nemo.preflight.probe_cardkit",
-             return_value=("ok", "d")) as mock_probe:
-    assert announce_cardkit_capability(
-        {"app_id": "id", "app_secret": "s"}, "oc_1") == "off"
-    mock_probe.assert_not_called()  # disabled → no network probe at all
-    assert not preflight.cardkit_ready("oc_1")

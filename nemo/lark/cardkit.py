@@ -208,6 +208,18 @@ class CardEntity:
         self._degrade("entity expired (14-day lifetime)", e)
       except api.CardKitEntityAbsentError as e:
         self._degrade("entity absent", e)
+      except api.CardKitServerError as e:
+        # 300308 Server Internal Error: the server failed, the request and
+        # the entity are not implicated. Retry with the SAME uuid — if the
+        # first attempt did apply, the server answers 200770 (idempotent
+        # no-op) instead of acting twice. Only a PERSISTENT server error
+        # means this entity can no longer be written.
+        transient_attempts += 1
+        if transient_attempts > _MAX_TRANSIENT_ATTEMPTS:
+          self._degrade(f"server error persisted (code={e.code})", e)
+        log.warning("cardkit %s: server internal error (%s) — retrying "
+                    "with same uuid=%s seq=%d", self._card_id, e, op_uuid,
+                    sequence)
       except api.CardKitError as e:
         # Unclassified business error (200810 interaction, 200860 size,
         # 300302 update_multi, ...). Every one of them means "this entity

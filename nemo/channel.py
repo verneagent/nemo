@@ -90,10 +90,15 @@ class CardRef:
   entity's element structure (Phase 0 gate G1, verified live 2026-12-11),
   so a channel that receives an entity ref it cannot serve must refuse
   loudly rather than fall back.
+
+  ``anchor`` is the message a REPLACEMENT card must reply to (a /fork
+  branch's card is a threaded reply; a recovery that posted at the chat root
+  would pull the card out of its thread). Empty means a plain chat send.
   """
 
   message_id: str
   card_id: str = ""
+  anchor: str = ""
 
 
 @dataclass
@@ -175,19 +180,11 @@ class Channel(ABC):
 
   # --- Turn-card transport (CARDKIT_PLAN.md Stage A) ------------------------
   #
-  # The agent talks to the turn card through these three methods; the
-  # defaults below ARE the legacy transport, so a channel that does not
-  # implement the entity path needs no changes at all. LarkChannel
-  # overrides them to route through CardKit entities when
-  # ``preflight.cardkit_ready`` says the app may use them.
-
-  def cardkit_entity_ready(self, chat_id: str = "") -> bool:
-    """Whether this channel can host turn cards as CardKit entities here.
-
-    Default False: the agent then sends and updates cards through the
-    legacy message transport for this chat.
-    """
-    return False
+  # The agent talks to the turn card through these methods. The defaults
+  # below are the minimal implementations a non-Lark channel gets for free;
+  # ``LarkChannel`` overrides them with the CardKit entity transport, which
+  # is the ONLY turn-card transport there (startup refuses without the
+  # cardkit:card:write scope — see ``preflight.announce_cardkit_capability``).
 
   async def tick_entity_clock(self, ref: CardRef, content: str) -> bool:
     """Patch only the working card's answer element; False ends the clock.
@@ -342,6 +339,18 @@ class Channel(ABC):
     """
     return False
 
+  async def send_text_in_thread(
+    self, anchor_message_id: str, text: str,
+  ) -> str:
+    """Post plain text as a threaded reply; returns the message id.
+
+    The last-resort delivery path for a /fork branch: when its only card
+    transport fails at Done, the answer still has to reach the user — and it
+    must land in the branch, not at the chat root. Only meaningful when
+    ``supports_threads()`` — default raises.
+    """
+    raise NotImplementedError("channel does not support threads")
+
   async def send_card_in_thread(
     self, anchor_message_id: str, card: JsonObject,
   ) -> tuple[str, str]:
@@ -352,6 +361,21 @@ class Channel(ABC):
     Only meaningful when ``supports_threads()`` — default raises.
     """
     raise NotImplementedError("channel does not support threads")
+
+  async def send_turn_card_in_thread(
+    self, anchor_message_id: str, card: JsonObject,
+  ) -> tuple[CardRef, str]:
+    """Send a TURN card as a threaded reply; returns ``(ref, thread_id)``.
+
+    The threaded twin of ``send_turn_card``: a /fork branch's cards must land
+    inside its sub-thread, and they must use the same transport the main turn
+    uses, or one chat shows two different card shapes. Default: the legacy
+    threaded send (the ref carries only the message_id). Channels with an
+    entity transport override this to create + send an entity.
+    """
+    message_id, thread_id = await self.send_card_in_thread(
+      anchor_message_id, card)
+    return CardRef(message_id=message_id), thread_id
 
   async def update_workspace_tag(self, project_dir: str) -> None:
     """Update the workspace tag for the current chat. No-op by default."""

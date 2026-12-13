@@ -537,12 +537,12 @@ def main():
         _startup_fail(f"Preflight error: {err}")
       return 1
 
-    # CardKit capability probe (CARDKIT_PLAN.md Phase 0). Degrade-only:
-    # a missing cardkit:card:write scope or an unreachable probe logs a
-    # warning and startup continues on the legacy card transport — it must
-    # never fail startup (the plan's Phase 0 exit criterion). Never raises.
+    # CardKit is REQUIRED (one card transport). A missing scope, or a probe
+    # that stays inconclusive after its retries, refuses startup here —
+    # before any chat message is read — instead of running a second card
+    # kind nobody asked for.
     from .preflight import announce_cardkit_capability
-    announce_cardkit_capability(credentials, chat_id)
+    announce_cardkit_capability(credentials)
   except Exception as e:
     log.error("Startup failed: %s: %s", type(e).__name__, e, exc_info=True)
     print(f"Error: nemo startup failed: {type(e).__name__}: {e}",

@@ -15,7 +15,8 @@ from nemo.cards import (
   tool_use_summary, monitor_cadence, _elapsed_title, _elapsed_text,
   _usage_text,
   _collapsible_thinking, _render_tool_lines,
-  build_entity_working_card, entity_status_content, entity_answer_content,
+  build_entity_working_card, build_stale_card,
+  entity_status_content, entity_answer_content,
   thinking_preview,
   entity_step_element, entity_step_id, entity_timeline_children,
   ANSWER_ELEMENT_ID, STATUS_ELEMENT_ID, TIMELINE_ELEMENT_ID,
@@ -3093,3 +3094,23 @@ def test_the_entity_card_renders_the_native_thinking_panel_collapsed():
   # whole on every refresh (no client state can survive that), so open is
   # the only readable declaration there.
   assert _panel(build_turn_card("working", steps=steps))["expanded"] is True
+
+
+def test_a_stale_card_is_one_grey_pointer_note():
+  """A card this process abandoned is retired to a one-line pointer.
+
+  It carries no header and no interactivity — just the grey note telling
+  the reader the result is on the new card below, so the chat never keeps
+  a frozen "Working…" render above a done one.
+  """
+  card = build_stale_card("entity degraded")
+  assert "header" not in card
+  elements = card["body"]["elements"]
+  assert len(elements) == 1
+  assert elements[0]["tag"] == "markdown"
+  assert "已失效" in elements[0]["content"]
+  assert elements[0]["content"].startswith("<font color='grey'>")
+  # The internal reason stays in the log; it must not leak onto the card.
+  assert "entity degraded" not in elements[0]["content"]
+  # One line: an inline <font> cannot span a paragraph break.
+  assert "\n" not in elements[0]["content"]

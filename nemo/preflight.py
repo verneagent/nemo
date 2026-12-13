@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 import urllib.error
 import urllib.request
 from typing import Literal
@@ -28,10 +29,9 @@ _SCOPE_MISSING_CODE = 99991672
 _ENTITY_ABSENT_CODE = 200740
 
 #: The capability probed at startup by ``announce_cardkit_capability``.
-#: ``None`` means "not probed yet" — ``cardkit_ready`` then stays False, so
-#: a missed announce degrades to the legacy transport instead of guessing
-#: (CARDKIT_PLAN.md §5.2). The probe runs ONCE at startup: it is a network
-#: round-trip and must never sit on a turn's hot path.
+#: The probe runs ONCE at startup (a network round-trip must never sit on a
+#: turn's hot path) and a non-ok outcome is a STARTUP FAILURE now — the
+#: value is kept only for diagnostics (``cardkit_capability``).
 _cached_capability: CardKitCapability | None = None
 _cached_detail: str = ""
 
@@ -81,22 +81,21 @@ def run_preflight(credentials: dict[str, str], chat_id: str = "") -> list[str]:
 # CardKit capability probe (CARDKIT_PLAN.md Phase 0, deliverable 3)
 # ---------------------------------------------------------------------------
 
-def cardkit_enabled(chat_id: str = "",
-                    env: dict[str, str] | None = None) -> bool:
-  """Whether this process may use the CardKit transport (CARDKIT_PLAN.md §5.1).
+class CardKitUnavailableError(RuntimeError):
+  """This app cannot use the CardKit transport, which is now REQUIRED.
 
-  ``NEMO_CARDKIT=0`` forces the full legacy path. ``NEMO_CARDKIT_CHATS`` is
-  a comma-separated canary allowlist: when non-empty, only the listed chats
-  may use CardKit; empty means all chats.
+  There is exactly one card transport. A daemon that cannot create and send
+  card entities cannot render a turn, so startup REFUSES instead of silently
+  running a second card kind (the legacy working-card transport was removed
+  2026-12-13). Grant the app ``cardkit:card:write`` and start again.
   """
-  e = os.environ if env is None else env
-  if e.get("NEMO_CARDKIT", "1").strip() == "0":
-    return False
-  canary = e.get("NEMO_CARDKIT_CHATS", "").strip()
-  if canary:
-    allowed = {c.strip() for c in canary.split(",") if c.strip()}
-    return chat_id in allowed
-  return True
+
+
+#: The startup probe is the ONLY place the scope is checked, so a transient
+#: edge/WAF block must not cost the daemon its startup: "unknown" is retried
+#: (1s, 2s) before it counts. "missing" is definitive and is not retried.
+_PROBE_ATTEMPTS = 3
+_PROBE_RETRY_DELAY = 1.0
 
 
 def probe_cardkit(app_id: str, app_secret: str,
@@ -152,56 +151,54 @@ def probe_cardkit(app_id: str, app_secret: str,
   return "unknown", f"code={code} msg={msg}"
 
 
-def announce_cardkit_capability(credentials: dict[str, str],
-                                chat_id: str = "") -> str:
-  """Probe CardKit once at startup, cache the outcome, and log it. Never raises.
+def announce_cardkit_capability(
+    credentials: dict[str, str]) -> CardKitCapability:
+  """Probe CardKit once at startup and REQUIRE it.
 
-  Returns ``"off"`` when CardKit is disabled by configuration, otherwise
-  the probe's capability (``"ok"`` / ``"missing"`` / ``"unknown"``).
-  A non-ok result means the process runs the legacy card transport —
-  a degraded start by design (CARDKIT_PLAN.md §5.2), never a startup
-  failure: ``run_preflight``'s error list stays reserved for checks
-  whose failure makes the daemon unable to serve at all.
+  Returns ``"ok"`` or raises :class:`CardKitUnavailableError`. There is one
+  card transport, so a process that cannot use CardKit has no way to render
+  a turn: refusing here is the honest failure, and it happens before any
+  chat message is read.
+
+  ``"missing"`` (Lark's 99991672 scope denial) is definitive — retrying
+  cannot grant a scope — so it fails immediately with the grant hint.
+  ``"unknown"`` (network blip, edge/WAF block, unexpected body) is retried
+  over ``_PROBE_ATTEMPTS``, because the probe runs ONCE and a single flaky
+  round-trip must not crash-loop the daemon.
   """
   global _cached_capability, _cached_detail
-  if not cardkit_enabled(chat_id):
-    log.info("CardKit disabled by configuration — legacy card transport")
-    _cached_capability = None
-    _cached_detail = "disabled by configuration"
-    return "off"
-  capability, detail = probe_cardkit(
-    credentials.get("app_id", ""), credentials.get("app_secret", ""))
-  _cached_capability = capability
-  _cached_detail = detail
-  if capability == "ok":
-    log.info("CardKit capability: ok")
-  else:
-    log.warning(
-      "CardKit capability: %s (%s) — running legacy card transport",
-      capability, detail)
-  return capability
+  capability: CardKitCapability = "unknown"
+  detail = ""
+  for attempt in range(_PROBE_ATTEMPTS):
+    if attempt:
+      time.sleep(_PROBE_RETRY_DELAY * (2 ** (attempt - 1)))
+    capability, detail = probe_cardkit(
+      credentials.get("app_id", ""), credentials.get("app_secret", ""))
+    _cached_capability = capability
+    _cached_detail = detail
+    if capability == "ok":
+      log.info("CardKit capability: ok (%s)", detail)
+      return capability
+    if capability == "missing":
+      break
+    log.warning("CardKit probe: %s (%s) — attempt %d/%d",
+                capability, detail, attempt + 1, _PROBE_ATTEMPTS)
+  message = (
+    f"CardKit is required but unavailable ({capability}: {detail}). "
+    "Grant the app the cardkit:card:write scope and restart. "
+    "Nemo has one card transport; it will not start without it.")
+  log.error("%s", message)
+  raise CardKitUnavailableError(message)
 
 
-def cardkit_ready(chat_id: str = "") -> bool:
-  """Whether this chat may use the CardKit entity transport right now.
+def cardkit_stream_enabled() -> bool:
+  """Whether Stage B's typewriter answer is enabled.
 
-  True only when BOTH hold: configuration enables CardKit for this chat
-  (``cardkit_enabled``, incl. the ``NEMO_CARDKIT_CHATS`` canary) and the
-  startup probe answered ``"ok"``. Not probed yet → False: the daemon
-  runs the legacy transport rather than guessing (§5.2).
+  The transport itself is mandatory (see ``announce_cardkit_capability``);
+  this is only the independent ``NEMO_CARDKIT_STREAM=0`` kill switch for the
+  live answer reveal.
   """
-  return cardkit_enabled(chat_id) and _cached_capability == "ok"
-
-
-def cardkit_stream_enabled(chat_id: str = "") -> bool:
-  """Whether Stage B's typewriter answer is enabled for this chat.
-
-  Requires the entity transport (streaming_mode lives on the entity) and the
-  independent ``NEMO_CARDKIT_STREAM=0`` kill switch (CARDKIT_PLAN.md §5.1).
-  """
-  if os.environ.get("NEMO_CARDKIT_STREAM", "1").strip() == "0":
-    return False
-  return cardkit_ready(chat_id)
+  return os.environ.get("NEMO_CARDKIT_STREAM", "1").strip() != "0"
 
 
 def cardkit_capability() -> tuple[CardKitCapability | None, str]:

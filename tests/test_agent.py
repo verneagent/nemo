@@ -31,6 +31,7 @@ from nemo.agent import (
   _restart_model_arg,
   _send_response,
   _should_send_plain_text,
+  _build_working_card,
   _update_done_card_with_fallback,
   IdleTurnBudget,
   MonitorCard,
@@ -132,11 +133,7 @@ class _FakeChannel:
     return await self.update_card(card_id, card)
 
   # The turn-card transport contract (Channel defaults): this fake is not a
-  # Channel subclass, so it spells out the legacy fallbacks too. A test that
-  # wants the entity path overrides these and reports readiness.
-  def cardkit_entity_ready(self, _chat_id=""):
-    return False
-
+  # Channel subclass, so it spells out the defaults too.
   async def send_turn_card(self, chat_id, card):
     return CardRef(message_id=await self.send_card(chat_id, card))
 
@@ -145,6 +142,19 @@ class _FakeChannel:
       return CardRef(message_id=await self.update_card(ref.message_id, card))
     return CardRef(
       message_id=await self.update_progress_card(ref.message_id, card))
+
+  async def send_text_in_thread(self, anchor_message_id, text):
+    # A /fork's last-resort delivery (Channel default). The main loop never
+    # opens a branch; present so the conformance test below stays honest.
+    del anchor_message_id
+    return await self.send_text(self.chat_id, text)
+
+  # Threaded twin of send_turn_card (Channel default): the main loop never
+  # opens a branch, but the conformance test below requires every default.
+  async def send_turn_card_in_thread(self, anchor_message_id, card):
+    message_id, _thread_id = await self.send_card_in_thread(
+      anchor_message_id, card)
+    return CardRef(message_id=message_id), _thread_id
 
   # Stage B contract (Channel defaults): a legacy fake has nothing to
   # animate and no stream to close. Spelled out because this fake is not a
@@ -162,9 +172,9 @@ class _FakeChannel:
   async def live_turn_answer(self, _ref, _text, *, elapsed=0):
     return None
 
-  # The elapsed clock is only armed for entity cards (cardkit_entity_ready
-  # above is False), but a Channel subclass inherits this default and the
-  # conformance test below insists the double spells it out.
+  # The elapsed clock is always armed now; this fake has no answer element,
+  # so a tick ends it. Spelled out because this fake is not a Channel
+  # subclass and the conformance test below insists on it.
   async def tick_entity_clock(self, _ref, _content):
     return False
 
@@ -1427,9 +1437,6 @@ class _ClockChannel(_QueuedChannel):
     self.ticks: list[str] = []
     self.working_updates = 0
     self._done_rendered = False
-
-  def cardkit_entity_ready(self, _chat_id=""):
-    return True
 
   async def send_turn_card(self, _chat_id, _card):
     return CardRef(message_id="om_card", card_id="card_1")
@@ -4209,7 +4216,8 @@ class _FakeUpdateChannel:
     return CardRef(message_id=outcome, card_id=ref.card_id)
 
 
-def _run_fallback(channel, final_text="answer body", compact_notice="", thinking=None):
+def _run_fallback(channel, final_text="answer body", compact_notice="",
+                  thinking=None, send_text=None):
   """Drive _update_done_card_with_fallback with identity await_channel."""
   register_calls = []
   return _update_done_card_with_fallback(
@@ -4224,7 +4232,41 @@ def _run_fallback(channel, final_text="answer body", compact_notice="", thinking
     await_channel=lambda x: x,
     register_msg=lambda msg_id, chat_id: register_calls.append((msg_id, chat_id)),
     compact_notice=compact_notice,
+    send_text_fallback=send_text,
   )
+
+
+def _button_values(node):
+  """Every button's ``value`` dict, wherever it sits in the card."""
+  if isinstance(node, dict):
+    if node.get("tag") == "button":
+      yield node.get("value") or {}
+    for child in node.values():
+      yield from _button_values(child)
+  elif isinstance(node, list):
+    for child in node:
+      yield from _button_values(child)
+
+
+def test_the_working_card_buttons_carry_the_chat_id():
+  """``_build_working_card`` must FORWARD chat_id, not swallow it.
+
+  chat_id is baked into every button's ``value.chat_id`` (Stop,
+  AskUserQuestion). Dropping it leaves the click routing entirely on the
+  relay's ``open_chat_id`` fallback — which a V2 form submit does not always
+  carry (that is how the /model picker shipped broken once).
+  """
+  card = _build_working_card(None, "oc_abc", steps=[])
+
+  values = list(_button_values(card))
+  assert values, "the working card lost its Stop button"
+  assert all(v.get("chat_id") == "oc_abc" for v in values)
+
+
+def test_control_without_the_forward_a_button_has_no_chat_id():
+  """Permanent control: the builder's default is the bug being fixed."""
+  values = list(_button_values(cards.build_working_card(steps=[])))
+  assert values and all(v.get("chat_id") == "" for v in values)
 
 
 def test_done_card_full_body_success_single_update():
@@ -4303,6 +4345,59 @@ def test_done_card_auth_error_skips_fallback_chain():
   assert len(channel.calls) == 1
   upload.assert_not_called()
   send_file.assert_not_called()
+
+
+def test_done_card_unwritable_posts_the_answer_as_text():
+  # Once the CardKit entity is the only card transport, an unwritable card has
+  # no second card to fall back to — the ANSWER must still arrive, as text.
+  import http.client
+  http_err = urllib.error.HTTPError(
+    url="http://x", code=403, msg="forbidden",
+    hdrs=http.client.HTTPMessage(), fp=None,
+  )
+  channel = _FakeUpdateChannel(outcomes=[http_err])
+  sent = []
+
+  with mock.patch("nemo.lark.api.upload_file") as upload:
+    result = _run_fallback(channel, send_text=sent.append)
+
+  assert result.message_id == "om_card0"
+  assert sent == ["answer body"]
+  upload.assert_not_called()
+
+
+def test_a_dead_transport_still_delivers_the_answer_as_text():
+  # Terminal path: the full card, the preview card AND the file fallback all
+  # fail. There is no card left, so the text must be posted — losing it is the
+  # only genuinely unacceptable outcome.
+  channel = _FakeUpdateChannel(
+    outcomes=[ConnectionError("a"), ConnectionError("b")])
+  sent = []
+
+  with mock.patch(
+    "nemo.lark.api.upload_file", side_effect=ConnectionError("dead"),
+  ):
+    result = _run_fallback(
+      channel, final_text="body " * 50, send_text=sent.append)
+
+  assert len(channel.calls) == 2  # full + preview, no file-preview PATCH
+  assert len(sent) == 1
+  assert sent[0].startswith("body body")
+
+
+def test_control_without_the_text_fallback_a_dead_transport_loses_the_answer():
+  # The control: identical failure, but no send_text_fallback wired. Nothing
+  # is delivered, which is exactly the bug the fallback exists to prevent.
+  channel = _FakeUpdateChannel(
+    outcomes=[ConnectionError("a"), ConnectionError("b")])
+
+  with mock.patch(
+    "nemo.lark.api.upload_file", side_effect=ConnectionError("dead"),
+  ):
+    result = _run_fallback(channel, final_text="body " * 50)
+
+  assert result.message_id == "om_card0"
+  assert len(channel.calls) == 2
 
 
 def test_done_card_oversized_body_uploads_file_without_doomed_patch():
@@ -5135,16 +5230,19 @@ def test_compact_events_set_banner_not_thinking_steps(tmp_path):
   # grey banner. After CompactNoticeEvent it gets replaced with the
   # post-fact summary that mentions tokens or duration. The very last
   # working-phase update should carry the summary banner.
+  # The working card is the entity card: it carries no header, and its
+  # banner slot is the consolidated STATUS element.
   working_updates = [
     c for c in update_card_payloads
-    if c.get("header", {}).get("title", {}).get("content", "").startswith(
-      ("Working", "Stopping", "Stopped"))
+    if any(el.get("element_id") == "status"
+           for el in c.get("body", {}).get("elements", []))
   ]
-  assert working_updates, "no working-phase update_card calls"
+  assert working_updates, "no working-phase card updates"
   banners_seen = []
   for card in working_updates:
     for el in card["body"]["elements"]:
-      if el.get("tag") == "markdown" and "<font color='grey'>" in el.get("content", ""):
+      if (el.get("element_id") == "status"
+          and "<font color='grey'>" in el.get("content", "")):
         banners_seen.append(el["content"])
   assert banners_seen, (
     f"no grey compact-notice banner in any of {len(working_updates)} "
@@ -5222,10 +5320,15 @@ def _burst_progress_updates(tmp_path, progress_events: int) -> list:
 
 
 def _working_patch_count(payloads: list) -> int:
+  """How many payloads are WORKING cards (drafts of the entity card).
+
+  The entity working card is identified structurally — its addressable
+  STATUS element — since it deliberately carries no header.
+  """
   return sum(
     1 for c in payloads
-    if c.get("header", {}).get("title", {}).get("content", "").startswith(
-      "Working"))
+    if any(el.get("element_id") == "status"
+           for el in c.get("body", {}).get("elements", [])))
 
 
 def test_progress_events_are_coalesced_into_few_working_patches(tmp_path):
@@ -5248,9 +5351,9 @@ def test_progress_events_are_coalesced_into_few_working_patches(tmp_path):
 def test_control_without_throttle_every_progress_event_patches(tmp_path):
   """Control for the coalescing test: with the throttle disabled the same
   turn PATCHes once per progress event. This pins that the test above is
-  actually exercising the throttle (it FAILS if PROGRESS_PATCH_MIN_INTERVAL
-  is effectively ignored)."""
-  with mock.patch.object(nemo.agent, "PROGRESS_PATCH_MIN_INTERVAL", 0.0):
+  actually exercising the throttle (it FAILS if the interval is
+  effectively ignored)."""
+  with mock.patch.object(nemo.agent, "CARDKIT_PROGRESS_MIN_INTERVAL", 0.0):
     payloads = _burst_progress_updates(tmp_path, progress_events=30)
   assert _working_patch_count(payloads) >= 30
 
@@ -6753,7 +6856,8 @@ def test_monitor_reports_append_to_the_marker_card(tmp_path):
   assert entry is not None
   marker_index = next(
     i for i, c in enumerate(sent_cards)
-    if c["header"]["title"]["content"] == "👀 light LoRA training progress")
+    if c.get("header", {}).get("title", {}).get("content")
+    == "👀 light LoRA training progress")
   assert entry.message_id == f"om_card_{marker_index + 1}"
 
   asyncio.run(_deliver_idle_card(
@@ -7066,11 +7170,12 @@ def test_task_started_posts_one_marker_card_and_skips_subagents(tmp_path):
     rc = asyncio.run(main_loop("oc_test", str(tmp_path), "claude-opus-4-6"))
 
   assert rc == 0
-  titles = [c["header"]["title"]["content"] for c in sent_cards]
+  titles = [c["header"]["title"]["content"] for c in sent_cards
+            if c.get("header")]
   # The title is the Monitor's own description — the model names the watch,
   # and that name stays fixed while its card is updated.
   markers = [c for c in sent_cards
-             if c["header"]["title"]["content"]
+             if c.get("header", {}).get("title", {}).get("content")
              == "👀 light LoRA training progress"]
   assert len(markers) == 1, titles
   blob = json.dumps(markers[0], ensure_ascii=False)
@@ -7361,7 +7466,7 @@ def test_a_truncated_parent_row_is_not_quoted():
 # both transports.
 
 class _TransportTurnChannel(_QueuedChannel):
-  def __init__(self, *, entity_ready: bool):
+  def __init__(self):
     super().__init__("oc_test", [
       IncomingMessage(
         event_type="im.message.receive_v1", chat_id="oc_test",
@@ -7374,7 +7479,6 @@ class _TransportTurnChannel(_QueuedChannel):
         text="/exit", create_time="2",
       ),
     ])
-    self._entity_ready = entity_ready
     self._done_rendered = False
     self.sent_turn_cards: list[tuple[CardRef, dict]] = []
     self.turn_updates: list[tuple[CardRef, dict, bool]] = []
@@ -7391,9 +7495,6 @@ class _TransportTurnChannel(_QueuedChannel):
     self.events.append("stop-stream")
     self.stops += 1
 
-  def cardkit_entity_ready(self, _chat_id=""):
-    return self._entity_ready
-
   async def receive(self, timeout=300):
     if self._messages and self._messages[0].text == "/exit":
       for _ in range(300):
@@ -7403,8 +7504,7 @@ class _TransportTurnChannel(_QueuedChannel):
     return await super().receive(timeout)
 
   async def send_turn_card(self, _chat_id, card):
-    ref = (CardRef(message_id="om_entity", card_id="card_entity")
-           if self._entity_ready else CardRef(message_id="om_legacy"))
+    ref = CardRef(message_id="om_entity", card_id="card_entity")
     self.sent_turn_cards.append((ref, card))
     return ref
 
@@ -7454,7 +7554,7 @@ def _final_card(channel):
 
 def test_entity_turn_sends_one_card_and_forces_the_done_update(tmp_path):
   channel = _run_transport_turn(
-    tmp_path, _TransportTurnChannel(entity_ready=True))
+    tmp_path, _TransportTurnChannel())
 
   assert len(channel.sent_turn_cards) == 1
   ref, first_card = channel.sent_turn_cards[0]
@@ -7471,32 +7571,21 @@ def test_entity_turn_sends_one_card_and_forces_the_done_update(tmp_path):
   assert done and all(done)
 
 
-def test_legacy_turn_keeps_plain_cards_and_never_reports_card_ids(tmp_path):
-  channel = _run_transport_turn(
-    tmp_path, _TransportTurnChannel(entity_ready=False))
+def test_the_done_card_is_the_canonical_render_not_the_entity_shape(tmp_path):
+  """The FINAL card goes through the canonical builder even on the entity
+  transport: it carries no element ids (nothing addresses it afterwards).
+  That is what keeps Done byte-identical no matter which phase rendered it."""
+  channel = _run_transport_turn(tmp_path, _TransportTurnChannel())
 
-  assert len(channel.sent_turn_cards) == 1
-  ref, first_card = channel.sent_turn_cards[0]
-  assert ref.card_id == ""
-  assert not any("element_id" in el for el in first_card["body"]["elements"])
-
-
-def test_cardkit_and_legacy_render_the_same_final_card(tmp_path):
-  """Equivalence gate: the same event sequence must produce a byte-identical
-  Done card on both transports (the working phases may differ in shape)."""
-  legacy = _run_transport_turn(
-    tmp_path, _TransportTurnChannel(entity_ready=False))
-  entity = _run_transport_turn(
-    tmp_path, _TransportTurnChannel(entity_ready=True))
-
-  assert _final_card(legacy) == _final_card(entity)
+  done = _final_card(channel)
+  assert not any("element_id" in el for el in done["body"]["elements"]), done
 
 
 def test_entity_turn_streams_the_final_answer_before_the_done_put(tmp_path):
   """Stage B wiring: the answer is typed onto the entity card BEFORE the Done
   PUT, so the user sees it land and the PUT then replaces the card."""
   channel = _run_transport_turn(
-    tmp_path, _TransportTurnChannel(entity_ready=True))
+    tmp_path, _TransportTurnChannel())
 
   assert channel.streamed == ["Final answer"]
   assert channel.events.index("stream") < channel.events.index("done")
@@ -7507,7 +7596,7 @@ def test_a_card_action_closes_an_open_answer_stream_first(tmp_path):
   handled, or the platform keeps animating while the click is processed."""
   class _StopChannel(_TransportTurnChannel):
     def __init__(self):
-      super().__init__(entity_ready=True)
+      super().__init__()
       self._messages.insert(1, IncomingMessage(
         event_type="card.action.trigger", chat_id="oc_test",
         operator_id="ou_user",

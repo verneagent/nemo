@@ -13,7 +13,8 @@ import subprocess
 
 import pytest
 
-from nemo import fork_workspace
+from nemo import cards, fork_workspace
+from nemo.channel import CardRef
 from nemo.fork import ForkManager
 from nemo.turn import AnswerEvent, DoneEvent, ProgressEvent
 
@@ -90,6 +91,11 @@ class _ThreadChannel:
     self._threads = threads
     self.thread_cards = []   # (anchor, card)
     self.updates = []        # (mid, card)
+    # One card transport: every turn card is a CardKit entity.
+    self.previews = []       # (mid, text)
+    self.streamed = []       # (mid, text)
+    self.ticks = []          # (mid, content)
+    self.forces = []         # the ``force`` flag of each update_turn_card
 
   def supports_threads(self):
     return self._threads
@@ -99,9 +105,36 @@ class _ThreadChannel:
     n = len(self.thread_cards)
     return f"om_t{n}", f"omt_{n}"
 
+  async def send_turn_card_in_thread(self, anchor, card):
+    mid, tid = await self.send_card_in_thread(anchor, card)
+    return CardRef(message_id=mid, card_id=f"cid_{mid}"), tid
+
   async def update_card(self, mid, card):
     self.updates.append((mid, card))
     return mid
+
+  async def update_turn_card(self, ref, card, *, force=False):
+    self.updates.append((ref.message_id, card))
+    self.forces.append(force)
+    return ref
+
+  async def live_turn_answer(self, ref, text, *, elapsed=0):
+    self.previews.append((ref.message_id, text))
+
+  async def stream_turn_answer(self, ref, text, *, elapsed=0):
+    self.streamed.append((ref.message_id, text))
+    return ref
+
+  async def tick_entity_clock(self, ref, content):
+    if not ref.card_id:
+      return False
+    self.ticks.append((ref.message_id, content))
+    return True
+
+  async def send_text_in_thread(self, anchor, text):
+    self.thread_texts = getattr(self, "thread_texts", [])
+    self.thread_texts.append((anchor, text))
+    return "om_text"
 
 
 def _proj(tmp_path) -> str:
@@ -330,6 +363,260 @@ def test_fork_working_card_has_fork_scoped_stop_button(tmp_path):
     ]
     vals = [b.get("value", {}).get("action", "") for b in buttons]
     assert any(v == "fork_stop:omt_1" for v in vals), vals
+  asyncio.run(_run())
+
+
+def test_a_fork_working_card_uses_the_entity_transport(tmp_path):
+  """A fork renders the SAME card the main turn does — no header, native
+  Thinking panel, ⏱ on the answer line (the entity card, the only one).
+
+  Regression: the renderer used to call ``build_turn_card`` and
+  ``update_card`` directly, so BOTH branches in oc_9d7ad8e2… carried the
+  legacy grey header while the main chat showed entity cards.
+  """
+  async def _run():
+    ch = _ThreadChannel()
+    mgr = _mgr(ch, [], tmp_path)
+    await mgr.open(main_agent=_FakeMainAgent(), anchor_msg_id="om_f",
+                   parent_sid="p", project_dir=_proj(tmp_path), model="m",
+                   prompt="go")
+    await asyncio.gather(*list(mgr._tasks))
+
+    card = ch.thread_cards[-1][1]
+    assert "header" not in card, card
+    ids = [e.get("element_id") for e in card["body"]["elements"]]
+    assert cards.ANSWER_ELEMENT_ID in ids
+    assert cards.STATUS_ELEMENT_ID in ids
+    assert cards.TIMELINE_ELEMENT_ID in ids
+    buttons = [
+      b for col in card["body"]["elements"]
+      if col.get("tag") == "column_set"
+      for cc in col.get("columns", []) for b in cc.get("elements", [])
+      if b.get("tag") == "button"
+    ]
+    assert any(b.get("value", {}).get("action") == "fork_stop:omt_1"
+               for b in buttons)
+    # The answer was revealed live and then written once before Done, the
+    # same two entity operations the main turn uses.
+    assert any("fork says hi" in text for _, text in ch.previews)
+    assert any("fork says hi" in text for _, text in ch.streamed)
+    # Done is a FINAL update through the transport, and it carries the answer.
+    mid, done = ch.updates[-1]
+    assert mid.startswith("om_t")
+    assert "fork says hi" in str(done)
+  asyncio.run(_run())
+
+
+class _NarrationAgent(_FakeForkAgent):
+  """A turn that narrates, calls a tool, then answers — the ordinary shape."""
+
+  async def run_turn(self, prompt, on_event):
+    self.turns.append(prompt)
+
+    def _emit():
+      on_event(AnswerEvent("let me look at the file"))
+      on_event(ProgressEvent(kind="tool", summary="Read foo.py"))
+      on_event(AnswerEvent("the answer is 42"))
+      on_event(DoneEvent(cost=0.0, usage={}, session_id="fsid"))
+
+    await asyncio.to_thread(_emit)
+    return 0.0, {}
+
+
+class _NarrationMainAgent(_FakeMainAgent):
+  async def fork(self, parent_sid, project_dir, model, workspace=None):
+    self.fork_calls.append((parent_sid, project_dir, model))
+    self.workspaces.append(workspace)
+    a = _NarrationAgent()
+    self.fork_agents.append(a)
+    return a
+
+
+def test_a_fork_done_card_keeps_narration_in_the_thinking_panel(tmp_path):
+  """Only the LAST answer is the body; earlier assistant text must not vanish.
+
+  The Done card used to filter every answer step out of the Thinking panel
+  AND keep only the last answer as the body, so a narration block (text
+  before a tool call) appeared nowhere. The main turn keeps all steps in the
+  panel; the fork must too.
+  """
+  async def _run():
+    ch = _ThreadChannel()
+    mgr = _mgr(ch, [], tmp_path)
+    await mgr.open(main_agent=_NarrationMainAgent(), anchor_msg_id="om_f",
+                   parent_sid="p", project_dir=_proj(tmp_path), model="m",
+                   prompt="go")
+    await asyncio.gather(*list(mgr._tasks))
+    return ch
+
+  ch = asyncio.run(_run())
+  _, done = ch.updates[-1]
+  rendered = str(done)
+  assert "let me look at the file" in rendered   # the narration
+  assert "the answer is 42" in rendered           # the body
+
+
+class _DeadFinalChannel(_ThreadChannel):
+  """The final (force=True) card write always fails; text stays possible."""
+
+  async def update_turn_card(self, ref, card, *, force=False):
+    if force:
+      raise RuntimeError("card transport dead")
+    return await super().update_turn_card(ref, card, force=force)
+
+
+def test_a_fork_whose_done_card_fails_still_delivers_the_answer(tmp_path):
+  """The answer must not be lost just because the branch's card died.
+
+  The main turn posts the answer as text when no card can be written; the
+  fork must deliver it INSIDE its sub-thread (never at the chat root, where
+  the main conversation lives).
+  """
+  async def _run():
+    ch = _DeadFinalChannel()
+    mgr = _mgr(ch, [], tmp_path)
+    await mgr.open(main_agent=_FakeMainAgent(), anchor_msg_id="om_f",
+                   parent_sid="p", project_dir=_proj(tmp_path), model="m",
+                   prompt="go")
+    await asyncio.gather(*list(mgr._tasks))
+    return ch
+
+  ch = asyncio.run(_run())
+  assert ch.thread_texts == [("om_t1", "fork says hi")]
+
+
+class _RacingChannel(_ThreadChannel):
+  """A concurrent writer replaces the handle DURING a working-card write."""
+
+  def __init__(self):
+    super().__init__()
+    self.renderer = None
+    self.replacement = CardRef(message_id="om_recovered", card_id="cid_r")
+
+  async def update_turn_card(self, ref, card, *, force=False):
+    if not force:
+      # Simulate the main loop's render_stopping/render_final adopting a
+      # replacement while this (SDK-thread) write was in flight.
+      self.renderer._card_ref = self.replacement
+    return await super().update_turn_card(ref, card, force=force)
+
+
+def test_a_concurrent_replacement_survives_a_stale_working_write(
+  tmp_path, monkeypatch,
+):
+  """A write that started with ref A must not clobber a replacement ref B.
+
+  ``_card_ref`` is written from the fork's SDK thread and the main loop (the
+  stopping/terminal renders). Without compare-and-set, the SDK thread's
+  ``self._card_ref = returned`` landed AFTER the loop's recovery and put the
+  stale A back — the next update then hit a popped entity and posted a
+  duplicate branch card.
+  """
+  from nemo import fork as fork_module
+
+  created = []
+  real_init = fork_module._ForkRenderer.__init__
+
+  def _capture(self, *args, **kwargs):
+    real_init(self, *args, **kwargs)
+    created.append(self)
+
+  monkeypatch.setattr(fork_module._ForkRenderer, "__init__", _capture)
+
+  async def _run():
+    ch = _RacingChannel()
+    mgr = _mgr(ch, [], tmp_path)
+    await mgr.open(main_agent=_FakeMainAgent(), anchor_msg_id="om_f",
+                   parent_sid="p", project_dir=_proj(tmp_path), model="m",
+                   prompt="go")
+    await asyncio.gather(*list(mgr._tasks))
+    renderer = created[-1]
+    ch.renderer = renderer
+    await asyncio.to_thread(renderer._update_working, True)
+    return ch, renderer
+
+  ch, renderer = asyncio.run(_run())
+  assert renderer._card_ref is ch.replacement
+
+
+def test_a_fork_clock_ticks_the_entity_answer_element(tmp_path, monkeypatch):
+  """The ⏱ clock is a per-element patch on the entity card, not a rebuild."""
+  from nemo import fork as fork_module
+
+  created = []
+  real_init = fork_module._ForkRenderer.__init__
+
+  def _capture(self, *args, **kwargs):
+    real_init(self, *args, **kwargs)
+    created.append(self)
+
+  monkeypatch.setattr(fork_module._ForkRenderer, "__init__", _capture)
+
+  async def _run():
+    ch = _ThreadChannel()
+    mgr = _mgr(ch, [], tmp_path)
+    await mgr.open(main_agent=_FakeMainAgent(), anchor_msg_id="om_f",
+                   parent_sid="p", project_dir=_proj(tmp_path), model="m",
+                   prompt="go")
+    await asyncio.gather(*list(mgr._tasks))
+    renderer = created[-1]
+    # The turn is over, but a tick is still a valid operation on the card;
+    # drive it directly so the assertion never races the wall clock.
+    assert await renderer._elapsed_tick() is True
+    assert ch.ticks and "fork says hi" in ch.ticks[-1][1]
+  asyncio.run(_run())
+
+
+def test_a_fork_working_refresh_never_finalizes_the_card(tmp_path):
+  """A first progress event forces an IMMEDIATE refresh, not a FINAL write.
+
+  The local ``force`` only overrides the progress throttle. Passing it on to
+  ``update_turn_card`` would mark the working entity finished: the channel
+  would then skip every later elapsed tick (the ⏱ line freezes for the rest
+  of the turn) and lose the edge-403 "drop, never replace" protection, so
+  one edge blip at that moment posts a duplicate card. Only the terminal
+  render is a final write.
+  """
+  async def _run():
+    ch = _ThreadChannel()
+    mgr = _mgr(ch, [], tmp_path)
+    await mgr.open(main_agent=_FakeMainAgent(), anchor_msg_id="om_f",
+                   parent_sid="p", project_dir=_proj(tmp_path), model="m",
+                   prompt="go")
+    await asyncio.gather(*list(mgr._tasks))
+    return ch
+
+  ch = asyncio.run(_run())
+  assert ch.forces, "no turn-card updates recorded"
+  assert ch.forces[0] is False, (
+    "the first progress refresh was sent as a FINAL write")
+  assert all(f is False for f in ch.forces[:-1])
+  assert ch.forces[-1] is True, "the Done render must be final (never dropped)"
+
+
+def test_control_without_the_transport_choice_a_fork_card_has_a_header(
+  tmp_path, monkeypatch,
+):
+  """Permanent control: force the old unconditional legacy builder and the
+  fork card regains the header — proving the selection is what removes it."""
+  from nemo import fork as fork_module
+
+  def _legacy_only(*, elapsed=0, **kwargs):
+    return fork_module.cards.build_turn_card(
+      "working", elapsed=elapsed, **kwargs)
+
+  monkeypatch.setattr(
+    fork_module.cards, "build_working_card", _legacy_only)
+
+  async def _run():
+    ch = _ThreadChannel()
+    mgr = _mgr(ch, [], tmp_path)
+    await mgr.open(main_agent=_FakeMainAgent(), anchor_msg_id="om_f",
+                   parent_sid="p", project_dir=_proj(tmp_path), model="m",
+                   prompt="go")
+    await asyncio.gather(*list(mgr._tasks))
+    card = ch.thread_cards[-1][1]
+    assert card.get("header", {}).get("title", {}).get("content")
   asyncio.run(_run())
 
 

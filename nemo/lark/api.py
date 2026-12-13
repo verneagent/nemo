@@ -772,6 +772,18 @@ class CardKitStreamingOffError(CardKitError):
   """
 
 
+class CardKitServerError(CardKitError):
+  """300308 — "Server Internal Error": the server failed to execute the op.
+
+  Nothing about the request or the entity is known to be wrong, so this is
+  retryable: retrying with the SAME uuid is safe even if the first attempt
+  actually applied (the server then answers 200770, handled as an idempotent
+  no-op). Degrading on the first hit replaced a perfectly good card over one
+  server hiccup (2026-12-13: a rollover part degraded mid-turn and stayed on
+  screen as a frozen "Working…" card above the real answer).
+  """
+
+
 class CardKitRateLimitError(CardKitError):
   """230020 — the per-card update frequency limit was hit.
 
@@ -797,6 +809,8 @@ def _cardkit_error(code: object, msg: str) -> CardKitError:
     return CardKitStreamingOffError(300309, msg)
   if code == 230020:
     return CardKitRateLimitError(230020, msg)
+  if code == 300308:
+    return CardKitServerError(300308, msg)
   return CardKitError(code if isinstance(code, int) else -1, msg)
 
 
@@ -840,9 +854,38 @@ def cardkit_send_entity(token: str, chat_id: str, card_id: str) -> str:
     "content": json.dumps({"type": "card", "data": {"card_id": card_id}}),
   }
   data = _request(url, token, payload)
-  if data.get("code") == 0:
+  code = data.get("code")
+  if code == 0:
     return data["data"]["message_id"]
-  raise RuntimeError(f"Failed to send entity card: {data}")
+  # A CardKit/IM business rejection, mapped to the typed error the transport
+  # classifies (a rate limit is transient and retried; a malformed card is
+  # definitive). A plain RuntimeError here made every JSON-bodied 429/5xx
+  # look permanent, so one rate-limited send cost the turn its only card.
+  raise _cardkit_error(code, str(data.get("msg", "")))
+
+
+def cardkit_send_entity_in_thread(
+  token: str, anchor_message_id: str, card_id: str,
+) -> tuple[str, str]:
+  """Send an entity card as a threaded reply. Returns (message_id, thread_id).
+
+  Same entity-reference wire shape as ``cardkit_send_entity``, posted to the
+  reply endpoint so a /fork branch's turn card lands INSIDE its sub-thread
+  instead of the parent chat. ``reply_in_thread=True`` starts (or joins) the
+  thread and Lark returns its id — the fork's routing key.
+  """
+  url = f"{BASE_URL}/im/v1/messages/{anchor_message_id}/reply"
+  payload = {
+    "msg_type": "interactive",
+    "content": json.dumps({"type": "card", "data": {"card_id": card_id}}),
+    "reply_in_thread": True,
+  }
+  data = _request(url, token, payload)
+  code = data.get("code")
+  if code == 0:
+    d = data["data"]
+    return d["message_id"], d.get("thread_id", "")
+  raise _cardkit_error(code, str(data.get("msg", "")))
 
 
 def cardkit_update_card(token: str, card_id: str, card: JsonObject, *,
