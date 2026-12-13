@@ -1528,8 +1528,10 @@ def test_a_tool_only_message_after_an_answer_still_marks_the_turn_incomplete():
 
 def test_control_an_earlier_answer_hides_a_cut_off_tool_call():
   """Permanent control: under the OLD rule the guard read the running state,
-  so the first message's "answer" masked the tool-only tail and the truncated
-  turn finalized as Done."""
+  which for these messages is "answer" (the first message set it), so the
+  tool-only tail was never marked and the truncated turn finalized as Done.
+  Expressing that rule here is just "never mark".
+  """
   messages = [
     FakeAssistantMessage(content=[FakeTextBlock(text="The result is 42")]),
     FakeAssistantMessage(content=[
@@ -1542,10 +1544,92 @@ def test_control_an_earlier_answer_hides_a_cut_off_tool_call():
     with mock.patch.dict("sys.modules", _sdk_modules()), \
          mock.patch(
            "nemo.claude_turn._should_mark_incomplete",
-           lambda blocks, text, prev: bool(blocks) and prev != "answer"):
+           lambda blocks, text: False):
       await run_turn(FakeClient(messages), "go", events.append)
   asyncio.run(_run())
   assert any(isinstance(e, DoneEvent) for e in events)
+
+
+def test_a_tool_call_plus_the_empty_placeholder_is_still_a_cut_off():
+  """The CLI's "No response requested." placeholder is not an answer.
+
+  The text branch already recognises it and emits nothing, so a message that
+  carried a tool call plus that placeholder must still count as tool-only —
+  otherwise the turn finalized with the earlier answer while the tool's
+  result never reached the model (code review, 2026-12-13).
+  """
+  from nemo.claude_turn import IncompleteTurnError
+
+  messages = [
+    FakeAssistantMessage(content=[FakeTextBlock(text="The result is 42")]),
+    FakeAssistantMessage(content=[
+      FakeToolUseBlock(name="Bash", input={"command": "make && ./run"}),
+      FakeTextBlock(text="No response requested."),
+    ]),
+    FakeResultMessage(),
+  ]
+  events = []
+  async def _run():
+    with mock.patch.dict("sys.modules", _sdk_modules()):
+      await run_turn(FakeClient(messages), "go", events.append)
+  with pytest.raises(IncompleteTurnError):
+    asyncio.run(_run())
+  assert _answers(events) == ["The result is 42"]
+  assert not any(isinstance(e, DoneEvent) for e in events)
+
+
+def test_an_interrupted_turn_keeps_its_answer_over_older_thinking():
+  """Trailing-thinking compensation must not win over a real answer.
+
+  Turn: thinking + answer, then a tool-only message, then the user stops the
+  turn. The tool-only tail leaves ``last_emitted == "progress"``, but this
+  turn DID answer — surfacing the older thinking block as the answer would
+  demote "The result is 42" into the Thinking panel (code review,
+  2026-12-13).
+  """
+  messages = [
+    FakeAssistantMessage(content=[
+      FakeThinkingBlock(thinking="plan: inspect then run"),
+      FakeTextBlock(text="The result is 42"),
+    ]),
+    FakeAssistantMessage(content=[
+      FakeToolUseBlock(name="Bash", input={"command": "make"}),
+    ]),
+    FakeResultMessage(),
+  ]
+  events = []
+  async def _run():
+    with mock.patch.dict("sys.modules", _sdk_modules()):
+      await run_turn(FakeClient(messages), "go", events.append,
+                     interrupted=lambda: True)
+  asyncio.run(_run())
+  assert _answers(events) == ["The result is 42"]
+  assert any(isinstance(e, DoneEvent) for e in events)
+
+
+def test_control_compensation_would_override_a_real_answer():
+  """Permanent control: with only the old ``last_emitted``/``last_thinking``
+  condition, the interrupted turn's answer is replaced by the older plan."""
+  messages = [
+    FakeAssistantMessage(content=[
+      FakeThinkingBlock(thinking="plan: inspect then run"),
+      FakeTextBlock(text="The result is 42"),
+    ]),
+    FakeAssistantMessage(content=[
+      FakeToolUseBlock(name="Bash", input={"command": "make"}),
+    ]),
+    FakeResultMessage(),
+  ]
+  events = []
+  async def _run():
+    with mock.patch.dict("sys.modules", _sdk_modules()), \
+         mock.patch(
+           "nemo.claude_turn._should_compensate_trailing_thinking",
+           lambda r: r.last_emitted == "progress" and bool(r.last_thinking)):
+      await run_turn(FakeClient(messages), "go", events.append,
+                     interrupted=lambda: True)
+  asyncio.run(_run())
+  assert _answers(events) == ["The result is 42", "plan: inspect then run"]
 
 
 def test_trailing_thinking_compensation_on_user_stop():

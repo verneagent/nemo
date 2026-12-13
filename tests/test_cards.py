@@ -2838,6 +2838,25 @@ def test_thinking_preview_is_a_grey_one_line_tail():
   assert len(out) <= len("<font color='grey'></font>") + 1 + 160
 
 
+def test_control_without_the_strip_a_cut_leaves_one_backtick():
+  """Permanent control for the backtick strip above.
+
+  The tail cut can land between a code span's opening and closing backtick.
+  With the strip switched off the preview carries exactly one, which opens
+  an inline-code span that swallows the rest of the ⏱ line.
+  """
+  from nemo import cards as cards_mod
+
+  # The 160-char tail starts INSIDE a code span, so exactly one backtick
+  # survives the cut.
+  text = "z" * 1000 + "`" + "y" * 100
+  out = thinking_preview(text)
+  assert "`" not in out
+  with mock.patch.object(cards_mod, "_PREVIEW_DROP_CHARS", ""):
+    old = cards_mod.thinking_preview(text)
+  assert old.count("`") == 1
+
+
 def test_entity_step_ids_are_positional():
   assert entity_step_id(0) == "step_0"
   assert entity_step_id(42) == "step_42"

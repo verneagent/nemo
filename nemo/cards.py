@@ -1969,6 +1969,12 @@ def entity_answer_content(answer: str = "", *, elapsed: int = 0) -> str:
 #: glanceable line on a phone; the timeline holds the full text.
 THINKING_PREVIEW_CHARS = 160
 
+#: Characters the preview drops outright. Backticks: the tail cut can
+#: separate a pair, and ONE surviving backtick opens an inline-code span
+#: that swallows the rest of the answer line. A named constant so a
+#: permanent control can switch the strip off.
+_PREVIEW_DROP_CHARS = "`"
+
 
 def thinking_preview(summary: str, limit: int = THINKING_PREVIEW_CHARS) -> str:
   """One grey line previewing the newest thinking, for the ⏱ answer line.
@@ -1997,7 +2003,7 @@ def thinking_preview(summary: str, limit: int = THINKING_PREVIEW_CHARS) -> str:
     text = "…" + text[-limit:]
   # Drop backticks: the cut can separate a pair, and ONE surviving backtick
   # opens an inline-code span that swallows the rest of the answer line.
-  text = text.replace("`", "")
+  text = text.replace(_PREVIEW_DROP_CHARS, "")
   return f"<font color='grey'>{_escape_md(text)}</font>"
 
 

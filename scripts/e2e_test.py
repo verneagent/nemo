@@ -686,17 +686,28 @@ def done_cards(chat_id: str, after: str, limit: int = 10) -> list[dict]:
   card #1 is the first turn, card #2 the follow-up — which survives that.
   """
   return [m for m in get_bot_msgs(chat_id, after=after, limit=limit)
-          # interactive-only: is_done_response counts a PLAIN-TEXT reply as a
-          # finished turn (that is right for wait_for_response, whose caller
-          # wants any delivered answer), but a turn COUNT must not include a
-          # stray notice or ack — `len(done_cards(...)) >= 2` distinguishes the
-          # start turn from its follow-up.
-          if m.get("type") == "interactive" and is_done_response(m)]
+          # A PLAIN-TEXT reply counts: a turn with no thinking and no tool
+          # call never creates a working card, so its answer is sent as text
+          # (agent._send_response). Excluding it made the two-turn count in
+          # ID03/ID05 never reach 2 on a short follow-up ack (2026-12-13).
+          if is_done_response(m)]
 
 
 # ---------------------------------------------------------------------------
 # Phase 12b: Turn-card rollover
 # ---------------------------------------------------------------------------
+
+def rollover_finished(msgs: list[dict]) -> bool:
+  """T97's "the active card reached Done" check.
+
+  The finished card of a rollover turn is, by construction, an interactive
+  card. ``is_done_response`` also accepts a plain-text reply, and counting
+  that made the phase pass on a stray notice while the active card never
+  finalised — the phantom-pass the harness rules warn about.
+  """
+  return any(
+    m.get("type") == "interactive" and is_done_response(m) for m in msgs)
+
 
 def run_rollover_tests(pid: int, chat_id: str, result: "E2EResult") -> None:
   """Verify one SDK turn can split into multiple Lark cards.
@@ -732,9 +743,7 @@ def run_rollover_tests(pid: int, chat_id: str, result: "E2EResult") -> None:
               if m.get("type") == "interactive"]
     if (
       any(t.startswith("Earlier progress") for t in titles)
-      # The done card has no header to title-match; ask the same structural
-      # rule the rest of the harness uses.
-      and any(is_done_response(m) for m in msgs)
+      and rollover_finished(msgs)
     ):
       result.ok("T97 turn-card rollover", f"{elapsed:.1f}s titles={titles[:5]}")
       return

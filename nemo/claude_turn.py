@@ -307,9 +307,7 @@ def _message_tool_summaries(blocks: list[object]) -> list[str]:
   ]
 
 
-def _should_mark_incomplete(
-  tool_blocks: list[object], text: str, prev_last_emitted: str,
-) -> bool:
+def _should_mark_incomplete(tool_blocks: list[object], text: str) -> bool:
   """Whether ONE assistant message leaves the turn unfinished.
 
   A message that asked for tools and wrote no text means the model is waiting
@@ -319,12 +317,11 @@ def _should_mark_incomplete(
   that followed an answered one inherited "answer" and a truncated turn was
   finalized as a successful Done card.
 
-  ``prev_last_emitted`` is accepted ONLY so the permanent control test can
-  express the old rule (``tool_blocks and prev != "answer"``); it must never
-  be consulted here.
+  Text that only LOOKS like an answer does not count: the CLI's empty-
+  completion placeholder ("No response requested.") is skipped by the text
+  branch and must not make a tool-carrying message look answered.
   """
-  del prev_last_emitted
-  return bool(tool_blocks) and not text
+  return bool(tool_blocks) and (not text or _is_empty_response_text(text))
 
 
 def _is_empty_response_text(text: str) -> bool:
@@ -650,6 +647,11 @@ class _TurnResult:
   session_id: str
   last_emitted: str
   last_thinking: str
+  # Whether ANY message this turn produced answer text. The trailing-thinking
+  # compensation must not use an OLD thinking block as the answer when a real
+  # answer already streamed (an interrupted turn whose last message was
+  # tool-only leaves last_emitted == "progress" even though it answered).
+  saw_answer: bool = False
 
 
 def _promote_pending_to_stale(
@@ -856,6 +858,7 @@ async def _single_turn(
   timed_out = False
   last_emitted: str = ""
   last_thinking: str = ""
+  saw_answer = False  # any AnswerEvent emitted this turn (see _TurnResult)
   transient_error_text: str = ""  # set if AssistantMessage body looked like API error
   non_retryable_error_text: str = ""
   # Resumed-turn drain deadline (see RESUME_DRAIN_TIMEOUT note). Set when a
@@ -1226,6 +1229,7 @@ async def _single_turn(
             pending_tasks=len(pending_tasks),
           ))
           last_emitted = "answer"
+          saw_answer = True
 
       # EVERY tool call gets its own timeline line, in the order the model
       # issued them. Keeping only the LAST ToolUseBlock of a message hid a
@@ -1240,7 +1244,7 @@ async def _single_turn(
         is_first = not progress_started
         progress_started = True
         on_event(ProgressEvent(kind="tool", summary=summary, first=is_first))
-      if _should_mark_incomplete(tool_blocks, text, last_emitted):
+      if _should_mark_incomplete(tool_blocks, text):
         # THIS message was tool-only: the model asked for a tool and we have
         # not seen its result, so a Result arriving now is an incomplete turn
         # (the check at the bottom of the turn raises IncompleteTurnError).
@@ -1432,6 +1436,23 @@ async def _single_turn(
     session_id=sdk_session_id,
     last_emitted=last_emitted,
     last_thinking=last_thinking,
+    saw_answer=saw_answer,
+  )
+
+
+def _should_compensate_trailing_thinking(result: _TurnResult) -> bool:
+  """Whether a turn's trailing thinking may stand in for the answer.
+
+  ``last_emitted == "progress"`` alone is NOT enough: a tool-only message
+  sets it even after an earlier message answered, so an interrupted turn
+  would surface an OLD thinking block as the answer and demote the real one
+  into the Thinking panel. Only a turn that produced no answer at all has
+  nothing better to show.
+  """
+  return (
+    result.last_emitted == "progress"
+    and bool(result.last_thinking)
+    and not result.saw_answer
   )
 
 
@@ -1498,7 +1519,9 @@ async def run_turn(
   # stop/esc (interrupted) or a stream that stopped without a ResultMessage.
   # A NATURAL completion with a thinking-only tail already raised
   # IncompleteTurnError in `_single_turn`, so it never gets a fake answer.
-  if result.last_emitted == "progress" and result.last_thinking:
+  # A turn that ALREADY answered is never compensated: its answer is newer
+  # than the thinking, and replacing it would demote the real answer.
+  if _should_compensate_trailing_thinking(result):
     log.info("Compensating trailing thinking (%d chars)",
              len(result.last_thinking))
     on_event(AnswerEvent(text=result.last_thinking))

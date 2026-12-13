@@ -168,14 +168,13 @@ def test_control_newest_only_lookup_misses_the_done_card(monkeypatch) -> None:
   assert msg is None
 
 
-def test_done_cards_does_not_count_a_plain_text_reply(monkeypatch) -> None:
-  """A turn COUNT must count cards only.
+def test_done_cards_counts_a_plain_text_turn_reply(monkeypatch) -> None:
+  """A turn with no thinking and no tool never creates a card.
 
-  ``is_done_response`` accepts a plain-text reply (right for
-  ``wait_for_response``, whose caller just wants a delivered answer), but
-  ``done_cards`` is used as ``len(...) >= 2`` to tell the start turn from its
-  follow-up — a stray text notice landing between them would shift every
-  index (code review, 2026-12-13).
+  Its answer is sent as plain text (agent._send_response), so the two-turn
+  count ID03/ID05 rely on must include it — an interactive-only filter made a
+  short follow-up ack invisible and the phase waited 180s on a turn that had
+  replied (code review, 2026-12-13).
   """
   monkeypatch.setattr(e2e, "get_bot_msgs", lambda *a, **k: [
     {"type": "text", "body": '{"text":"pong"}',
@@ -183,7 +182,35 @@ def test_done_cards_does_not_count_a_plain_text_reply(monkeypatch) -> None:
     DONE_CARD,
   ])
   cards = e2e.done_cards("oc_test", after="0")
-  assert [c["message_id"] for c in cards] == ["om_done"]
+  assert [c["message_id"] for c in cards] == ["om_text", "om_done"]
+
+
+def test_rollover_finished_needs_an_interactive_done_card() -> None:
+  """T97's check must not pass on a plain-text notice.
+
+  ``is_done_response`` accepts any text message; over the whole window that
+  let the phase report a finished rollover while the active card never
+  reached Done. The finished rollover card is always an interactive card.
+  """
+  assert e2e.rollover_finished([DONE_CARD]) is True
+  assert e2e.rollover_finished([
+    {"type": "text", "body": '{"text":"ok"}',
+     "time": "300", "message_id": "om_text"},
+  ]) is False
+
+
+def test_a_header_less_done_card_is_recognised_by_the_rollover_check() -> None:
+  """Pinned to the REAL builder: the old title rule can never match.
+
+  The Done card has no header, so ``interactive_card_title(...).startswith(
+  "Done")`` is False for it — T97 would time out on every run.
+  """
+  from nemo.cards import build_turn_card
+
+  card = build_turn_card("done", body="answer", elapsed=3)
+  msg = {"type": "interactive", "body": json.dumps(card)}
+  assert interactive_card_title(msg).startswith("Done") is False
+  assert e2e.rollover_finished([msg]) is True
 
 
 def test_log_analyzer_read_since_and_wait_for_since(tmp_path: Path) -> None:
