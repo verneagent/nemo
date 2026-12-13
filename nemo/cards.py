@@ -139,14 +139,13 @@ CARD_RENDERING_HINT = (
   "long detail, collapsed until tapped\n"
   "```\n"
   "Containers are FENCES ONLY: <panel> / <fold> tags arrive as literal "
-  "text. Only <font> and <text_tag> are inline HTML — and both are worth "
-  "USING: a chip on the item it describes "
-  "(<text_tag color='green'>已完成</text_tag>, "
-  "<text_tag color='blue'>label</text_tag>) and a coloured key number "
-  "(<font color='red'>失败 3 次</font>) are what make a card readable at a "
-  "glance, so reach for them for every status, result or exception. The "
-  "element is `text_tag`, not `span`: `<span text_tag='green'>x</span>` "
-  "leaks both tags. Never let a font tag span a blank line.\n"
+  "text. The one inline tag to use is "
+  "<font color='red'>失败 3 次</font> (also green, grey, blue, orange) for "
+  "a key number or status word — it is what makes a card readable at a "
+  "glance, so reach for it for every result or exception. Never write "
+  "<text_tag> or <span>: some clients do not know text_tag and print the "
+  "whole tag as literal text on the card. Never let a font tag span a "
+  "blank line.\n"
   "Markdown tables need the | --- | separator row after the header; one "
   "markdown block renders at most 4 tables (we split the rest "
   "automatically)."
@@ -369,7 +368,7 @@ _FONT_TAG_RE = re.compile(r"<font\b[^>]*>|</font\s*>", re.IGNORECASE)
 # stray <b>. Measured incidence of leaked formatting HTML was 0 over 477
 # sessions / 60 days, so the cheap guard is to NAME it in the log and build a
 # converter only if the data ever shows up (2026-12-09).
-_LARK_INLINE_TAGS = frozenset({"font", "text_tag", "at"})
+_LARK_INLINE_TAGS = frozenset({"font", "at"})
 _HTML_TAG_SCAN_RE = re.compile(r"<\s*/?\s*([A-Za-z][A-Za-z0-9-]*)\b[^<>]*>")
 _INLINE_CODE_SPAN_RE = re.compile(r"`[^`\n]*`")
 
@@ -407,6 +406,104 @@ def _normalize_mangled_text_tag(text: str) -> str:
   parts.append(_MANGLED_TEXT_TAG_RE.sub(
     _mangled_text_tag_replacement, text[last:]))
   return "".join(parts)
+
+
+# <text_tag> is a NEWER inline tag than <font>. A client that renders the
+# grey <font> footnote on every card but does not know <text_tag> prints the
+# whole tag verbatim — measured 2026-12-13 (oc_623b…): a Done card showed
+# ``<text_tag color='red'>流传的 IPO 信息均不属实</text_tag>`` literally,
+# while the grey ``<font>`` byline on the same card rendered. So text_tag is
+# rewritten to <font> at build time: the chip loses its background but keeps
+# its colour, and no client can leak the markup. <font> is the oldest inline
+# tag Lark renders, and it takes the card colour enum (plus `default`).
+_TEXT_TAG_PAIR_RE = re.compile(
+  r"<text_tag\b([^>]*)>((?:(?!<text_tag\b).)*?)</text_tag\s*>",
+  re.IGNORECASE | re.DOTALL,
+)
+_TEXT_TAG_OPEN_RE = re.compile(r"<text_tag\b[^>]*>", re.IGNORECASE)
+#: The close's `>` may be missing (a model that dropped it); `</text_tag` is
+#: unambiguous, so the markup goes and the text stays.
+_TEXT_TAG_CLOSE_RE = re.compile(r"</text_tag\s*>?", re.IGNORECASE)
+_FONT_OPEN_RE = re.compile(r"<font\b([^>]*)>", re.IGNORECASE)
+#: Inline tag markup to remove wholesale where ONLY text can be shown
+#: (a collapsible_panel's plain_text title).
+_INLINE_TAG_STRIP_RE = re.compile(
+  r"</?(?:font|text_tag|span)\b[^>]*>", re.IGNORECASE)
+_COLOR_ATTR_RE = re.compile(
+  r"\bcolor\s*=\s*(?:'([^']*)'|\"([^\"]*)\"|([A-Za-z0-9_#-]+))",
+  re.IGNORECASE,
+)
+#: Colour names <font> accepts: the card colour enum plus ``default``.
+_FONT_COLORS = CARD_COLORS | {"default"}
+
+
+def _attr_color(attrs: str) -> str:
+  """The ``color='x'`` value in a tag's attributes, '' when absent."""
+  match = _COLOR_ATTR_RE.search(attrs)
+  if not match:
+    return ""
+  value = match.group(1) or match.group(2) or match.group(3) or ""
+  return value.strip().lower()
+
+
+def _font_color(colour: str) -> str:
+  """Clamp a colour to one <font> renders; unknown values fall back to grey."""
+  if colour == "gray":
+    return "grey"
+  return colour if colour in _FONT_COLORS else "grey"
+
+
+def _text_tag_to_font(match: re.Match[str]) -> str:
+  colour = _font_color(_attr_color(match.group(1)))
+  body = match.group(2)
+  if colour == "default":
+    return body
+  return f"<font color='{colour}'>{body}</font>"
+
+
+def _font_open_rewrite(match: re.Match[str]) -> str:
+  colour = _attr_color(match.group(1))
+  if not colour:
+    return match.group(0)
+  fixed = _font_color(colour)
+  return match.group(0) if fixed == colour else f"<font color='{fixed}'>"
+
+
+def _rewrite_inline_tags(segment: str) -> str:
+  text = _TEXT_TAG_PAIR_RE.sub(_text_tag_to_font, segment)
+  # An unpaired text_tag can only leak its markup. Drop the tag, keep the
+  # text — the same trade the container salvage makes for an unclosed frame.
+  if _TEXT_TAG_OPEN_RE.search(text) or _TEXT_TAG_CLOSE_RE.search(text):
+    text = _TEXT_TAG_CLOSE_RE.sub("", _TEXT_TAG_OPEN_RE.sub("", text))
+  return _FONT_OPEN_RE.sub(_font_open_rewrite, text)
+
+
+def _normalize_inline_tags(chunk: str) -> str:
+  """Convert inline tags some clients do not render into ones all do.
+
+  Inline code spans are skipped, as in :func:`_normalize_mangled_text_tag`:
+  there the author is showing the syntax, not formatting with it.
+  """
+  parts: list[str] = []
+  last = 0
+  for span in _INLINE_CODE_SPAN_RE.finditer(chunk):
+    parts.append(_rewrite_inline_tags(chunk[last:span.start()]))
+    parts.append(span.group(0))
+    last = span.end()
+  parts.append(_rewrite_inline_tags(chunk[last:]))
+  return "".join(parts)
+
+
+def _normalize_rich_inline_tags(text: str) -> str:
+  """Normalise inline tags across the text, leaving fenced code untouched."""
+  return "\n".join(
+    chunk if inside else _normalize_inline_tags(chunk)
+    for inside, chunk in _outside_fences(text))
+
+
+def _normalize_inline_html(text: str) -> str:
+  """Repair and downgrade inline HTML to tags every supported client renders."""
+  return _normalize_rich_inline_tags(_normalize_mangled_text_tag(text))
 
 
 def _foreign_html_tags(text: str) -> list[str]:
@@ -1126,7 +1223,8 @@ def _split_overflow_tables(content: str) -> list[str]:
 def _container_children(payload: str, depth: int) -> list[JsonObject]:
   """Render a container's body; nested containers stop at the depth cap."""
   if depth >= _MAX_RICH_DEPTH:
-    content = _balance_font_tags(payload).strip("\n")
+    content = _balance_font_tags(
+      _normalize_inline_html(payload)).strip("\n")
     return [{"tag": "markdown", "content": content}] if content.strip() else []
   return rich_elements(payload, depth=depth + 1)
 
@@ -1199,7 +1297,11 @@ def _fold_element(info: str, payload: str, depth: int) -> JsonObject:
   title = "Details"
   raw = info.strip()
   if raw:
-    title = _FONT_TAG_RE.sub("", raw).replace("**", "").replace("`", "").strip()
+    # A plain_text header renders NO markup, so every inline tag is stripped
+    # (its inner text stays) — a <text_tag> left in the title would read as
+    # literal tag text on the card.
+    title = _INLINE_TAG_STRIP_RE.sub("", raw)
+    title = title.replace("**", "").replace("`", "").strip()
     title = title or "Details"
   return {
     "tag": "collapsible_panel",
@@ -1225,7 +1327,7 @@ def rich_elements(text: str, *, depth: int = 0) -> list[JsonObject]:
   for kind, info, payload in _split_rich_fences(
       _normalize_html_containers(text)):
     if kind == "markdown":
-      payload = _normalize_mangled_text_tag(payload)
+      payload = _normalize_inline_html(payload)
       foreign = _foreign_html_tags(payload)
       if foreign:
         logger.warning(
@@ -1955,6 +2057,10 @@ def entity_answer_content(answer: str = "", *, elapsed: int = 0) -> str:
 
   All-empty returns ``" "`` — Lark rejects an empty markdown element.
   """
+  # The live reveal writes the model's text straight into a markdown
+  # element, so it gets the same inline-tag downgrade the final card does —
+  # otherwise the answer shows a raw <text_tag> until Done replaces it.
+  answer = _normalize_inline_html(answer) if answer else answer
   if elapsed <= 0:
     return (" " + answer) if answer else " "
   time_prefix = f"<font color='grey'>⏱ {_elapsed_text(elapsed)}</font>"

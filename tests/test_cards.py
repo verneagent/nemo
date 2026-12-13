@@ -2344,7 +2344,7 @@ def test_nested_unclosed_tags_drop_both_tags_and_keep_every_line():
 def test_a_mangled_text_tag_is_repaired():
   """A model that substitutes span for text_tag must not leak both tags."""
   els = rich_elements("状态 <span text_tag='green'>已完成</span>")
-  assert els[0]["content"] == "状态 <text_tag color='green'>已完成</text_tag>"
+  assert els[0]["content"] == "状态 <font color='green'>已完成</font>"
 
 
 def test_a_repaired_span_is_not_reported_as_foreign(caplog):
@@ -2354,10 +2354,81 @@ def test_a_repaired_span_is_not_reported_as_foreign(caplog):
 
 
 def test_a_mangled_span_inside_inline_code_is_left_verbatim():
-  """Documenting the mangled form must not have the example rewritten."""
+  """Documenting the mangled form must not have the example rewritten.
+
+  The live (non-code) example still goes through the text_tag -> font
+  downgrade, because that is what actually reaches the client.
+  """
   text = "别写 `<span text_tag='green'>x</span>`，要写 `<text_tag color='green'>x</text_tag>`"
   els = rich_elements(text)
-  assert els[0]["content"] == text
+  assert els[0]["content"] == (
+    "别写 `<span text_tag='green'>x</span>`，要写 "
+    "`<text_tag color='green'>x</text_tag>`")
+
+
+# --- text_tag -> font downgrade -------------------------------------------
+#
+# <text_tag> is newer than <font>; a client that does not know it prints the
+# whole tag literally. The incident: 2026-12-13 (oc_623b…), a Done card
+# showed `<text_tag color='red'>流传的 IPO 信息均不属实</text_tag>` verbatim
+# while the grey <font> byline on the same card rendered. text_tag is
+# therefore rewritten to <font> at build time.
+
+def test_a_text_tag_on_a_done_card_is_downgraded_to_font():
+  """The real incident: a Done card body carries the tag into the builder."""
+  card = build_turn_card(
+    "done", body="<text_tag color='red'>流传的 IPO 信息均不属实</text_tag>")
+  contents = [
+    el["content"] for el in card["body"]["elements"]
+    if el.get("tag") == "markdown"]
+  assert contents[0] == "<font color='red'>流传的 IPO 信息均不属实</font>"
+  assert not any("text_tag" in c for c in contents)
+
+
+def test_text_tag_colors_map_to_font_colors():
+  els = rich_elements(
+    "<text_tag color='blue'>b</text_tag> "
+    "<text_tag color='orange'>o</text_tag> "
+    "<text_tag color='lime'>l</text_tag>")
+  assert els[0]["content"] == (
+    "<font color='blue'>b</font> <font color='orange'>o</font> "
+    "<font color='grey'>l</font>")
+
+
+def test_a_text_tag_without_a_color_keeps_the_text_only():
+  els = rich_elements("<text_tag>裸标签</text_tag>")
+  assert els[0]["content"] == "<font color='grey'>裸标签</font>"
+
+
+def test_an_unpaired_text_tag_drops_its_markup_but_keeps_the_text():
+  assert rich_elements("<text_tag color='red'>没闭合")[0]["content"] == "没闭合"
+  assert rich_elements("没闭合</text_tag")[0]["content"] == "没闭合"
+
+
+def test_text_tag_inside_code_is_left_verbatim():
+  fenced = "```html\n<text_tag color='red'>x</text_tag>\n```"
+  assert rich_elements(fenced)[0]["content"] == fenced
+  inline = "写 `<text_tag color='red'>x</text_tag>` 这样"
+  assert rich_elements(inline)[0]["content"] == inline
+
+
+def test_a_text_tag_in_a_fold_title_is_stripped():
+  """A collapsible_panel title is plain_text, so no markup may survive."""
+  els = rich_elements(
+    "```fold <text_tag color='grey'>详情</text_tag>\n正文\n```")
+  fold = els[0]
+  assert fold["tag"] == "collapsible_panel"
+  assert fold["header"]["title"]["content"] == "详情"
+
+
+def test_control_without_the_downgrade_a_text_tag_leaks():
+  """Falsifies the test above: with the rewrite patched out, the tag ships."""
+  from nemo import cards
+  with mock.patch.object(cards, "_normalize_inline_html", lambda t: t):
+    els = cards.rich_elements(
+      "<text_tag color='red'>流传的 IPO 信息均不属实</text_tag>")
+  assert els[0]["content"] == (
+    "<text_tag color='red'>流传的 IPO 信息均不属实</text_tag>")
 
 
 def test_control_a_plain_span_is_still_left_alone(caplog):
