@@ -664,7 +664,14 @@ def is_done_response(msg: dict | None) -> bool:
     return True
   try:
     parsed = json.loads(msg.get("body", ""))
-  except (TypeError, json.JSONDecodeError):
+  except (TypeError, json.JSONDecodeError) as e:
+    # Never silent: an unparseable body means the harness's own view of the
+    # card is broken, and the caller would otherwise report a bare "no Done
+    # card" timeout with no hint why (AGENTS.md: every catch logs or
+    # re-raises).
+    print(f"{Colors.YELLOW}  is_done_response: card body is not JSON "
+          f"({type(e).__name__}: {e}) — message "
+          f"{msg.get('message_id', '?')}{Colors.RESET}", file=sys.stderr)
     return False
   return isinstance(parsed, dict) and _is_finished_turn_card(parsed)
 
@@ -679,7 +686,12 @@ def done_cards(chat_id: str, after: str, limit: int = 10) -> list[dict]:
   card #1 is the first turn, card #2 the follow-up — which survives that.
   """
   return [m for m in get_bot_msgs(chat_id, after=after, limit=limit)
-          if is_done_response(m)]
+          # interactive-only: is_done_response counts a PLAIN-TEXT reply as a
+          # finished turn (that is right for wait_for_response, whose caller
+          # wants any delivered answer), but a turn COUNT must not include a
+          # stray notice or ack — `len(done_cards(...)) >= 2` distinguishes the
+          # start turn from its follow-up.
+          if m.get("type") == "interactive" and is_done_response(m)]
 
 
 # ---------------------------------------------------------------------------
@@ -715,14 +727,14 @@ def run_rollover_tests(pid: int, chat_id: str, result: "E2EResult") -> None:
   deadline = time.time() + 30
   titles: list[str] = []
   while time.time() < deadline:
-    titles = [
-      interactive_card_title(m)
-      for m in get_bot_msgs(chat_id, after=ts, limit=20)
-      if m.get("type") == "interactive"
-    ]
+    msgs = get_bot_msgs(chat_id, after=ts, limit=20)
+    titles = [interactive_card_title(m) for m in msgs
+              if m.get("type") == "interactive"]
     if (
       any(t.startswith("Earlier progress") for t in titles)
-      and any(t.startswith("Done") for t in titles)
+      # The done card has no header to title-match; ask the same structural
+      # rule the rest of the harness uses.
+      and any(is_done_response(m) for m in msgs)
     ):
       result.ok("T97 turn-card rollover", f"{elapsed:.1f}s titles={titles[:5]}")
       return

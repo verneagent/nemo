@@ -168,6 +168,24 @@ def test_control_newest_only_lookup_misses_the_done_card(monkeypatch) -> None:
   assert msg is None
 
 
+def test_done_cards_does_not_count_a_plain_text_reply(monkeypatch) -> None:
+  """A turn COUNT must count cards only.
+
+  ``is_done_response`` accepts a plain-text reply (right for
+  ``wait_for_response``, whose caller just wants a delivered answer), but
+  ``done_cards`` is used as ``len(...) >= 2`` to tell the start turn from its
+  follow-up — a stray text notice landing between them would shift every
+  index (code review, 2026-12-13).
+  """
+  monkeypatch.setattr(e2e, "get_bot_msgs", lambda *a, **k: [
+    {"type": "text", "body": '{"text":"pong"}',
+     "time": "300", "message_id": "om_text"},
+    DONE_CARD,
+  ])
+  cards = e2e.done_cards("oc_test", after="0")
+  assert [c["message_id"] for c in cards] == ["om_done"]
+
+
 def test_log_analyzer_read_since_and_wait_for_since(tmp_path: Path) -> None:
   log_path = tmp_path / "nemo.log"
   log_path.write_text("before\n")

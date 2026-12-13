@@ -178,7 +178,11 @@ Lark-connected coding agent daemon. Repo focus:
   one line, escaped, truncated (`THINKING_PREVIEW_CHARS`) and greyed so it
   cannot read as the answer. Answer deltas / the completed answer replace
   it, and the elapsed clock repaints `_turn_preview` (the single value all
-  three writers share) through silent stretches. Pinned by
+  three writers share) through silent stretches. The preview is the model's
+  newest WORDS only: tool activity already owns the status line beneath, so
+  repeating it here would print the same command twice. It is an
+  entity-transport feature — the legacy card carries its elapsed clock in
+  the header and has no element to patch. Pinned by
   `test_the_preview_follows_the_newest_thinking_while_reasoning`,
   `test_thinking_preview_is_a_grey_one_line_tail`.
 - **Every tool call in one assistant message gets its own timeline line.**

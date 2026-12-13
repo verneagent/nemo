@@ -3954,8 +3954,12 @@ async def main_loop(
       # streams, or — while the model is still reasoning — a grey tail of the
       # newest thinking block (cards.thinking_preview). The answer stream, the
       # thinking events and the elapsed clock all write through this one
-      # value, so the line always reflects the newest activity instead of
-      # freezing on an old narration while the Thinking panel grows.
+      # value, so a long reasoning stretch never leaves the line frozen on an
+      # old narration while the Thinking panel grows. The CURRENT TOOL is
+      # deliberately not a writer: it already owns the status line beneath
+      # (``_turn_status``), and repeating it here would print the same command
+      # twice on the card. This line is the model's newest WORDS; the status
+      # line is what it is DOING.
       _turn_preview = ""
       _turn_start = time.time()
       _turn_current_tool = ""

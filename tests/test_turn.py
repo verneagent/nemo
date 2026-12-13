@@ -1497,6 +1497,57 @@ def test_thinking_only_end_raises_incomplete_turn_error():
   assert not any(isinstance(e, AnswerEvent) for e in events)
 
 
+def test_a_tool_only_message_after_an_answer_still_marks_the_turn_incomplete():
+  """The cut-off judgement belongs to the MESSAGE, not the running state.
+
+  A tool-only assistant message means the model is waiting for a tool result.
+  A Result arriving right after it is a truncated turn. Keying the guard on
+  the running ``last_emitted`` let an EARLIER message's answer win, so this
+  turn finalized as a successful Done card whose body was "The result is 42"
+  while the tool call was still in flight (code review, 2026-12-13).
+  """
+  from nemo.claude_turn import IncompleteTurnError
+
+  messages = [
+    FakeAssistantMessage(content=[FakeTextBlock(text="The result is 42")]),
+    FakeAssistantMessage(content=[
+      FakeToolUseBlock(name="Bash", input={"command": "make && ./run"}),
+    ]),
+    FakeResultMessage(),
+  ]
+  events = []
+  async def _run():
+    with mock.patch.dict("sys.modules", _sdk_modules()):
+      await run_turn(FakeClient(messages), "go", events.append)
+  with pytest.raises(IncompleteTurnError):
+    asyncio.run(_run())
+  # The answer DID stream this turn — it just is not the whole story.
+  assert _answers(events) == ["The result is 42"]
+  assert not any(isinstance(e, DoneEvent) for e in events)
+
+
+def test_control_an_earlier_answer_hides_a_cut_off_tool_call():
+  """Permanent control: under the OLD rule the guard read the running state,
+  so the first message's "answer" masked the tool-only tail and the truncated
+  turn finalized as Done."""
+  messages = [
+    FakeAssistantMessage(content=[FakeTextBlock(text="The result is 42")]),
+    FakeAssistantMessage(content=[
+      FakeToolUseBlock(name="Bash", input={"command": "make && ./run"}),
+    ]),
+    FakeResultMessage(),
+  ]
+  events = []
+  async def _run():
+    with mock.patch.dict("sys.modules", _sdk_modules()), \
+         mock.patch(
+           "nemo.claude_turn._should_mark_incomplete",
+           lambda blocks, text, prev: bool(blocks) and prev != "answer"):
+      await run_turn(FakeClient(messages), "go", events.append)
+  asyncio.run(_run())
+  assert any(isinstance(e, DoneEvent) for e in events)
+
+
 def test_trailing_thinking_compensation_on_user_stop():
   """A thinking-only end caused by a USER stop/esc (interrupted=True) is NOT
   an incomplete-turn error — the user asked for the end. The trailing thinking

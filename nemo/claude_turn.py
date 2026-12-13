@@ -307,6 +307,26 @@ def _message_tool_summaries(blocks: list[object]) -> list[str]:
   ]
 
 
+def _should_mark_incomplete(
+  tool_blocks: list[object], text: str, prev_last_emitted: str,
+) -> bool:
+  """Whether ONE assistant message leaves the turn unfinished.
+
+  A message that asked for tools and wrote no text means the model is waiting
+  for a tool result, so a Result arriving now is a cut-off turn (the caller
+  raises ``IncompleteTurnError``). The judgement belongs to the MESSAGE: the
+  old rule consulted the running ``last_emitted``, so a tool-only message
+  that followed an answered one inherited "answer" and a truncated turn was
+  finalized as a successful Done card.
+
+  ``prev_last_emitted`` is accepted ONLY so the permanent control test can
+  express the old rule (``tool_blocks and prev != "answer"``); it must never
+  be consulted here.
+  """
+  del prev_last_emitted
+  return bool(tool_blocks) and not text
+
+
 def _is_empty_response_text(text: str) -> bool:
   """True when text is the CLI's empty-completion placeholder, not an answer.
 
@@ -1213,15 +1233,21 @@ async def _single_turn(
       # entirely when the same message also carried text meant a message with
       # an explanation could show no tool at all — the panel then read as if
       # the model only ever ran Bash (2026-12-12, oc_…: "工具调用总是 Bash").
-      # Emitted after the text so the timeline keeps the model's order. The
-      # text keeps ``last_emitted = "answer"``: the tools belong to the same
-      # assistant message, so a turn that ends right there is still a
-      # completed answer, not an incomplete thinking/tool tail.
+      # They are emitted after this message's text (the tools and the text
+      # belong to one assistant message; the order AMONG tools is the model's,
+      # a text block written after a tool call still reads above it).
       for summary in _message_tool_summaries(tool_blocks):
         is_first = not progress_started
         progress_started = True
         on_event(ProgressEvent(kind="tool", summary=summary, first=is_first))
-      if tool_blocks and last_emitted != "answer":
+      if _should_mark_incomplete(tool_blocks, text, last_emitted):
+        # THIS message was tool-only: the model asked for a tool and we have
+        # not seen its result, so a Result arriving now is an incomplete turn
+        # (the check at the bottom of the turn raises IncompleteTurnError).
+        # The condition is about this MESSAGE, not the running state — keying
+        # it on ``last_emitted`` let a tool-only message that followed an
+        # answered one inherit its "answer" and finalize a cut-off turn as a
+        # successful Done card.
         last_emitted = "progress"
 
     elif isinstance(message, TaskStartedMessage):

@@ -1985,11 +1985,19 @@ def thinking_preview(summary: str, limit: int = THINKING_PREVIEW_CHARS) -> str:
   caller overwrites the preview with the answer text as soon as deltas
   arrive, so this is only ever the "no answer yet" state.
   """
+  # Only the tail is ever shown, so flatten a bounded slice: a verbose
+  # reasoning block can be tens of KB and sanitizing all of it per event just
+  # to keep the last `limit` chars is wasted work.
+  if len(summary) > limit * 4:
+    summary = summary[-limit * 4:]
   text = " ".join(_sanitize_markdown(summary).split())
   if not text:
     return ""
   if len(text) > limit:
     text = "…" + text[-limit:]
+  # Drop backticks: the cut can separate a pair, and ONE surviving backtick
+  # opens an inline-code span that swallows the rest of the answer line.
+  text = text.replace("`", "")
   return f"<font color='grey'>{_escape_md(text)}</font>"
 
 

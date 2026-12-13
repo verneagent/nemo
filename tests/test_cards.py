@@ -2823,8 +2823,12 @@ def test_thinking_preview_is_a_grey_one_line_tail():
   """
   assert thinking_preview("") == ""
   assert thinking_preview("  \n ") == ""
+  # Backticks are dropped: the tail cut can separate a pair, and ONE
+  # surviving backtick opens an inline-code span that swallows the rest of
+  # the answer line (code review, 2026-12-13).
   assert thinking_preview("looking at `a.py` <b>") == (
-    "<font color='grey'>looking at `a.py` ‹b›</font>")
+    "<font color='grey'>looking at a.py ‹b›</font>")
+  assert "`" not in thinking_preview("```py\nx = 1\n```")
   # Newlines collapse: the preview is one line, never a second paragraph.
   assert "\n" not in thinking_preview("line one\n\nline two")
   long = "head " * 100 + "TAIL"
