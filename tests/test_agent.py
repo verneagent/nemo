@@ -558,6 +558,120 @@ def test_upgrade_editable_does_not_restart(tmp_path):
   assert "editable" in send_response.await_args_list[0].args[2]
 
 
+class _ForkManagerStub:
+  """ForkManager stand-in that reports its branches ONCE.
+
+  One shot so a guarded command can be followed by a terminator (`/exit`)
+  that really ends the loop: the guard must leave the daemon running, and a
+  fake channel that only ever returns None would wait forever.
+  """
+
+  def __init__(self, branches):
+    self._branches = list(branches)
+    self._reported = False
+
+  def get(self, _thread_id):
+    return None
+
+  def branch_labels(self):
+    if self._branches and not self._reported:
+      self._reported = True
+      return list(self._branches)
+    return []
+
+  async def shutdown(self):
+    pass
+
+
+def _run_with_forks(channel, branches, project_dir):
+  """Drive one main_loop with `branches` live forks; returns (result, send)."""
+  send_response = mock.AsyncMock()
+  with mock.patch("nemo.agent.load_credentials", return_value={
+    "app_id": "app_id",
+    "app_secret": "app_secret",
+    "email": "user@example.com",
+  }), \
+       mock.patch("nemo.agent.Database", _FakeDB), \
+       mock.patch("nemo.agent.LarkChannel", return_value=channel), \
+       mock.patch("nemo.agent.build_coding_agent", return_value=_FakeAgent()), \
+       mock.patch("nemo.agent._send_response", new=send_response), \
+       mock.patch(
+         "nemo.agent.ForkManager",
+         return_value=_ForkManagerStub(branches)), \
+       mock.patch("nemo.group_config.load_config", return_value={}), \
+       mock.patch("nemo.config.load_relay_config", return_value=("", "")), \
+       mock.patch("signal.signal"):
+    result = asyncio.run(
+      main_loop("oc_test", str(project_dir), "claude-opus-4-6"))
+  return result, send_response
+
+
+def _command_message(command, mid="om_cmd"):
+  return IncomingMessage(
+    event_type="im.message.receive_v1",
+    chat_id="oc_test",
+    sender_id="ou_user",
+    message_id=mid,
+    msg_type="text",
+    text=command,
+    create_time="1",
+  )
+
+
+@pytest.mark.parametrize("command", ["/restart", "/exit", "/dissolve"])
+def test_a_live_branch_blocks_a_daemon_ending_command(tmp_path, command):
+  # 2026-12-13: a `/restart` with a fork open killed its session, the thread
+  # went silent and its later messages were folded into the main chat. The
+  # work survived on the branch; the conversation did not.
+  channel = _QueuedChannel(
+    "oc_test", [_command_message(command), _command_message("/exit", "om_end")])
+  spawn = mock.Mock(return_value="/tmp/life.log")
+  with mock.patch(
+      "nemo.lifecycle.spawn_lifecycle_helper", spawn), \
+       mock.patch(
+         "nemo.lifecycle.is_editable_install", return_value=True):
+    result, send_response = _run_with_forks(
+      channel, ["nemo/fork-20261213-081318-dfdd1b"], tmp_path)
+
+  assert result == 0
+  spawn.assert_not_called()
+  # Exactly one reply: the refusal. The following /exit really stops the
+  # daemon (it is not queued behind a guard failure).
+  assert send_response.await_count == 1
+  text = send_response.await_args.args[2]
+  assert command in text
+  assert "nemo/fork-20261213-081318-dfdd1b" in text
+  assert "/fork close" in text
+  # And the daemon kept running: the queued command was answered, not acted on.
+  assert "Stopped" not in text and "Dissolved" not in text
+
+
+def test_control_without_the_guard_a_live_branch_does_not_block_exit(tmp_path):
+  # Permanent control: with the guard's source of truth (branch_labels)
+  # reporting nothing, /exit stops the daemon as before — so it is the label
+  # list, not some other path, that the refusal above depends on.
+  channel = _QueuedChannel("oc_test", [_command_message("/exit")])
+  with mock.patch.object(
+      _ForkManagerStub, "branch_labels", return_value=[]):
+    result, send_response = _run_with_forks(
+      channel, ["nemo/fork-20261213-081318-dfdd1b"], tmp_path)
+  assert result == 0
+  send_response.assert_not_awaited()
+
+
+def test_fork_guard_text_names_every_branch():
+  from nemo.commands import fork_guard_text
+
+  text = fork_guard_text(
+    "/restart", ["nemo/fork-a", "nemo/fork-b"])
+  assert "`/restart`" in text
+  assert "2 open branches" in text
+  assert "`nemo/fork-a`" in text and "`nemo/fork-b`" in text
+  assert "/fork close" in text
+  one = fork_guard_text("/exit", ["a /consult branch"])
+  assert "1 open branch." in one
+
+
 def test_upgrade_failure_keeps_daemon_running(tmp_path):
   from nemo.lifecycle import CommandResult
 
@@ -1656,6 +1770,9 @@ def test_fork_command_during_turn_opens_fork(tmp_path):
     def count(self):
       return 0
 
+    def branch_labels(self):
+      return []
+
     async def open(self, **kwargs):
       self.opened.append(kwargs)
 
@@ -1756,6 +1873,11 @@ def test_commands_inside_a_branch_thread_act_on_the_branch(tmp_path):
 
     def count(self):
       return 1
+
+    def branch_labels(self):
+      # Routing-only stub: the queued `/exit` terminator must actually stop
+      # the loop, so no branch is reported to the shutdown guard.
+      return []
 
     async def open(self, **_kwargs):
       raise AssertionError("/fork must not open another branch here")
@@ -1860,6 +1982,9 @@ def test_close_in_a_dead_branch_thread_says_it_already_ended(tmp_path):
 
     def count(self):
       return 0
+
+    def branch_labels(self):
+      return []
 
     async def open(self, **_kwargs):
       raise AssertionError("must not open")
@@ -7098,6 +7223,9 @@ class _SpyForkManager:
 
   def count(self):
     return 0
+
+  def branch_labels(self):
+    return []
 
   async def branch_action(self, action, card_msg_id):
     self.branch_actions.append((action, card_msg_id))

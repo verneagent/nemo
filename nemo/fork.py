@@ -305,6 +305,19 @@ class ForkManager:
   def count(self) -> int:
     return len(self._forks)
 
+  def branch_labels(self) -> list[str]:
+    """Human-facing label per live branch, for guard / refusal messages.
+
+    A writable branch is named by its git branch (what the user can review and
+    merge); a `/consult` branch has no branch, so it is labelled by its kind.
+    """
+    labels: list[str] = []
+    for sess in self._forks.values():
+      labels.append(
+        sess.workspace.branch if sess.workspace is not None
+        else "a /consult branch")
+    return labels
+
   async def open(
     self,
     *,

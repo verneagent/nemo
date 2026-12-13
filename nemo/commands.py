@@ -873,6 +873,27 @@ def close_outside_branch_text(thread_id: str) -> str:
     "inside that branch's own thread.")
 
 
+def fork_guard_text(command: str, branches: list[str]) -> str:
+  """Refusal for a daemon-ending command issued while branches are open.
+
+  `/restart`, `/upgrade`, `/exit` and `/dissolve` replace or stop THIS
+  process, and every branch is a subprocess of it plus an in-memory session.
+  The work is committed to the branch (graceful shutdown, or the startup
+  sweep after a hard kill), but the session cannot survive: the thread goes
+  dead and its later messages fall through to the main conversation — which
+  reads as "the fork stopped answering" (2026-12-13, nemo/fork-20261213-081318).
+  """
+  listed = "\n".join(f"- `{b}`" for b in branches)
+  plural = "es" if len(branches) != 1 else ""
+  return (
+    f"`{command}` would end {len(branches)} open branch{plural}. Their work "
+    "is committed to the branch, but the conversations end: the threads stop "
+    "answering and their later messages would land in the main chat.\n\n"
+    f"{listed}\n\n"
+    "Close them first — send `/fork close` inside each branch's thread — "
+    f"then run `{command}` again.")
+
+
 def is_inline_safe(response: str | None) -> bool:
   """Check if a command response can be handled during an active turn.
 

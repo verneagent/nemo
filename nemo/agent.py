@@ -3719,6 +3719,17 @@ async def main_loop(
         elif response == "__diag__":
           await _handle_diag(channel, chat_id, project_dir, db)
         elif response == "__restart__":
+          # A live branch is an SDK subprocess + an in-memory session of THIS
+          # process: restarting commits its work to the branch but ends the
+          # thread, whose later messages would fall through to the main chat
+          # (looks like "the fork stopped answering"). Refuse until closed.
+          live = fork_mgr.branch_labels()
+          if live:
+            await _send_response(
+              channel, chat_id,
+              commands.fork_guard_text("/restart", live), db)
+            await _clear_ack()
+            continue
           from .lifecycle import RestartSpec, is_supervised, spawn_lifecycle_helper
 
           if is_supervised():
@@ -3764,6 +3775,14 @@ async def main_loop(
           await _clear_ack()
           break
         elif response == "__upgrade__":
+          # `/upgrade` ends in a restart, so it is blocked by the same guard.
+          live = fork_mgr.branch_labels()
+          if live:
+            await _send_response(
+              channel, chat_id,
+              commands.fork_guard_text("/upgrade", live), db)
+            await _clear_ack()
+            continue
           from .lifecycle import (
             RestartSpec, is_editable_install, is_supervised, run_pipx_upgrade,
             spawn_lifecycle_helper,
@@ -3900,12 +3919,20 @@ async def main_loop(
           target = response.split(":", 1)[1]
           await _handle_session_purge(
             channel, chat_id, project_dir, target, _sdk_session_id, db)
-        elif response == "__exit__":
-          end_card = cards.build_card("Nemo — Stopped", body="Agent stopped.", color="blue")
-          await channel.send_card(chat_id, end_card)
-          running = False
-          break
-        elif response == "__dissolve__":
+        elif response in ("__exit__", "__dissolve__"):
+          # Stopping the daemon ends every branch with it (see __restart__).
+          live = fork_mgr.branch_labels()
+          if live:
+            name = "/exit" if response == "__exit__" else "/dissolve"
+            await _send_response(
+              channel, chat_id, commands.fork_guard_text(name, live), db)
+            await _clear_ack()
+            continue
+          if response == "__exit__":
+            end_card = cards.build_card("Nemo — Stopped", body="Agent stopped.", color="blue")
+            await channel.send_card(chat_id, end_card)
+            running = False
+            break
           end_card = cards.build_card("Nemo — Dissolved", body="Agent stopped. Group will be dissolved.", color="red")
           await channel.send_card(chat_id, end_card)
           _dissolve_on_exit = True
@@ -5024,11 +5051,17 @@ async def main_loop(
               await _ack_pending(follow_msg)
             signal_detected = "esc"
             return
-          if monitor.is_dissolve(msg_text, mentions):
-            signal_detected = "dissolve"
-            return
-          if monitor.is_exit(msg_text, mentions):
-            signal_detected = "exit"
+          if monitor.is_dissolve(msg_text, mentions) or monitor.is_exit(
+              msg_text, mentions):
+            # A stop mid-turn ends the daemon and every branch with it.
+            name = ("/dissolve" if monitor.is_dissolve(msg_text, mentions)
+                    else "/exit")
+            live = fork_mgr.branch_labels()
+            if live:
+              await _send_response(
+                channel, chat_id, commands.fork_guard_text(name, live), db)
+              continue
+            signal_detected = "dissolve" if name == "/dissolve" else "exit"
             return
           # Inline-safe commands: execute during turn without waiting
           stripped = messages.strip_mentions(msg_text, [msg], bot_open_id=bot_open_id)
