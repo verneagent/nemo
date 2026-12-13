@@ -1642,6 +1642,37 @@ def test_a_text_less_tail_waits_out_the_late_text_window():
   assert time.monotonic() - started >= 0.4
 
 
+def test_control_without_the_arming_predicate_the_turn_gives_up_at_once():
+  """Permanent control for the wait above: it is the arming predicate that
+  buys the late text its window. Disarm it and the same cut-off turn raises
+  immediately — which on a real stream would let the retry race a text that
+  is still arriving (the +1-turn lag)."""
+  from nemo.claude_turn import IncompleteTurnError
+
+  client = _NoSteerQueueClient()
+  events: list = []
+
+  async def _run():
+    client.feed(
+      FakeAssistantMessage(content=[FakeTextBlock(text="The result is 42")]),
+      FakeAssistantMessage(content=[
+        FakeToolUseBlock(name="Bash", input={"command": "make"}),
+      ]),
+      FakeResultMessage(total_cost_usd=0.01),
+    )
+    with mock.patch.dict("sys.modules", _sdk_modules()), \
+         mock.patch("nemo.claude_turn.INCOMPLETE_DRAIN_TIMEOUT", 0.5), \
+         mock.patch(
+           "nemo.claude_turn._should_arm_incomplete_drain",
+           lambda last: False):
+      return await run_turn(client, "go", events.append)
+
+  started = time.monotonic()
+  with pytest.raises(IncompleteTurnError):
+    asyncio.run(asyncio.wait_for(_run(), timeout=10))
+  assert time.monotonic() - started < 0.2
+
+
 def test_an_interrupted_turn_keeps_its_answer_over_older_thinking():
   """Trailing-thinking compensation must not win over a real answer.
 

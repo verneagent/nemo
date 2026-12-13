@@ -389,11 +389,11 @@ RESUME_DRAIN_TIMEOUT = 90  # seconds
 # follows re-queries while that late text is still streaming: the retry then
 # consumes the late text as ITS OWN result and strands its own answer in the
 # receive buffer → permanent +1 turn lag (every later turn replies to the
-# PREVIOUS message). So a thinking-only tail gets INCOMPLETE_DRAIN_TIMEOUT of
-# extra silence to produce its final text before the turn is declared
-# incomplete. Chosen well above the observed 9.6s lag and the 15s steer
-# continuation lag; the turn is already broken at this point, so the extra
-# wait only delays the retry, it does not risk a good turn.
+# PREVIOUS message). So a text-less (thinking OR tool) tail gets
+# INCOMPLETE_DRAIN_TIMEOUT of extra silence to produce its final text before
+# the turn is declared incomplete. Chosen well above the observed 9.6s lag and
+# the 15s steer continuation lag; the turn is already broken at this point, so
+# the extra wait only delays the retry, it does not risk a good turn.
 INCOMPLETE_DRAIN_TIMEOUT = 30  # seconds
 
 # How long a turn that ALREADY has an unresolved obligation on the stream (a
@@ -796,10 +796,11 @@ async def _single_turn(
   retry would continue the job the user just told us to stop). Only a NATURAL
   completion with a progress-only tail is incomplete.
 
-  A thinking-only tail is additionally given ``INCOMPLETE_DRAIN_TIMEOUT`` of
-  silence before the turn is declared incomplete (see that constant): the
-  model's final text block can land AFTER its Result, and ending on the 8s
-  quiescence window instead strands it into the retry.
+  A text-less (thinking or tool) tail is additionally given
+  ``INCOMPLETE_DRAIN_TIMEOUT`` of silence before the turn is declared
+  incomplete (see that constant): the model's final text block can land
+  AFTER its Result, and ending on the 8s quiescence window instead strands
+  it into the retry.
 
   ``ledger`` is the shared ``ResultLedger`` for this client's stream (see its
   docstring). It decides when the turn may end: the turn runs until the stream
@@ -944,7 +945,7 @@ async def _single_turn(
               RETRY_DRAIN_TIMEOUT, results_seen, last_emitted)
           else:
             log.warning(
-              "thinking-only tail: no final text within %ds — ending turn as "
+              "text-less tail: no final text within %ds — ending turn as "
               "incomplete", INCOMPLETE_DRAIN_TIMEOUT)
           break
         iter_timeout = min(QUIESCENCE_TIMEOUT, remaining)
@@ -977,11 +978,11 @@ async def _single_turn(
         # continuation in the receive buffer → every later turn answers the
         # PREVIOUS message (+1 turn lag).
         if incomplete_drain_deadline is not None and last_emitted == "progress":
-          # A thinking-only tail armed this drain at its Result (see
-          # INCOMPLETE_DRAIN_TIMEOUT) and the late final text has not landed
-          # yet. Keep waiting; the loop-top bound expires it into the
-          # IncompleteTurnError path below if the text never comes. Keep
-          # saw_result=True so the loop-top bound governs the wait.
+          # A text-less (thinking or tool) tail armed this drain at its
+          # Result (see INCOMPLETE_DRAIN_TIMEOUT) and the late final text
+          # has not landed yet. Keep waiting; the loop-top bound expires it
+          # into the IncompleteTurnError path below if the text never comes.
+          # Keep saw_result=True so the loop-top bound governs the wait.
           continue
         # How many Results THIS attempt owes: the leftovers the stream carried
         # in (a previous attempt on the same client that never consumed its
@@ -1370,12 +1371,13 @@ async def _single_turn(
         # early risks claiming a still-streaming text as the retry's answer
         # (the permanent +1-turn lag). A cut-off turn paying 30s before its
         # retry is the cheap side of that trade.
-        if (last_emitted == "progress" and incomplete_drain_deadline is None
+        if (_should_arm_incomplete_drain(last_emitted)
+            and incomplete_drain_deadline is None
             and not (interrupted is not None and interrupted())):
           incomplete_drain_deadline = (
             _time.monotonic() + INCOMPLETE_DRAIN_TIMEOUT)
           log.info(
-            "thinking-only tail — draining up to %ds for a late final text "
+            "text-less tail — draining up to %ds for a late final text "
             "block before declaring the turn incomplete",
             INCOMPLETE_DRAIN_TIMEOUT)
           continue
@@ -1449,6 +1451,21 @@ async def _single_turn(
     last_thinking=last_thinking,
     thinking_after_answer=thinking_after_answer,
   )
+
+
+def _should_arm_incomplete_drain(last_emitted: str) -> bool:
+  """Whether a Result on a text-less tail gets the bounded late-text wait.
+
+  EVERY text-less tail is covered — thinking OR tool-only. The 2026-09-20
+  incident note (INCOMPLETE_DRAIN_TIMEOUT) states that a Result whose only
+  output is "thinking/tool text" does not prove the model was cut off: its
+  final text block can land after it, and the same-client retry that follows
+  would claim that text as its own answer (permanent +1 turn lag). If no
+  text ever comes the wait only delays the retry of a turn that is already
+  broken — far cheaper than the lag. The log lines say "text-less tail" so
+  a tool-only stall is not mislabelled thinking.
+  """
+  return last_emitted == "progress"
 
 
 def _should_compensate_trailing_thinking(result: _TurnResult) -> bool:
