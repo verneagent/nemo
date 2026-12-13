@@ -1609,12 +1609,15 @@ def test_a_whitespace_placeholder_is_not_an_answer():
   assert not any(isinstance(e, DoneEvent) for e in events)
 
 
-def test_a_tool_only_tail_does_not_pay_the_late_text_wait():
-  """A tool-only tail cannot be followed by a late text block.
+def test_a_text_less_tail_waits_out_the_late_text_window():
+  """Every text-less tail gets the bounded late-text wait — tool-only too.
 
-  The drain exists for a THINKING tail whose final text may land after the
-  Result. Waiting on a tool-only tail only delays the reconnect by the whole
-  INCOMPLETE_DRAIN_TIMEOUT (code review, 2026-12-13).
+  A review once suggested skipping the wait for a tool-only tail ("the model
+  is blocked on a tool result"). But the drain's incident covers thinking
+  AND tool tails: its final text block can land after the Result, and the
+  retry re-queries the SAME stream — claiming that text as the retry's
+  answer is the permanent +1-turn lag. A cut-off turn paying the timeout
+  before its retry is the cheap side (code review, 2026-12-13).
   """
   from nemo.claude_turn import IncompleteTurnError
 
@@ -1630,42 +1633,13 @@ def test_a_tool_only_tail_does_not_pay_the_late_text_wait():
       FakeResultMessage(total_cost_usd=0.01),
     )
     with mock.patch.dict("sys.modules", _sdk_modules()), \
-         mock.patch("nemo.claude_turn.INCOMPLETE_DRAIN_TIMEOUT", 1.0):
+         mock.patch("nemo.claude_turn.INCOMPLETE_DRAIN_TIMEOUT", 0.5):
       return await run_turn(client, "go", events.append)
 
   started = time.monotonic()
   with pytest.raises(IncompleteTurnError):
     asyncio.run(asyncio.wait_for(_run(), timeout=10))
-  assert time.monotonic() - started < 0.5
-
-
-def test_control_a_tool_only_tail_would_wait_the_whole_drain():
-  """Permanent control: arming the drain for EVERY text-less tail (the
-  pre-fix condition) makes the same turn pay the full timeout."""
-  from nemo.claude_turn import IncompleteTurnError
-
-  client = _NoSteerQueueClient()
-  events: list = []
-
-  async def _run():
-    client.feed(
-      FakeAssistantMessage(content=[FakeTextBlock(text="The result is 42")]),
-      FakeAssistantMessage(content=[
-        FakeToolUseBlock(name="Bash", input={"command": "make"}),
-      ]),
-      FakeResultMessage(total_cost_usd=0.01),
-    )
-    with mock.patch.dict("sys.modules", _sdk_modules()), \
-         mock.patch("nemo.claude_turn.INCOMPLETE_DRAIN_TIMEOUT", 1.0), \
-         mock.patch(
-           "nemo.claude_turn._should_arm_incomplete_drain",
-           lambda last, thinking: last == "progress"):
-      return await run_turn(client, "go", events.append)
-
-  started = time.monotonic()
-  with pytest.raises(IncompleteTurnError):
-    asyncio.run(asyncio.wait_for(_run(), timeout=10))
-  assert time.monotonic() - started >= 0.9
+  assert time.monotonic() - started >= 0.4
 
 
 def test_an_interrupted_turn_keeps_its_answer_over_older_thinking():
