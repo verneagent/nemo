@@ -3,9 +3,12 @@
 A branch continues the current conversation in a Lark sub-thread. Each branch
 is its own `CodingAgent` (own SDK subprocess) plus a fixed thread anchor.
 `/fork` is writable and runs in its own snapshot of the project
-(`nemo.fork_workspace`): a git worktree on `nemo/fork-<id>` — the live project
-directory is never writable for it. `/consult` is the read-only branch: same
-context and tools, no workspace, no writes.
+(`nemo.fork_workspace`): a git worktree on `nemo/fork-<id>`. By default the
+branch inherits the parent session's settings (same permission mode, same
+sandbox), so the live project is read-only to it only by instruction;
+`/fork --isolated` re-enables the OS sandbox + edit guard, which enforce that.
+`/consult` is the read-only branch: same context and tools, no workspace, no
+writes.
 
 Messages that land in a fork's thread are routed here and run as concurrent
 turns: different forks and the main conversation each have their own SDK
@@ -27,7 +30,7 @@ import os
 import re
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Awaitable, Callable
 
 from . import cards, fork_workspace, turn_cards
@@ -142,6 +145,11 @@ class ForkSession:
   model: str = ""
   # True for /fork (writable worktree), False for /consult (read-only).
   writable: bool = True
+  # `/fork --isolated`: the branch runs in the OS sandbox with edits confined
+  # to its checkout. The DEFAULT branch inherits the parent session's
+  # settings instead (see ForkWorkspaceSpec.full_access), so it is recorded
+  # here only to label the branch honestly.
+  isolated: bool = False
   lock: asyncio.Lock = field(default_factory=asyncio.Lock)
   # Set by ForkManager.interrupt so the in-flight turn renders "stopped"
   # instead of "done"; reset at the start of each turn.
@@ -509,6 +517,7 @@ class ForkManager:
     prompt: str,
     writable: bool = True,
     fresh: bool = False,
+    isolated: bool = False,
   ) -> None:
     """Open a branch: validate, create its workspace, open the Lark sub-thread,
     register it, and run the first turn. Self-contained — posts its own
@@ -519,7 +528,10 @@ class ForkManager:
     branch to review or merge back from), while `/consult` is the old
     read-only branch. ``fresh`` drops the parent transcript: the branch still
     gets the project snapshot (its worktree) but starts a brand-new session,
-    so a huge or noisy main conversation does not follow it in.
+    so a huge or noisy main conversation does not follow it in. ``isolated``
+    (`/fork --isolated`) re-enables the OS sandbox + edit guard; by DEFAULT
+    the branch inherits the parent session's settings and can do whatever the
+    main chat can, working in its own checkout.
     """
     name = "/fork" if writable else "/consult"
     if not main_agent.supports_fork():
@@ -538,6 +550,17 @@ class ForkManager:
         f"Too many open branches (max {self._max}). Close one with "
         f"`{name} close` inside its thread.")
       return
+    if writable and not isolated:
+      # A DEFAULT branch inherits the session's permissions. A session that
+      # gates tools on user approval cannot honour that — a fork turn cannot
+      # pop an approval card — so the branch is REFUSED, never silently run
+      # unapproved (more privilege than the chat it came from). The refusal
+      # names `--isolated`, which needs no approval.
+      refusal = main_agent.full_access_refusal()
+      if refusal:
+        log.info("fork: default branch refused: %s", refusal)
+        await self._notify(refusal)
+        return
 
     fork_agent: CodingAgent | None = None
     workspace: fork_workspace.ForkWorkspace | None = None
@@ -560,6 +583,10 @@ class ForkManager:
         return
     try:
       spec: ForkWorkspaceSpec | None = workspace.spec() if workspace else None
+      if spec is not None:
+        # A `/fork` branch INHERITS the parent session's settings by default;
+        # `--isolated` is the opt-in to the OS sandbox + edit guard.
+        spec = replace(spec, full_access=not isolated)
       fork_agent = await main_agent.fork(
         # A fresh branch passes no parent session: Claude starts a new
         # transcript (fork_session stays off) and Codex a new thread.
@@ -570,7 +597,7 @@ class ForkManager:
         await self._notify(f"`{name}` is unsupported by the current agent.")
         return
       root_card = cards.build_markdown_card(
-        self._root_card_text(workspace, prompt, fresh=fresh),
+        self._root_card_text(workspace, prompt, fresh=fresh, isolated=isolated),
         title="🍴 Fork" if writable else "🔎 Consult", color="indigo")
       root_id, thread_id = await self._ch.send_card_in_thread(
         anchor_msg_id, root_card)
@@ -601,7 +628,7 @@ class ForkManager:
     sess = ForkSession(
       agent=fork_agent, root_msg_id=root_id, thread_id=thread_id,
       chat_id=self._chat_id, prompt0=prompt, fork_id=fork_id,
-      workspace=workspace, writable=writable,
+      workspace=workspace, writable=writable, isolated=isolated,
       project_dir=project_dir, model=model)
     self._forks[thread_id] = sess
     # Full ids (not truncated): correlating the Lark-assigned thread_id across
@@ -614,13 +641,22 @@ class ForkManager:
   @staticmethod
   def _root_card_text(
     workspace: "fork_workspace.ForkWorkspace | None", prompt: str,
-    fresh: bool = False,
+    fresh: bool = False, isolated: bool = False,
   ) -> str:
     if workspace is None:
       opening = (
         "Read-only branch — has tools, but "
         "**cannot modify project files** (sandboxed).")
       close = "`/consult close`"
+    elif not isolated:
+      opening = (
+        "Writable branch — its own checkout of the project, on branch "
+        f"`{workspace.branch}`, running with this session's settings (same "
+        "permissions, so it can install/build like the main chat). The main "
+        "workspace is **read-only by instruction**: don't edit it and don't "
+        "run a mutating git command against it. When the branch closes its "
+        "changes stay on that branch.")
+      close = "`/fork close`"
     else:
       opening = (
         "Writable branch — its own isolated checkout of the project, on "
@@ -842,7 +878,8 @@ class ForkManager:
           # card then offers no merge button at all.
           target = await asyncio.to_thread(
             fork_workspace.head_target, ws.project)
-        note = self._close_card_text(ws, files, kept, committed, target)
+        note = self._close_card_text(
+          ws, files, kept, committed, target, isolated=sess.isolated)
       except Exception as e:
         log.warning("fork: workspace finalise failed: %s", e)
         kept = await asyncio.to_thread(ws.cleanup)
@@ -1024,7 +1061,7 @@ class ForkManager:
   @staticmethod
   def _close_card_text(
     ws: fork_workspace.ForkWorkspace, files: list[str], kept: str,
-    committed: bool, target: str = "",
+    committed: bool, target: str = "", *, isolated: bool = False,
   ) -> str:
     if kept:
       return (
@@ -1038,8 +1075,9 @@ class ForkManager:
           f"Fork closed. Its work is on branch `{ws.branch}`, but the changed "
           "file list could not be read. Review it with "
           f"`git diff {ws.base[:12]}...{ws.branch}`.")
+      checkout = "isolated checkout" if isolated else "checkout"
       return (
-        "Fork closed. It made no changes to its isolated checkout, so no "
+        f"Fork closed. It made no changes to its {checkout}, so no "
         "branch was kept.")
     shown = "\n".join(f"- `{f}`" for f in files[:_CLOSE_CARD_MAX_FILES])
     more = (

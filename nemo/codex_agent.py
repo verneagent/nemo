@@ -86,6 +86,21 @@ _CODEX_FORK_WRITE_DIRECTIVE = (
   "the workspace when the branch closes."
 )
 
+# Prepended to a DEFAULT writable fork's first turn. The branch inherits the
+# parent session's settings, so its sandbox is the same as the main chat
+# (normally none); the project is read-only to it by instruction.
+_CODEX_FORK_INHERIT_DIRECTIVE = (
+  "FORK MODE — writable branch inheriting this session's settings. You are a "
+  "forked side-conversation. {context} You run with the SAME permissions and "
+  "sandbox as the main session, so you may edit files, run tests and run "
+  "builds. Do your work in your own checkout at {workspace} ({tracking}). "
+  "The project at {project} is the user's LIVE tree — never write it and "
+  "never run a mutating git command against it, or you race the main "
+  "conversation. When you finish, report which files you changed and how "
+  "you verified them. Do not merge into the project or main branch — the "
+  "host commits the workspace when the branch closes."
+)
+
 # See the Claude adapter's _FORK_CONTEXT_* — a `--fresh` branch has no
 # parent transcript, so it must not be told it inherited one.
 _CODEX_FORK_CONTEXT_INHERITED = "You branched from the main session's context."
@@ -280,8 +295,8 @@ class CodexCodingAgent(CodingAgent):
     # cannot modify the project; resumes a private copy of the parent rollout
     # (see fork()). _fork_rollout_path is that throwaway copy, removed on stop.
     # With a `workspace` the fork is writable instead: cwd is that isolated
-    # snapshot and the sandbox is workspace-write, so the project stays out of
-    # the writable tree.
+    # snapshot, and the sandbox is inherited from the main session by default
+    # (danger-full-access) or workspace-write for `--isolated`.
     self._read_only = read_only
     self._workspace = workspace
     self._fork_note_pending = read_only
@@ -585,7 +600,10 @@ class CodexCodingAgent(CodingAgent):
           f"on branch `{self._workspace.branch}`"
           if self._workspace.branch else
           "(no git branch — the project is not a git repository)")
-        note = _CODEX_FORK_WRITE_DIRECTIVE.format(
+        template = (
+          _CODEX_FORK_INHERIT_DIRECTIVE if self._workspace.full_access
+          else _CODEX_FORK_WRITE_DIRECTIVE)
+        note = template.format(
           project=self._project_dir, workspace=self._workspace.path,
           tracking=tracking, context=context)
       else:
@@ -621,10 +639,14 @@ class CodexCodingAgent(CodingAgent):
       args.extend(["--model", self._model])
     if self._effort:
       args.extend(["--effort", self._effort])
-    if self._workspace is not None:
-      # Writes allowed in the workspace only (plus the repo's shared git dir,
-      # which holds metadata). No scratch-cwd trick needed: resume is keyed by
-      # rollout id, not cwd.
+    if self._workspace is not None and self._workspace.full_access:
+      # DEFAULT branch: inherit the parent session's settings — the main
+      # turn's Codex sidecar runs danger-full-access, so the branch does too.
+      args.extend(["--sandbox", "danger-full-access"])
+    elif self._workspace is not None:
+      # `/fork --isolated`: writes allowed in the workspace only (plus the
+      # repo's shared git dir, which holds metadata). No scratch-cwd trick
+      # needed: resume is keyed by rollout id, not cwd.
       args.extend(["--sandbox", "workspace-write"])
       for extra in self._workspace.add_dirs:
         args.extend(["--add-dir", extra])

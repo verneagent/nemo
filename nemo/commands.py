@@ -371,22 +371,24 @@ def try_dispatch(
     arg = (fork_m.group(1) or "").strip()
     if arg.lower() == "close":
       return True, "__fork_close__"
-    fresh, arg = strip_fresh_flag(arg)
+    fresh, isolated, arg = strip_branch_flags(arg)
     if not arg:
       return True, (
         "Usage: `/fork <prompt>` — open a writable branch in a Lark "
-        "sub-thread. It shares the current conversation context, has tools "
-        "(including Bash), and works in its own git worktree of the project, "
-        "so it can edit and run tests without touching your main workspace. "
-        "Changes stay on branch `nemo/fork-…` when you close it; nothing is "
-        "merged automatically. Requires a git repository — use `/consult` "
-        "for a read-only branch. `/fork close` ends it. Claude or Codex "
-        "agent.\n\n"
+        "sub-thread. It shares the current conversation context and inherits "
+        "this session's settings (permission mode, sandbox, tools), and works "
+        "in its own git worktree of the project, so it can edit and run "
+        "tests without racing your main workspace. Changes stay on branch "
+        "`nemo/fork-…` when you close it; nothing is merged automatically. "
+        "Requires a git repository — use `/consult` for a read-only branch. "
+        "`/fork close` ends it. Claude or Codex agent.\n\n"
         "Prefix `--fresh` to start the branch from a CLEAN context — it gets "
-        "the project snapshot but none of this conversation."
+        "the project snapshot but none of this conversation.\n\n"
+        "Prefix `--isolated` (alias `--safe`) to put the branch back in the "
+        "OS sandbox with edits confined to its checkout — the project stays "
+        "read-only by the OS, not just by instruction."
       )
-    kind = "__fork_fresh__" if fresh else "__fork__"
-    return True, f"{kind}:{arg}"
+    return True, f"{fork_kind(writable=True, fresh=fresh, isolated=isolated)}:{arg}"
 
   # /consult <prompt> — the read-only branch: same context, same tools, but
   # it can only READ the project (no edits, sandboxed). Useful for reviewing,
@@ -409,7 +411,8 @@ def try_dispatch(
         "keep replying in the thread. `/consult close` ends it. Claude or "
         "Codex agent. Prefix `--fresh` to start it from a clean context "
         "instead of this conversation.")
-    kind = "__consult_fresh__" if fresh else "__consult__"
+    # One source for the wire token: `fork_kind` (and `parse_fork_kind`).
+    kind = fork_kind(writable=False, fresh=fresh, isolated=False)
     return True, f"{kind}:{arg}"
 
   # /esc — bare cancels the current turn; with trailing text, cancel then
@@ -547,8 +550,10 @@ def try_dispatch(
        "(incl. Bash), and works in its own git worktree of the project — it "
        "can edit/test there without touching your main workspace. Changes "
        "stay on branch `nemo/fork-…`; nothing is merged automatically. "
-       "Requires a git repo. `/fork --fresh <prompt>` starts it with a clean "
-       "context. Multi-turn; `/fork close` to end (Claude/Codex)"),
+       "Requires a git repo. Inherits this session's settings; "
+       "`/fork --isolated` puts it in the OS sandbox instead. "
+       "`/fork --fresh <prompt>` starts it with a clean context. Multi-turn; "
+       "`/fork close` to end (Claude/Codex)"),
       ("/consult <prompt>",
        "Open a **read-only** branch in a sub-thread: shares context and tools "
        "but cannot modify project files. `/consult --fresh <prompt>` starts "
@@ -738,8 +743,17 @@ _NEEDS_SDK = ("__clear__", "__undo_clear__", "__esc__", "__queue__:",
               "__restart__", "__upgrade__")
 
 
-_FRESH_FLAG_RE = re.compile(
-  r"^--(?:fresh|clean)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+# `/fork` flags, which may be combined in any order (`--fresh --isolated`).
+_BRANCH_FLAG_RE = re.compile(
+  r"^--(fresh|clean|isolated|safe|unsafe|yolo)(?:\s+(.*))?$",
+  re.IGNORECASE | re.DOTALL)
+_BRANCH_FLAGS = {
+  "fresh": "fresh", "clean": "fresh",
+  # A branch INHERITS the parent session's settings (see ForkWorkspaceSpec),
+  # so `--unsafe`/`--yolo` are accepted as explicit spellings of the default.
+  "unsafe": "unsafe", "yolo": "unsafe",
+  "isolated": "isolated", "safe": "isolated",
+}
 
 
 def strip_fresh_flag(arg: str) -> tuple[bool, str]:
@@ -750,10 +764,69 @@ def strip_fresh_flag(arg: str) -> tuple[bool, str]:
   counts (a prompt may legitimately mention "fresh"), and the flag alone —
   with no prompt — must read as a usage error, not as a one-word prompt.
   """
-  m = _FRESH_FLAG_RE.match(arg.strip())
-  if not m:
-    return False, arg
-  return True, (m.group(1) or "").strip()
+  fresh, _isolated, rest = _strip_flags(arg, branch_flags=False)
+  return fresh, rest
+
+
+def strip_branch_flags(arg: str) -> tuple[bool, bool, str]:
+  """Split leading `/fork` flags from the prompt: ``(fresh, isolated, prompt)``.
+
+  Flags may be stacked in any order and each one is consumed at most once.
+  Only a LEADING flag counts — "fresh" and "safe" are common words in a
+  prompt, so the `--` prefix is what makes one a flag.
+  """
+  return _strip_flags(arg, branch_flags=True)
+
+
+def _strip_flags(arg: str, *, branch_flags: bool) -> tuple[bool, bool, str]:
+  fresh = isolated = False
+  rest = arg.strip()
+  while True:
+    m = _BRANCH_FLAG_RE.match(rest)
+    if not m:
+      break
+    flag = _BRANCH_FLAGS[m.group(1).lower()]
+    if flag != "fresh" and not branch_flags:
+      # `/consult` accepts ONLY `--fresh`/`--clean`: its workspace mode is
+      # fixed, so `--isolated` AND the `/fork`-only spellings `--unsafe` /
+      # `--yolo` are prompt text, not flags. Swallowing them silently dropped
+      # words from what the model was asked.
+      break
+    if flag == "fresh":
+      fresh = True
+    elif flag == "isolated":
+      isolated = True
+    # `unsafe` is the default: accepted, no state to set.
+    rest = (m.group(2) or "").strip()
+  return fresh, isolated, rest
+
+
+def fork_kind(*, writable: bool, fresh: bool, isolated: bool) -> str:
+  """The dispatch token for a branch (see ``parse_fork_kind``)."""
+  if not writable:
+    return "__consult_fresh__" if fresh else "__consult__"
+  return "__fork_fresh_safe__" if (fresh and isolated) else (
+    "__fork_safe__" if isolated else (
+      "__fork_fresh__" if fresh else "__fork__"))
+
+
+def parse_fork_kind(kind: str) -> tuple[bool, bool, bool]:
+  """``(writable, fresh, isolated)`` for a branch dispatch token.
+
+  The token is the ONLY thing that survives from `/fork` to the agent, so the
+  router and ``fork_kind`` must agree — pinned by a round-trip test.
+  """
+  return (not kind.startswith("__consult"), "_fresh" in kind,
+          "_safe" in kind)
+
+
+# Every branch dispatch token, as it arrives from `try_dispatch`. Shared by
+# both dispatch sites in the main loop, so a new kind cannot be handled in one
+# place and dropped in the other.
+FORK_DISPATCH_PREFIXES = (
+  "__fork__:", "__fork_fresh__:", "__fork_safe__:", "__fork_fresh_safe__:",
+  "__consult__:", "__consult_fresh__:",
+)
 
 
 def is_fork_close(text: str) -> bool:

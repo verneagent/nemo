@@ -343,6 +343,44 @@ def test_claude_supports_fork():
   assert a.supports_fork() is True
 
 
+def test_a_session_that_asks_for_approval_refuses_a_full_access_fork():
+  """A default branch inherits the session's permissions; a session that
+  gates tools on approval has none it can hand over (a fork turn cannot show
+  an approval card), so it refuses instead of running unapproved."""
+  from nemo.claude_agent import ClaudeCodingAgent
+  bypass = ClaudeCodingAgent(
+    {}, "oc_test", None, FakeChannel(),
+    permission_mode="bypassPermissions")
+  assert bypass.full_access_refusal() == ""
+
+  for mode in ("default", "acceptEdits", "plan"):
+    a = ClaudeCodingAgent({}, "oc_test", None, FakeChannel(),
+                          permission_mode=mode)
+    refusal = a.full_access_refusal()
+    assert refusal, mode
+    assert "--isolated" in refusal, mode
+
+
+def test_control_without_the_gate_a_plan_session_branch_runs_unapproved():
+  """Permanent control: the OPTIONS builder still hard-codes
+  `bypassPermissions` + no sandbox for a full-access branch (that is what
+  "inherits the session's settings" means for the usual bypass session).
+  The refusal gate is the ONLY thing keeping a `plan`/`default` parent from
+  producing exactly this — a branch with more privilege than its chat."""
+  from unittest import mock
+  from nemo.claude_agent import ClaudeCodingAgent
+  from nemo.coding_agent import ForkWorkspaceSpec
+  a = ClaudeCodingAgent(
+    {}, "oc_test", None, FakeChannel(), permission_mode="plan",
+    read_only=True,
+    workspace=ForkWorkspaceSpec(path="/tmp/ws", full_access=True))
+  with mock.patch.object(type(a), "full_access_refusal", return_value=""):
+    assert a.full_access_refusal() == ""   # the gate is gone
+  opts = a._build_fork_options("/Users/me/proj", "claude-x")
+  assert opts.permission_mode == "bypassPermissions"
+  assert opts.sandbox == {"enabled": False}
+
+
 def test_fork_options_disallow_file_mutators_keep_investigative():
   a = _make_fork_agent()
   opts = a._build_fork_options("/Users/me/proj", "claude-x")

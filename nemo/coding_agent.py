@@ -54,13 +54,24 @@ class ForkWorkspaceSpec:
   """Where a writable ``/fork`` branch may write.
 
   Built by ``nemo.fork_workspace``: the project directory is snapshotted into
-  an isolated workspace and stays READ-ONLY to the fork, so a concurrent
-  branch can never race the main conversation on the same files. Adapters
-  translate this into their own sandbox (cwd + extra writable roots).
+  an isolated workspace that is the fork's cwd. Whether the live project is
+  read-only to the branch is ``full_access``: by default the branch inherits
+  the parent session's settings (no sandbox, project read-only by
+  instruction); ``/fork --isolated`` keeps the OS sandbox (cwd + extra
+  writable roots only), so a concurrent branch cannot race the main
+  conversation on the same files.
   """
   path: str                     # cwd of the fork (the only writable tree)
   branch: str = ""              # git branch holding the work
   add_dirs: tuple[str, ...] = ()  # extra writable roots (shared git metadata)
+  # True = INHERIT the parent session's settings (the default for `/fork`):
+  # the same permission mode, the same sandbox (none, for the usual
+  # `bypassPermissions` main session) and the same settings sources, so the
+  # branch can do what the main chat can (caches, ~/.nemo, sockets, keychain,
+  # installs) while working in its own checkout. False = `/fork --isolated`:
+  # OS sandbox + edit guard, project read-only enforced by the OS. `fork.py`
+  # is the single place that decides (see `ForkManager.open`).
+  full_access: bool = False
 
 
 class CodingAgent(ABC):
@@ -247,6 +258,19 @@ class CodingAgent(ABC):
     """
     return False
 
+  def full_access_refusal(self) -> str:
+    """Why a DEFAULT (inheriting) `/fork` cannot open here, or "".
+
+    A branch thread cannot render an interactive approval prompt, so a
+    session that gates tools on user approval cannot hand its settings to a
+    branch: the branch would either block forever or run UNAPPROVED — with
+    more privilege than its parent. Such a session refuses the inheriting
+    branch and names `--isolated` (sandboxed, needs no approval) instead;
+    the host surfaces the returned text verbatim. Adapters whose backend
+    has no approval gate inherit "" (no refusal).
+    """
+    return ""
+
   async def fork(
     self, parent_session_id: str, project_dir: str, model: str,
     workspace: ForkWorkspaceSpec | None = None,
@@ -259,8 +283,9 @@ class CodingAgent(ABC):
     means the caller asked for a clean-context branch (`/fork --fresh`): the
     fork starts a new session with no parent transcript. ``workspace``
     decides write access: when given, the fork runs with that path as its cwd
-    and may edit there (the project directory itself stays read-only); when
-    ``None`` it is sandboxed read-only against the project. Returns ``None``
+    (see ``ForkWorkspaceSpec.full_access`` for whether it inherits the parent
+    session or is confined by the OS sandbox); when ``None`` it is sandboxed
+    read-only against the project. Returns ``None``
     when unsupported. Caller owns the lifecycle, must ``stop()`` the fork,
     and owns the workspace's commit/cleanup.
     """
