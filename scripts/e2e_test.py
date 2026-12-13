@@ -472,12 +472,20 @@ def get_latest_bot_msg(chat_id: str, after: str = "0") -> dict | None:
 
 def get_bot_msgs(chat_id: str, after: str = "0",
                  limit: int = 10) -> list[dict]:
-  """Get all bot messages after a timestamp, newest first."""
+  """Get all bot messages after a timestamp, newest first.
+
+  ``card_msg_content_type=user_card_content`` makes the list endpoint return
+  the card JSON the bot actually SENT. Without it Lark answers with its lossy
+  received-message rendering (a title plus ``[image]`` placeholders), which
+  is not enough to tell a working card from a finished one now that a done
+  card carries no header — see ``is_done_response``.
+  """
   token = _get_bot_token()
   data = _lark_get_json(
     f"https://open.larksuite.com/open-apis/im/v1/messages"
     f"?container_id_type=chat&container_id={chat_id}"
-    f"&page_size={limit}&sort_type=ByCreateTimeDesc",
+    f"&page_size={limit}&sort_type=ByCreateTimeDesc"
+    f"&card_msg_content_type=user_card_content",
     token,
   )
   msgs = []
@@ -611,26 +619,67 @@ def wait_for_shell_terminal_card(
   return None, time.time() - start
 
 
+#: The footer note's opening, as a finished turn card renders it. Mirrors
+#: ``nemo.cards._DONE_FOOTER_RE`` — this script runs standalone and cannot
+#: import nemo; ``tests/test_e2e_test.py`` pins the two together. It matches
+#: on CONTENT, not on markdown properties: Lark's message API strips
+#: ``text_size`` and re-assigns ``element_id`` on the card it returns, so a
+#: marker keyed on either never matches what a reader actually sees.
+_DONE_FOOTER_RE = re.compile(r"^<font color=['\"]grey['\"]>(\d+m )?\d+s\b")
+
+
+def _is_finished_turn_card(body: dict) -> bool:
+  """True for a card the daemon rendered as a COMPLETED turn.
+
+  A done card carries NO header (the answer is the content) and ENDS with the
+  grey footer note, whose content starts with the elapsed time. Mirrors
+  ``nemo.cards.is_done_card``: the entity working card is header-less too but
+  ends with its stop button, and error / stopped / "Earlier progress" /
+  picker / shell / monitor cards all carry a header.
+  """
+  if body.get("header"):
+    return False
+  card_body = body.get("body")
+  if not isinstance(card_body, dict):
+    return False
+  elements = card_body.get("elements")
+  if not isinstance(elements, list) or not elements:
+    return False
+  last = elements[-1]
+  if not isinstance(last, dict) or last.get("tag") != "markdown":
+    return False
+  content = last.get("content")
+  return isinstance(content, str) and bool(_DONE_FOOTER_RE.match(content))
+
+
 def is_done_response(msg: dict | None) -> bool:
   """Return True when a bot response represents a completed turn."""
   if not msg:
     return False
   if msg.get("type") != "interactive":
     return True
-  return interactive_card_title(msg).startswith("Done")
+  # Old daemons still title their done card "Done ✓"; keep accepting it so a
+  # harness run against an older build does not report phantom timeouts.
+  if interactive_card_title(msg).startswith("Done"):
+    return True
+  try:
+    parsed = json.loads(msg.get("body", ""))
+  except (TypeError, json.JSONDecodeError):
+    return False
+  return isinstance(parsed, dict) and _is_finished_turn_card(parsed)
 
 
 def done_cards(chat_id: str, after: str, limit: int = 10) -> list[dict]:
-  """Done-titled bot cards newer than ``after``, newest first.
+  """Finished-turn bot cards newer than ``after``, newest first.
 
   Prefer this over `wait_for_response(after=<timestamp>)` whenever a phase has
   to tell two turns' cards apart. Timestamps are the wrong key: Lark stamps
   cards with second-resolution ``create_time``, and consecutive turns can land
-  in the SAME second. Counting Done cards identifies them structurally —
+  in the SAME second. Counting finished cards identifies them structurally —
   card #1 is the first turn, card #2 the follow-up — which survives that.
   """
   return [m for m in get_bot_msgs(chat_id, after=after, limit=limit)
-          if interactive_card_title(m).startswith("Done")]
+          if is_done_response(m)]
 
 
 # ---------------------------------------------------------------------------
@@ -3972,7 +4021,7 @@ def run_idle_notification_tests(pid: int, chat_id: str,
     print()
     return
   # And the model must act on it: the start turn's card is #1, the follow-up
-  # #2. Counting Done cards is structural — both turns can land in the same
+  # #2. Counting finished cards is structural — both turns can land in the same
   # second, so a timestamp cannot tell them apart.
   follow2 = None
   started = time.time()

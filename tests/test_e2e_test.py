@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import json
 import sys
 from pathlib import Path
 
@@ -48,6 +49,71 @@ def test_is_done_response_distinguishes_working_and_done_cards() -> None:
   assert not is_done_response(working)
   assert is_done_response(done)
   assert is_done_response(text)
+
+
+def test_the_harness_recognises_a_real_done_card() -> None:
+  """The harness's finished-card rule is pinned to the REAL builder.
+
+  A done card carries no header — the answer is the content — so the "Done ✓"
+  title the harness used to key on no longer exists. It recognises the shape
+  instead (no header + trailing grey footer, ``nemo.cards.is_done_card``) but
+  cannot import nemo, so it keeps a copy. Rendering real cards here is what
+  keeps the copy honest: if the done card's shape changes, this fails instead
+  of the live suite timing out on every turn.
+  """
+  from nemo.cards import build_turn_card, is_done_card
+
+  for card in (
+    build_turn_card("done", body="answer", elapsed=3),
+    build_turn_card(
+      "done", body="", elapsed=0, session_id="abc12345",
+      usage={"input_tokens": 5, "output_tokens": 2, "total_tokens": 7}),
+  ):
+    assert is_done_card(card) is True
+    assert e2e._is_finished_turn_card(card) is is_done_card(card)
+    assert is_done_response({"type": "interactive", "body": json.dumps(card)})
+
+
+def test_the_harness_recognises_the_card_lark_actually_returns() -> None:
+  """Pinned to the JSON Lark hands back, not the one we sent.
+
+  Live probe 2026-12-13: Lark's message API strips markdown ``text_size`` and
+  re-assigns ``element_id``. A first cut of this rule keyed on ``text_size``
+  passed every unit test and matched NOTHING live — every ``require_done``
+  wait would have timed out. This is the exact body that probe returned.
+  """
+  body = {
+    "body": {"direction": "vertical", "elements": [
+      {"content": "probe answer", "element_id": "_2", "tag": "markdown"},
+      {"content": "<font color='grey'>4s | session: deadbeef</font>",
+       "element_id": "_3", "tag": "markdown"},
+    ]},
+    "config": {"enable_forward_interaction": False, "streaming_mode": False},
+    "schema": "2.0",
+  }
+  msg = {"type": "interactive", "body": json.dumps(body)}
+  assert interactive_card_title(msg) == ""
+  assert is_done_response(msg), "harness would time out on every real turn"
+
+
+def test_control_a_working_or_failed_card_is_not_done() -> None:
+  """The discriminator must not call a live or failed turn finished.
+
+  The entity working card is header-less too, so "no header" alone would
+  report every turn done the moment it started; the failed card keeps a band
+  the harness must not read as success.
+  """
+  from nemo.cards import build_entity_working_card, build_turn_card, is_done_card
+
+  for card in (
+    build_entity_working_card(),
+    build_turn_card("working"),
+    build_turn_card("stopped"),
+    build_turn_card("error", body="boom"),
+  ):
+    assert is_done_card(card) is False
+    assert e2e._is_finished_turn_card(card) is False
+    assert not is_done_response({"type": "interactive", "body": json.dumps(card)})
 
 
 MARKER_CARD = {

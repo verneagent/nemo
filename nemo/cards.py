@@ -1,10 +1,11 @@
 """Unified turn card — one Card V2 per turn, evolving via PATCH.
 
 Lifecycle:
-  1. Working phase  — grey header, current action inline,
-                      unified thinking timeline in collapsible
-  2. Done phase     — green header, final response inline,
-                      thinking timeline in collapsible
+  1. Working phase  — grey header (legacy; the entity card has none),
+                      current action inline, unified thinking timeline in
+                      collapsible
+  2. Done phase     — NO header (the answer is the content), final response
+                      inline, thinking timeline in collapsible
   3. Error phase    — red header, error inline, thinking in collapsible
 
 All phases update the SAME message via Lark PATCH API.
@@ -2073,9 +2074,10 @@ def build_entity_working_card(
     the card server-side and resets the Thinking panel's CLIENT-local open
     state, so the header could never carry live information without
     collapsing the panel under the user's finger. With no header there is no
-    title to keep constant and that risk class is gone entirely; the state
-    signal lives on the DONE card's green "Done ✓" header, which is a final
-    replacement anyway. Pinned by
+    title to keep constant and that risk class is gone entirely. The DONE
+    card has no header either (the answer is the content); only FAILED /
+    ABORTED turns keep a band, where the state is the point. A finished card
+    is recognised structurally by ``is_done_card``. Pinned by
     ``test_the_entity_working_card_has_no_header``.
   * The timeline header carries NO group count (legacy shows
     "Thinking (N)"): the header cannot change on an append without an
@@ -2158,6 +2160,12 @@ def build_turn_card(
   """Build a unified turn card for any phase.
 
   phase: "working" | "continued" | "stopping" | "stopped" | "done" | "error"
+
+  Headers: only the states that ARE the message carry one — working (the
+  legacy transport's elapsed clock lives there), continued ("Earlier
+  progress" labels a frozen part), stopping/stopped and error. A ``done``
+  card has NO header: the answer is the content, and a green "Done ✓" band
+  only echoed it. ``is_done_card`` recognises a finished card structurally.
   body:  for done/error — final response or error message
   body_segments: for a turn that answered MORE than one question (a steer
     starts a second query), the answers in order, rendered as separate
@@ -2294,11 +2302,14 @@ def build_turn_card(
     if session_id:
       note_parts.append(f"session: {session_id[:8]}")
     elements.append(_note_element(" | ".join(note_parts)))
-    # Green header
-    header = {
-      "title": {"tag": "plain_text", "content": "Done ✓"},
-      "template": "green",
-    }
+    # NO header. A finished turn's content IS the answer, so the green
+    # "Done ✓" band only repeated what the body showed — and a card with no
+    # header reads as one clean answer bubble. A FAILED or ABORTED turn keeps
+    # its band (red "Error" / grey "Stopped"): there the state is the point,
+    # not an echo of the content. The footer note above is what structurally
+    # identifies a finished card (``is_done_card``) now that there is no
+    # title to match on.
+    header = None
 
   elif phase == "error":
     # Answered questions sit above the error message — they explain what
@@ -2331,6 +2342,50 @@ def build_turn_card(
   if header:
     card["header"] = header
   return card
+
+
+#: The footer note's opening, as a finished turn card renders it. The marker
+#: MUST live in the CONTENT: Lark's message API strips markdown properties
+#: (``text_size``) and re-assigns ``element_id`` when it returns a card, so
+#: anything keyed on either is invisible in the JSON a reader actually gets
+#: back (verified live 2026-12-13 against a real send → list round trip).
+#: The elapsed value always leads the note, so this matches the daemon's own
+#: footer and nothing a model could plausibly write.
+_DONE_FOOTER_RE = re.compile(r"^<font color=['\"]grey['\"]>(\d+m )?\d+s\b")
+
+
+def is_done_card(card: JsonObject) -> bool:
+  """True when ``card`` is the FINAL card of a completed turn.
+
+  Structural, never textual in the "meaning" sense: a done card carries NO
+  header (see ``build_turn_card``) and ENDS with the grey footer note, whose
+  content starts with the elapsed time. Everything else fails this check —
+  the entity WORKING card has no header but ends with the stop button;
+  error / stopped / stopping / "Earlier progress" keep a header; the
+  model/agent/session pickers, shell cards and Monitor cards all carry a
+  title.
+
+  This exists because the "Done ✓" title used to be the only signal a turn
+  had finished — the e2e harness keyed on it (``is_done_response``). Removing
+  the band would have left the harness unable to tell a working card from a
+  finished one. ``scripts/e2e_test.py`` cannot import nemo (it runs as a
+  standalone script), so it keeps its own copy of this rule;
+  ``tests/test_e2e_test.py`` pins that copy against REAL builder output AND
+  the shape Lark returns, so the two cannot drift.
+  """
+  if card.get("header"):
+    return False
+  body = card.get("body")
+  if not isinstance(body, dict):
+    return False
+  elements = body.get("elements")
+  if not isinstance(elements, list) or not elements:
+    return False
+  last = elements[-1]
+  if not isinstance(last, dict) or last.get("tag") != "markdown":
+    return False
+  content = last.get("content")
+  return isinstance(content, str) and bool(_DONE_FOOTER_RE.match(content))
 
 
 def _shell_status_title(phase: str) -> tuple[str, str]:

@@ -22,6 +22,7 @@ from nemo.cards import (
   LARK_CARD_BYTE_LIMIT, TIMELINE_CHAR_BUDGET, MAX_CHARTS_PER_CARD,
   MAX_CARD_ELEMENTS,
   card_content_bytes, is_card_oversized, timeline_overflows,
+  is_done_card, _DONE_FOOTER_RE,
   render_timeline_markdown, rich_elements,
 )
 from nemo.channel import AnsweredQuestion, PendingQuestion
@@ -597,13 +598,73 @@ def test_stopped_card_preserves_working_content():
 
 def test_done_card_basic():
   card = build_turn_card("done", body="All done.", elapsed=15)
-  assert card["header"]["template"] == "green"
-  assert card["header"]["title"]["content"] == "Done ✓"
+  # A finished turn's content IS the answer: no header band echoing it.
+  assert "header" not in card
+  assert is_done_card(card)
   elements = card["body"]["elements"]
   assert any(e["tag"] == "markdown" and e["content"] == "All done." for e in elements)
   # Footer note is now a markdown element with text_size="notation"
   footer = [e for e in elements if e.get("text_size") == "notation"][0]
   assert "15s" in footer["content"]
+
+
+def test_only_a_failed_or_aborted_turn_keeps_a_header():
+  """State bands survive where the state IS the message.
+
+  A red "Error" / grey "Stopped" / orange "Stopping..." / grey "Earlier
+  progress" band tells the user something the body does not; the green
+  "Done ✓" band only repeated the answer, so it is gone, and the harness
+  keys on ``is_done_card`` instead of a title.
+  """
+  assert "header" not in build_turn_card("done", body="x")
+  assert not is_done_card(build_turn_card("error", body="boom"))
+  assert not is_done_card(build_turn_card("stopped"))
+  assert not is_done_card(build_turn_card("continued"))
+  assert build_turn_card("error", body="boom")["header"]["template"] == "red"
+  assert build_turn_card("stopped")["header"]["title"]["content"] == "Stopped"
+
+
+def test_is_done_card_rejects_the_working_cards():
+  """Permanent shape check: only the finished card passes ``is_done_card``.
+
+  The ENTITY working card also carries no header, so "header-less" alone
+  would call a live turn finished — the trailing grey footer is what
+  separates them. A card with a header is never done, whatever its body.
+  """
+  entity_working = build_entity_working_card()
+  assert "header" not in entity_working
+  assert not is_done_card(entity_working)
+  assert not is_done_card(build_turn_card("working"))
+  assert not is_done_card({"schema": "2.0"})
+  assert not is_done_card(
+    {"body": {"elements": [{"tag": "markdown", "text_size": "notation"}]},
+     "header": {"title": {"tag": "plain_text", "content": "Done ✓"}}})
+
+
+def test_is_done_card_reads_lark_round_tripped_json():
+  """The marker must survive Lark stripping markdown properties.
+
+  A live probe (2026-12-13) sent a real done card and read it back through
+  the message-list API: Lark DROPS ``text_size`` and re-assigns
+  ``element_id`` (``_2``/``_3``). A marker keyed on ``text_size`` passed every
+  unit test against our own builder and matched NOTHING live — the harness
+  would have timed out on every turn. This pins the rule to the returned
+  shape, byte-for-byte what Lark answered.
+  """
+  as_lark_returns_it = {
+    "body": {"direction": "vertical", "elements": [
+      {"content": "probe answer", "element_id": "_2", "tag": "markdown"},
+      {"content": "<font color='grey'>4s | session: deadbeef</font>",
+       "element_id": "_3", "tag": "markdown"},
+    ]},
+    "config": {"enable_forward_interaction": False, "streaming_mode": False},
+    "schema": "2.0",
+  }
+  assert is_done_card(as_lark_returns_it)
+  assert _DONE_FOOTER_RE.match("<font color='grey'>1m 5s | 2k tokens</font>")
+  assert _DONE_FOOTER_RE.match('<font color="grey">0s</font>')
+  # A model's own grey line never leads with an elapsed value.
+  assert not _DONE_FOOTER_RE.match("<font color='grey'>好的，我看看。</font>")
 
 
 def test_done_card_with_usage():
@@ -2905,15 +2966,15 @@ def test_the_entity_working_card_has_no_header():
   line and stop button already say it) and could never carry live text: a
   header change is a whole-card PUT, and a PUT resets the Thinking panel's
   CLIENT-local open state. Removing the header removes that whole risk class
-  — there is no title left to escalate. The state signal stays on the DONE
-  card's green "Done ✓" header, which is a final replacement anyway.
+  — there is no title left to escalate. A DONE card has no header either
+  (the answer is the content); only failed/aborted states keep a band.
   """
   assert "header" not in build_entity_working_card()
-  # The DONE card keeps its completion header (color + state word), and the
-  # LEGACY working card keeps its escalating one: that card's elapsed time
-  # lives in the header (it has no element transport to patch).
-  assert build_turn_card("done", body="x")["header"]["title"]["content"] == (
-    "Done ✓")
+  # The finished card is header-less too, and the legacy working card keeps
+  # its escalating one: that card's elapsed time lives in the header (it has
+  # no element transport to patch).
+  assert "header" not in build_turn_card("done", body="x")
+  assert build_turn_card("error", body="x")["header"]["template"] == "red"
   assert len({_elapsed_title(e) for e in (0, 25, 65)}) == 3
 
 

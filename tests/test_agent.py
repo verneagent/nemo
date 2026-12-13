@@ -1097,7 +1097,7 @@ def test_done_card_thinking_preserves_working_answer_steps(tmp_path):
 
     async def update_card(self, card_id, card):
       self.updated_cards.append(card)
-      if card.get("header", {}).get("template") == "green":
+      if cards.is_done_card(card):
         self._done_rendered = True
       return card_id
 
@@ -1131,10 +1131,8 @@ def test_done_card_thinking_preserves_working_answer_steps(tmp_path):
     result = asyncio.run(main_loop("oc_test", str(tmp_path), "claude-opus-4-6"))
 
   assert result == 0
-  done_cards = [
-    card for card in channel.updated_cards
-    if card.get("header", {}).get("template") == "green"
-  ]
+  done_cards = [card for card in channel.updated_cards
+                if cards.is_done_card(card)]
   assert done_cards
   done_card = done_cards[-1]
   elements = done_card["body"]["elements"]
@@ -1188,7 +1186,7 @@ def test_the_live_preview_restarts_at_each_assistant_message(tmp_path):
       return "om_card"
 
     async def update_card(self, card_id, card):
-      if card.get("header", {}).get("template") == "green":
+      if cards.is_done_card(card):
         self._done_rendered = True
       return card_id
 
@@ -1323,7 +1321,7 @@ class _ClockChannel(_QueuedChannel):
     return CardRef(message_id="om_card", card_id="card_1")
 
   async def update_turn_card(self, ref, card, *, force=False):
-    if force and card.get("header", {}).get("template") == "green":
+    if force and cards.is_done_card(card):
       self._done_rendered = True
     if not force:
       self.working_updates += 1
@@ -1602,7 +1600,7 @@ def test_control_without_the_reset_the_preview_is_glued(tmp_path):
       return "om_card"
 
     async def update_card(self, card_id, card):
-      if card.get("header", {}).get("template") == "green":
+      if cards.is_done_card(card):
         self._done_rendered = True
       return card_id
 
@@ -2095,8 +2093,7 @@ def test_steered_turn_shows_both_answers_in_the_done_body(tmp_path):
     result = asyncio.run(main_loop("oc_test", str(tmp_path), "claude-opus-4-6"))
 
   assert result == 0
-  done = [c for c in cards_sent
-          if c.get("header", {}).get("title", {}).get("content") == "Done ✓"]
+  done = [c for c in cards_sent if cards.is_done_card(c)]
   assert done, "no Done card"
   body = done[-1]["body"]["elements"]
   contents = [e.get("content", "") for e in body if e.get("tag") == "markdown"]
@@ -2189,8 +2186,7 @@ def test_control_only_the_last_answer_reaches_the_done_body(tmp_path):
     result = asyncio.run(main_loop("oc_test", str(tmp_path), "claude-opus-4-6"))
 
   assert result == 0
-  done = [c for c in cards_sent
-          if c.get("header", {}).get("title", {}).get("content") == "Done ✓"]
+  done = [c for c in cards_sent if cards.is_done_card(c)]
   body = done[-1]["body"]["elements"]
   contents = [e.get("content", "") for e in body if e.get("tag") == "markdown"]
   assert "answering the second question" in contents
@@ -4886,7 +4882,7 @@ def test_turn_rolls_over_to_multiple_cards(tmp_path):
 
     async def update_card(self, card_id, card):
       update_card_calls.append((card_id, card))
-      if card.get("header", {}).get("title", {}).get("content") == "Done ✓":
+      if cards.is_done_card(card):
         self._done = True
       return card_id
 
@@ -4923,13 +4919,10 @@ def test_turn_rolls_over_to_multiple_cards(tmp_path):
     if card.get("header", {}).get("title", {}).get("content", "").startswith(
       "Earlier progress")
   ]
-  done = [
-    card for card in updated_cards
-    if card.get("header", {}).get("title", {}).get("content") == "Done ✓"
-  ]
+  done = [card for card in updated_cards if cards.is_done_card(card)]
   assert continued, json.dumps(updated_cards, ensure_ascii=False)
   assert done, json.dumps(updated_cards, ensure_ascii=False)
-  assert update_card_calls[-1][1]["header"]["title"]["content"] == "Done ✓"
+  assert cards.is_done_card(update_card_calls[-1][1])
 
 
 def test_compact_events_set_banner_not_thinking_steps(tmp_path):
@@ -7289,7 +7282,7 @@ class _TransportTurnChannel(_QueuedChannel):
 
   async def update_turn_card(self, ref, card, *, force=False):
     self.turn_updates.append((ref, card, force))
-    if card.get("header", {}).get("template") == "green":
+    if cards.is_done_card(card):
       self.events.append("done")
       self._done_rendered = True
     return ref
@@ -7326,7 +7319,7 @@ def _run_transport_turn(tmp_path, channel):
 
 def _final_card(channel):
   done = [card for _ref, card, _force in channel.turn_updates
-          if card.get("header", {}).get("template") == "green"]
+          if cards.is_done_card(card)]
   assert done, "no Done card was rendered through the turn-card transport"
   return done[-1]
 
@@ -7346,7 +7339,7 @@ def test_entity_turn_sends_one_card_and_forces_the_done_update(tmp_path):
   assert all(r.card_id == "card_entity" for r, _c, _f in channel.turn_updates)
   # The Done update is final (force=True → never dropped / always PUT).
   done = [force for _r, card, force in channel.turn_updates
-          if card.get("header", {}).get("template") == "green"]
+          if cards.is_done_card(card)]
   assert done and all(done)
 
 

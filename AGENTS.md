@@ -138,7 +138,27 @@ Lark-connected coding agent daemon. Repo focus:
   and do reset the panel — accepted. The legacy transport keeps
   `expanded: True` AND its escalating header: it is PATCHed whole on every
   refresh, has no click route, and its header is the only place its
-  elapsed time can live. A per-message `asyncio.Lock`
+  elapsed time can live. A DONE card carries no header either — the answer
+  IS the content, so the green "Done ✓" band only echoed it (user,
+  2026-12-13); only failed / aborted states keep a band, where the state is
+  the point. Because that title was what the e2e harness keyed on, a
+  finished card is now recognised structurally by `cards.is_done_card`:
+  NO header and the LAST element is the grey footer note whose content
+  opens with the elapsed time (`_DONE_FOOTER_RE`). The marker MUST live in
+  the content — a probe that sent a real done card and read it back through
+  the message-list API (2026-12-13) showed Lark **strips markdown
+  `text_size` and re-assigns `element_id`** (`_2`/`_3`), so a first cut
+  keyed on `text_size` passed every unit test and matched nothing live
+  (the harness would have timed out on every turn). The harness
+  (`scripts/e2e_test._is_finished_turn_card`, which cannot import nemo)
+  keeps its own copy AND lists `card_msg_content_type=user_card_content` on
+  the list call, because without it Lark answers with a title-plus-
+  placeholders rendering — no title at all on a header-less card.
+  `test_the_harness_recognises_a_real_done_card` and
+  `test_the_harness_recognises_the_card_lark_actually_returns` pin the copy
+  against real builder output and the byte-for-byte live round trip; the
+  live negatives (entity working, legacy working, error, stopped) were
+  verified too. A per-message `asyncio.Lock`
   serialises every entity write so CardKit's strictly-increasing
   `sequence` follows arrival order. An earlier design put a daemon-owned
   `think_toggle` BUTTON on the live card; it was reverted because Lark
@@ -327,6 +347,7 @@ Lark-connected coding agent daemon. Repo focus:
   model wrote `| 文件 | 内容 |` over `| --- | --- | |`, 2026-12-11,
   oc_9db72…: "The table in this card is not rendered correctly").
 
+- **A card read back is NOT the card you sent.** Even with `user_card_content`, Lark normalises it: markdown properties are dropped (`text_size` vanishes) and `element_id`s are re-assigned by the server (`_2`, `_3`, …), so only `tag` + `content` (and the structural nesting) round-trip. Anything that must be recognised from a READ-BACK card — the e2e harness's done detection is the live example — has to key on content or structure, never on a property we set. Verified live 2026-12-13 by sending a card and reading it from the message list: `{"tag":"markdown","content":"<font color='grey'>4s | session: deadbeef</font>","element_id":"_3"}` came back from an element we sent with `text_size: "notation"` and no id.
 - Lark 长连接 is single-consumer per app. Prefer the relay server for real usage.
 - Card V2 constraints matter here:
   - no `action` wrapper
@@ -390,7 +411,7 @@ Lark-connected coding agent daemon. Repo focus:
   claude/codex/opencode (skipped for claude-cli, whose preset allowlist does not
   include it). Override per run with `--model`, or globally with
   `NEMO_E2E_MODEL`. Do not "fix" a failing case by dropping `--model`.
-- **Card bodies are readable only with `card_msg_content_type=user_card_content`.** `get_message` / the message-list API is lossy by default (a title plus a placeholder image for Card V2), so an e2e that omits the parameter can only assert a card's title and message id. The parameter returns the original card JSON and makes content assertions possible; the existing `--monitor` phase still proves card merging structurally (same message id, monotonic report counts from the daemon's `Monitor card appended … (N reports)` lines) and leaves per-section content to the unit tests. Set `NEMO_E2E_KEEP_CHAT=1` to keep the phase's temp group so the cards can be inspected by eye.
+- **Card bodies are readable only with `card_msg_content_type=user_card_content`.** `get_message` / the message-list API is lossy by default (a title plus a placeholder image for Card V2), so an e2e that omits the parameter can only assert a card's title and message id. The parameter returns the original card JSON and makes content assertions possible; `get_bot_msgs` now passes it on the LIST call (it did not before) because a done card has no header to identify it by — see the `is_done_card` bullet above. Without it a harness cannot tell a live entity card from a finished one at all. The `--monitor` phase still proves card merging structurally (same message id, monotonic report counts from the daemon's `Monitor card appended … (N reports)` lines) and leaves per-section content to the unit tests. Set `NEMO_E2E_KEEP_CHAT=1` to keep the phase's temp group so the cards can be inspected by eye.
 - Interactive card features (forms / dropdowns / buttons) must be tested at all three layers, not just the daemon. A daemon test that hand-builds `action_value={"action": …}` stubs away the wire format and will miss bugs in how Lark/the relay actually deliver the action (this is exactly how a `/model` picker form submit shipped broken — the relay dropped it because `value.chat_id` was empty). Cover:
   - `relay/test_relay.py` — POST a realistic webhook (try with AND without `action.value`, since Lark V2 form submits are flaky about preserving it).
   - `tests/test_relay_events.py` — round-trip the relay reply dict through `_relay_msg_to_event`.
