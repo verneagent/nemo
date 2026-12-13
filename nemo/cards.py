@@ -2003,7 +2003,9 @@ def thinking_preview(summary: str, limit: int = THINKING_PREVIEW_CHARS) -> str:
     text = "…" + text[-limit:]
   # Drop backticks: the cut can separate a pair, and ONE surviving backtick
   # opens an inline-code span that swallows the rest of the answer line.
-  text = text.replace(_PREVIEW_DROP_CHARS, "")
+  # Iterate the string so the constant really is a set of characters.
+  for ch in _PREVIEW_DROP_CHARS:
+    text = text.replace(ch, "")
   return f"<font color='grey'>{_escape_md(text)}</font>"
 
 

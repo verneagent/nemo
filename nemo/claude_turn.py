@@ -333,6 +333,9 @@ def _is_empty_response_text(text: str) -> bool:
   if not text:
     return True
   stripped = text.strip().strip("'\"`")
+  if not stripped:
+    # Whitespace-only / quotes-only: the same "model produced nothing" state.
+    return True
   return stripped.lower() in _EMPTY_RESPONSE_PLACEHOLDERS
 
 
@@ -647,11 +650,11 @@ class _TurnResult:
   session_id: str
   last_emitted: str
   last_thinking: str
-  # Whether ANY message this turn produced answer text. The trailing-thinking
-  # compensation must not use an OLD thinking block as the answer when a real
-  # answer already streamed (an interrupted turn whose last message was
-  # tool-only leaves last_emitted == "progress" even though it answered).
-  saw_answer: bool = False
+  # Whether the NEWEST progress output was the thinking block — i.e. the
+  # thinking came after any answer text. The trailing-thinking compensation
+  # may then stand in for the answer; an OLDER thinking block (a tool-only
+  # message after an answered one) must not, or it demotes the real answer.
+  thinking_after_answer: bool = False
 
 
 def _promote_pending_to_stale(
@@ -858,7 +861,10 @@ async def _single_turn(
   timed_out = False
   last_emitted: str = ""
   last_thinking: str = ""
-  saw_answer = False  # any AnswerEvent emitted this turn (see _TurnResult)
+  # Was the thinking block emitted after the last answer? Ordered, not
+  # "did the turn ever answer": a conclusion thought up after the narration
+  # still belongs on the card, an old plan must not replace the answer.
+  thinking_after_answer = False
   transient_error_text: str = ""  # set if AssistantMessage body looked like API error
   non_retryable_error_text: str = ""
   # Resumed-turn drain deadline (see RESUME_DRAIN_TIMEOUT note). Set when a
@@ -1190,6 +1196,7 @@ async def _single_turn(
         on_event(ProgressEvent(kind="thinking", summary=thinking_text, first=is_first))
         last_emitted = "progress"
         last_thinking = thinking_text
+        thinking_after_answer = True
 
       text = "\n".join(text_parts)
       if text:
@@ -1229,7 +1236,7 @@ async def _single_turn(
             pending_tasks=len(pending_tasks),
           ))
           last_emitted = "answer"
-          saw_answer = True
+          thinking_after_answer = False
 
       # EVERY tool call gets its own timeline line, in the order the model
       # issued them. Keeping only the LAST ToolUseBlock of a message hid a
@@ -1358,8 +1365,11 @@ async def _single_turn(
         # proof the model was cut off — its final text block can land AFTER
         # the Result (see INCOMPLETE_DRAIN_TIMEOUT). Give it a bounded chance
         # to arrive; only the drain's expiry lets the IncompleteTurnError
-        # below fire and trigger a retry.
-        if (last_emitted == "progress" and incomplete_drain_deadline is None
+        # below fire and trigger a retry. A TOOL-only tail gets no such wait:
+        # the model is blocked on a tool result, so no late text can come,
+        # and waiting would delay the reconnect by the full timeout.
+        if (_should_arm_incomplete_drain(last_emitted, thinking_after_answer)
+            and incomplete_drain_deadline is None
             and not (interrupted is not None and interrupted())):
           incomplete_drain_deadline = (
             _time.monotonic() + INCOMPLETE_DRAIN_TIMEOUT)
@@ -1436,24 +1446,36 @@ async def _single_turn(
     session_id=sdk_session_id,
     last_emitted=last_emitted,
     last_thinking=last_thinking,
-    saw_answer=saw_answer,
+    thinking_after_answer=thinking_after_answer,
   )
 
 
 def _should_compensate_trailing_thinking(result: _TurnResult) -> bool:
   """Whether a turn's trailing thinking may stand in for the answer.
 
-  ``last_emitted == "progress"`` alone is NOT enough: a tool-only message
-  sets it even after an earlier message answered, so an interrupted turn
-  would surface an OLD thinking block as the answer and demote the real one
-  into the Thinking panel. Only a turn that produced no answer at all has
-  nothing better to show.
+  The thinking must be NEWER than any answer: a conclusion reached after the
+  narration belongs on the card, while an old plan must not replace a real
+  answer (an interrupted turn whose last message was tool-only leaves
+  ``last_emitted == "progress"`` even though it answered).
   """
   return (
     result.last_emitted == "progress"
     and bool(result.last_thinking)
-    and not result.saw_answer
+    and result.thinking_after_answer
   )
+
+
+def _should_arm_incomplete_drain(
+  last_emitted: str, thinking_after_answer: bool,
+) -> bool:
+  """Whether a Result on a text-less tail deserves the bounded late-text wait.
+
+  Only a THINKING tail can be followed by a late text block (see
+  INCOMPLETE_DRAIN_TIMEOUT); a tool-only tail is the model blocked on a tool
+  result, so no text can arrive and waiting would delay the reconnect by the
+  whole timeout.
+  """
+  return last_emitted == "progress" and thinking_after_answer
 
 
 async def run_turn(

@@ -656,8 +656,15 @@ def is_done_response(msg: dict | None) -> bool:
   """Return True when a bot response represents a completed turn."""
   if not msg:
     return False
-  if msg.get("type") != "interactive":
+  if msg.get("type") == "text":
+    # A turn with no thinking and no tool call never creates a working card,
+    # so its answer lands as plain text — that IS a finished turn.
     return True
+  if msg.get("type") != "interactive":
+    # A file / image / post is an attachment or a notice, never a turn
+    # reply: an oversized timeline is attached as a .md file. Counting it
+    # made `done_cards` report a finished turn that never happened.
+    return False
   # Old daemons still title their done card "Done ✓"; keep accepting it so a
   # harness run against an older build does not report phantom timeouts.
   if interactive_card_title(msg).startswith("Done"):

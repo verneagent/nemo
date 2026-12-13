@@ -49,6 +49,11 @@ def test_is_done_response_distinguishes_working_and_done_cards() -> None:
   assert not is_done_response(working)
   assert is_done_response(done)
   assert is_done_response(text)
+  # An attached file / image is never a turn reply.
+  assert not is_done_response({
+    "type": "file", "body": '{"file_key":"file_v2_x"}',
+    "time": "400", "message_id": "om_file",
+  })
 
 
 def test_the_harness_recognises_a_real_done_card() -> None:
@@ -179,6 +184,11 @@ def test_done_cards_counts_a_plain_text_turn_reply(monkeypatch) -> None:
   monkeypatch.setattr(e2e, "get_bot_msgs", lambda *a, **k: [
     {"type": "text", "body": '{"text":"pong"}',
      "time": "300", "message_id": "om_text"},
+    # An oversized turn attaches its timeline as a .md file. That is an
+    # attachment, not a reply — counting it reported a finished turn that
+    # never happened (code review, 2026-12-13).
+    {"type": "file", "body": '{"file_key":"file_v2_x"}',
+     "time": "250", "message_id": "om_file"},
     DONE_CARD,
   ])
   cards = e2e.done_cards("oc_test", after="0")

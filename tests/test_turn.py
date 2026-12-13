@@ -2,6 +2,7 @@
 
 import ast
 import asyncio
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from unittest import mock
@@ -1578,6 +1579,95 @@ def test_a_tool_call_plus_the_empty_placeholder_is_still_a_cut_off():
   assert not any(isinstance(e, DoneEvent) for e in events)
 
 
+def test_a_whitespace_placeholder_is_not_an_answer():
+  """Whitespace-only text is the same "model produced nothing" state.
+
+  The text branch skips it, so a message carrying a tool call plus blank
+  text must still count as tool-only — otherwise the cut-off turn finalized
+  as a Done card with a blank body (code review, 2026-12-13).
+  """
+  from nemo.claude_turn import IncompleteTurnError, _is_empty_response_text
+
+  assert _is_empty_response_text("   ")
+  assert _is_empty_response_text("\n\t")
+  assert not _is_empty_response_text("done")
+
+  messages = [
+    FakeAssistantMessage(content=[FakeTextBlock(text="The result is 42")]),
+    FakeAssistantMessage(content=[
+      FakeToolUseBlock(name="Bash", input={"command": "make"}),
+      FakeTextBlock(text="\n  "),
+    ]),
+    FakeResultMessage(),
+  ]
+  events = []
+  async def _run():
+    with mock.patch.dict("sys.modules", _sdk_modules()):
+      await run_turn(FakeClient(messages), "go", events.append)
+  with pytest.raises(IncompleteTurnError):
+    asyncio.run(_run())
+  assert not any(isinstance(e, DoneEvent) for e in events)
+
+
+def test_a_tool_only_tail_does_not_pay_the_late_text_wait():
+  """A tool-only tail cannot be followed by a late text block.
+
+  The drain exists for a THINKING tail whose final text may land after the
+  Result. Waiting on a tool-only tail only delays the reconnect by the whole
+  INCOMPLETE_DRAIN_TIMEOUT (code review, 2026-12-13).
+  """
+  from nemo.claude_turn import IncompleteTurnError
+
+  client = _NoSteerQueueClient()
+  events: list = []
+
+  async def _run():
+    client.feed(
+      FakeAssistantMessage(content=[FakeTextBlock(text="The result is 42")]),
+      FakeAssistantMessage(content=[
+        FakeToolUseBlock(name="Bash", input={"command": "make"}),
+      ]),
+      FakeResultMessage(total_cost_usd=0.01),
+    )
+    with mock.patch.dict("sys.modules", _sdk_modules()), \
+         mock.patch("nemo.claude_turn.INCOMPLETE_DRAIN_TIMEOUT", 1.0):
+      return await run_turn(client, "go", events.append)
+
+  started = time.monotonic()
+  with pytest.raises(IncompleteTurnError):
+    asyncio.run(asyncio.wait_for(_run(), timeout=10))
+  assert time.monotonic() - started < 0.5
+
+
+def test_control_a_tool_only_tail_would_wait_the_whole_drain():
+  """Permanent control: arming the drain for EVERY text-less tail (the
+  pre-fix condition) makes the same turn pay the full timeout."""
+  from nemo.claude_turn import IncompleteTurnError
+
+  client = _NoSteerQueueClient()
+  events: list = []
+
+  async def _run():
+    client.feed(
+      FakeAssistantMessage(content=[FakeTextBlock(text="The result is 42")]),
+      FakeAssistantMessage(content=[
+        FakeToolUseBlock(name="Bash", input={"command": "make"}),
+      ]),
+      FakeResultMessage(total_cost_usd=0.01),
+    )
+    with mock.patch.dict("sys.modules", _sdk_modules()), \
+         mock.patch("nemo.claude_turn.INCOMPLETE_DRAIN_TIMEOUT", 1.0), \
+         mock.patch(
+           "nemo.claude_turn._should_arm_incomplete_drain",
+           lambda last, thinking: last == "progress"):
+      return await run_turn(client, "go", events.append)
+
+  started = time.monotonic()
+  with pytest.raises(IncompleteTurnError):
+    asyncio.run(asyncio.wait_for(_run(), timeout=10))
+  assert time.monotonic() - started >= 0.9
+
+
 def test_an_interrupted_turn_keeps_its_answer_over_older_thinking():
   """Trailing-thinking compensation must not win over a real answer.
 
@@ -1605,6 +1695,62 @@ def test_an_interrupted_turn_keeps_its_answer_over_older_thinking():
   asyncio.run(_run())
   assert _answers(events) == ["The result is 42"]
   assert any(isinstance(e, DoneEvent) for e in events)
+
+
+def test_a_conclusion_thought_after_the_answer_is_still_shown():
+  """Compensation keys on ORDER, not on "did the turn ever answer".
+
+  Narration ("Let me check the file") followed by a tool call, then the
+  model's concluding thinking and a stop: the conclusion is NEWER than the
+  narration, so it belongs on the Done card. Suppressing compensation for
+  any answered turn would leave the stale narration as the answer (code
+  review, 2026-12-13).
+  """
+  messages = [
+    FakeAssistantMessage(content=[
+      FakeTextBlock(text="Let me check the file"),
+      FakeToolUseBlock(name="Read", input={"file_path": "/a.py"}),
+    ]),
+    FakeAssistantMessage(content=[
+      FakeThinkingBlock(thinking="the fix is the index out of range"),
+    ]),
+    FakeResultMessage(),
+  ]
+  events = []
+  async def _run():
+    with mock.patch.dict("sys.modules", _sdk_modules()):
+      await run_turn(FakeClient(messages), "go", events.append,
+                     interrupted=lambda: True)
+  asyncio.run(_run())
+  assert _answers(events) == [
+    "Let me check the file", "the fix is the index out of range"]
+
+
+def test_control_a_mere_answered_turn_flag_hides_the_conclusion():
+  """Permanent control: the "compensate only if nothing ever answered" rule
+  (the shape of the previous fix) loses the conclusion and keeps the stale
+  narration."""
+  messages = [
+    FakeAssistantMessage(content=[
+      FakeTextBlock(text="Let me check the file"),
+      FakeToolUseBlock(name="Read", input={"file_path": "/a.py"}),
+    ]),
+    FakeAssistantMessage(content=[
+      FakeThinkingBlock(thinking="the fix is the index out of range"),
+    ]),
+    FakeResultMessage(),
+  ]
+  events = []
+  async def _run():
+    with mock.patch.dict("sys.modules", _sdk_modules()), \
+         mock.patch(
+           "nemo.claude_turn._should_compensate_trailing_thinking",
+           lambda r: (r.last_emitted == "progress" and bool(r.last_thinking)
+                      and not r.thinking_after_answer)):
+      await run_turn(FakeClient(messages), "go", events.append,
+                     interrupted=lambda: True)
+  asyncio.run(_run())
+  assert _answers(events) == ["Let me check the file"]
 
 
 def test_control_compensation_would_override_a_real_answer():
