@@ -271,6 +271,14 @@ _FORK_WRITE_TOOLS = ["Write", "Edit", "NotebookEdit"]
 _FORK_DENIED_TOOLS = [
   "Agent", "Skill", "AskUserQuestion", "mcp__*",
 ]
+# A DEFAULT (inheriting) branch is meant to do what the chat can, so the
+# capabilities the main turn has come along: skills and MCP servers load from
+# the same settings sources. `Agent` and `AskUserQuestion` stay out even
+# here: a nested agent's lifecycle is the fork's to own and a branch thread
+# cannot render the interactive question UI. `Monitor`/`WebSearch` are denied
+# by PreToolUse hooks instead (see `_on_fork_tool_use`).
+_FORK_INHERIT_TOOLS = ["Skill", "mcp__*"]
+_FORK_INHERIT_DENIED_TOOLS = ["Agent", "AskUserQuestion"]
 
 # File-mutating tools and the input field that names their target. These are
 # gated by the PERMISSION layer, not by the OS bash sandbox (see
@@ -1679,6 +1687,14 @@ class ClaudeCodingAgent(CodingAgent):
     Inherits this agent's credentials / endpoint / effort / system prompt so
     the fork hits the same model routing (and the parent's cached prefix).
     """
+    if workspace is not None and workspace.full_access:
+      # Defence in depth for the gate in `ForkManager.open`: an inheriting
+      # branch is only honest when this session has no approval gate to
+      # lose, and the options builder has no way to add one back. A direct
+      # caller (not the /fork command) must not skip that check.
+      refusal = self.full_access_refusal()
+      if refusal:
+        raise RuntimeError(refusal)
     fork = ClaudeCodingAgent(
       self._credentials, self._chat_id, self._db, self._channel,
       permission_mode="bypassPermissions",
@@ -1930,7 +1946,9 @@ class ClaudeCodingAgent(CodingAgent):
     from claude_agent_sdk import ClaudeAgentOptions, HookMatcher
     from claude_agent_sdk.types import PermissionMode
 
-    writable = self._workspace is not None
+    ws = self._workspace
+    writable = ws is not None
+    full_access = bool(ws is not None and ws.full_access)
     # `resume` is the transcript this connect actually continues: empty for a
     # `--fresh` branch (and for a branch `/clear`, which starts blank), the
     # parent id on an inherited fork's first connect, the fork's own id after.
@@ -1957,25 +1975,20 @@ class ClaudeCodingAgent(CodingAgent):
       log.info("[fork-stderr] %s", line.rstrip())
 
     allowed = list(_FORK_ALLOWED_TOOLS)
-    full_access = bool(
-      writable and self._workspace is not None
-      and self._workspace.full_access)
     if full_access:
       # A DEFAULT branch works like the main chat, so the file mutators are
-      # ordinary tools rather than guarded ones.
+      # ordinary tools rather than guarded ones, and the capabilities the
+      # chat has (skills, MCP servers) are there too.
       allowed.extend(_FORK_WRITE_TOOLS)
-    denied = (
-      [*_FORK_DENIED_TOOLS, *_CRON_DISALLOWED_TOOLS] if writable
-      else list(_FORK_DISALLOWED_TOOLS))
+      allowed.extend(_FORK_INHERIT_TOOLS)
+    if writable:
+      denied = [*(_FORK_INHERIT_DENIED_TOOLS if full_access
+                  else _FORK_DENIED_TOOLS), *_CRON_DISALLOWED_TOOLS]
+    else:
+      denied = list(_FORK_DISALLOWED_TOOLS)
     opts: dict[str, object] = dict(
       allowed_tools=allowed,
       disallowed_tools=denied,
-      # The DEFAULT branch inherits the parent session: no OS sandbox (the
-      # main turn runs `bypassPermissions` with none). `--isolated` puts the
-      # sandbox back, with Bash auto-approved once sandboxed.
-      sandbox=(
-        {"enabled": False} if full_access
-        else {"enabled": True, "autoAllowBashIfSandboxed": True}),
       # A branch cannot render an interactive permission prompt, so it runs
       # with no approval gate. That is only honest when the parent had none
       # either: `full_access_refusal()` refuses an inheriting branch in a
@@ -2020,6 +2033,16 @@ class ClaudeCodingAgent(CodingAgent):
       opts["permission_mode"] = cast(PermissionMode, "default")
       opts["can_use_tool"] = _build_fork_write_guard(
         self._workspace.path, project_dir)
+    if not full_access:
+      # `--isolated` (and the read-only /consult): the OS sandbox IS the
+      # confinement, so declare it, with Bash auto-approved inside it.
+      opts["sandbox"] = {"enabled": True, "autoAllowBashIfSandboxed": True}
+    # A DEFAULT branch passes NO `sandbox` key at all — exactly like the main
+    # turn (`_build_options`). Passing `{"enabled": False}` would not be
+    # inheritance: the SDK turns the key into inline `--settings`, which
+    # OVERRIDES a user/project `sandbox.enabled: true`, so a branch would run
+    # unsandboxed while its parent (run with that settings file) is
+    # sandboxed. Omit it and whatever the inherited settings say applies.
     if writable and self._workspace is not None and self._workspace.add_dirs:
       # The worktree's own git dir (its index/HEAD/locks) must be writable
       # for `git status`-style commands. The repo's shared refs/objects are
@@ -2034,6 +2057,16 @@ class ClaudeCodingAgent(CodingAgent):
         opts["fork_session"] = True
     if self._effort:
       opts["effort"] = self._effort
+    # What this branch ACTUALLY runs with. `mode=` (logged by ForkManager)
+    # reports the flag the user typed; this reports the SDK options those
+    # flags produced, so a regression that drops the sandbox key or flips the
+    # permission mode is visible to `e2e --fork` on the live path instead of
+    # only to a unit test.
+    log.info(
+      "fork confinement: sandbox=%s permission=%s settings=%s",
+      "on" if opts.get("sandbox") else "inherited",
+      opts.get("permission_mode"),
+      ",".join(cast(list[str], opts.get("setting_sources") or [])) or "none")
     return ClaudeAgentOptions(**opts)
 
   def _build_options(self, project_dir: str, model: str, resume: str = "") -> object:

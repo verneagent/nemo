@@ -344,13 +344,51 @@ def test_a_default_branch_inherits_the_parent_sessions_settings(tmp_path):
 
   opts = _fork_options(tmp_path, spec)
 
-  assert opts.sandbox == {"enabled": False}
+  # NO sandbox key at all, like the main turn. `{"enabled": False}` would be
+  # turned into inline `--settings` by the SDK and OVERRIDE a project/user
+  # `sandbox.enabled: true`, so a branch would run unsandboxed while its
+  # settings-sandboxed parent did not.
+  assert opts.sandbox is None
   assert opts.permission_mode == "bypassPermissions"
   assert opts.can_use_tool is None
   assert opts.setting_sources == ["user", "project"]
   assert "Write" in opts.allowed_tools and "Edit" in opts.allowed_tools
+  # Capability parity with the chat: skills and MCP tools, minus the ones
+  # that need a UI or a nested agent the branch cannot own.
+  assert "Skill" in opts.allowed_tools and "mcp__*" in opts.allowed_tools
+  assert "Agent" in opts.disallowed_tools
+  assert "AskUserQuestion" in opts.disallowed_tools
+  assert "Skill" not in opts.disallowed_tools
   assert "FORK MODE — writable branch inheriting this session's settings" in (
     opts.system_prompt["append"])
+
+
+def test_the_options_log_reports_the_confinement_they_actually_carry(
+    tmp_path, caplog):
+  """Pin the text `e2e --fork` greps.
+
+  `mode=` (logged by ForkManager) reports the FLAG the user typed; this line
+  reports what the SDK options carry. That is what makes the live phase able
+  to catch a regression that keeps the flag but drops the sandbox key — the
+  unit-level control below proves the options, this proves the line the e2e
+  reads cannot silently stop describing them.
+  """
+  import logging
+  ws_path = str(tmp_path / "forks" / "f9")
+  os.makedirs(ws_path)
+  inherit = ForkWorkspaceSpec(
+    path=ws_path, branch="nemo/fork-f9", full_access=True)
+  with caplog.at_level(logging.INFO, logger="nemo.claude_agent"):
+    _fork_options(tmp_path, inherit)
+  assert ("fork confinement: sandbox=inherited "
+          "permission=bypassPermissions settings=user,project") in caplog.text
+
+  caplog.clear()
+  isolated = ForkWorkspaceSpec(path=ws_path, branch="nemo/fork-f9")
+  with caplog.at_level(logging.INFO, logger="nemo.claude_agent"):
+    _fork_options(tmp_path, isolated)
+  assert ("fork confinement: sandbox=on "
+          "permission=default settings=none") in caplog.text
 
 
 def test_control_without_full_access_the_writable_fork_stays_isolated(tmp_path):

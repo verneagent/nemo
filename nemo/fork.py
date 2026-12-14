@@ -517,7 +517,7 @@ class ForkManager:
     prompt: str,
     writable: bool = True,
     fresh: bool = False,
-    isolated: bool = False,
+    isolated: bool,
   ) -> None:
     """Open a branch: validate, create its workspace, open the Lark sub-thread,
     register it, and run the first turn. Self-contained — posts its own
@@ -529,9 +529,13 @@ class ForkManager:
     read-only branch. ``fresh`` drops the parent transcript: the branch still
     gets the project snapshot (its worktree) but starts a brand-new session,
     so a huge or noisy main conversation does not follow it in. ``isolated``
-    (`/fork --isolated`) re-enables the OS sandbox + edit guard; by DEFAULT
+    (`/fork --isolated`) re-enables the OS sandbox + edit guard; otherwise
     the branch inherits the parent session's settings and can do whatever the
     main chat can, working in its own checkout.
+
+    ``isolated`` has NO default on purpose: it decides whether the branch is
+    confined, so a caller must STATE the mode it wants. A default here would
+    be a silently privilege-bearing choice for whichever caller forgot it.
     """
     name = "/fork" if writable else "/consult"
     if not main_agent.supports_fork():
@@ -565,6 +569,12 @@ class ForkManager:
     fork_agent: CodingAgent | None = None
     workspace: fork_workspace.ForkWorkspace | None = None
     fork_id = _new_fork_id()
+    # ONE expression of the branch's confinement. The adapters read
+    # `spec.full_access`, so that flag (below) and the mode we log/report are
+    # both derived from THIS value — two independent derivations could drift,
+    # and the e2e greps the logged mode to decide what actually ran.
+    mode = "read-only" if not writable else (
+      "isolated" if isolated else "inherit")
     if writable:
       try:
         workspace = await asyncio.to_thread(
@@ -586,7 +596,7 @@ class ForkManager:
       if spec is not None:
         # A `/fork` branch INHERITS the parent session's settings by default;
         # `--isolated` is the opt-in to the OS sandbox + edit guard.
-        spec = replace(spec, full_access=not isolated)
+        spec = replace(spec, full_access=(mode == "inherit"))
       fork_agent = await main_agent.fork(
         # A fresh branch passes no parent session: Claude starts a new
         # transcript (fork_session stays off) and Codex a new thread.
@@ -597,7 +607,8 @@ class ForkManager:
         await self._notify(f"`{name}` is unsupported by the current agent.")
         return
       root_card = cards.build_markdown_card(
-        self._root_card_text(workspace, prompt, fresh=fresh, isolated=isolated),
+        self._root_card_text(workspace, prompt, fresh=fresh,
+                             isolated=(mode == "isolated")),
         title="🍴 Fork" if writable else "🔎 Consult", color="indigo")
       root_id, thread_id = await self._ch.send_card_in_thread(
         anchor_msg_id, root_card)
@@ -628,14 +639,14 @@ class ForkManager:
     sess = ForkSession(
       agent=fork_agent, root_msg_id=root_id, thread_id=thread_id,
       chat_id=self._chat_id, prompt0=prompt, fork_id=fork_id,
-      workspace=workspace, writable=writable, isolated=isolated,
+      workspace=workspace, writable=writable, isolated=(mode == "isolated"),
       project_dir=project_dir, model=model)
     self._forks[thread_id] = sess
     # Full ids (not truncated): correlating the Lark-assigned thread_id across
     # the open → follow-up → close round-trip needs the exact value.
-    log.info("fork opened: thread=%s root=%s workspace=%s branch=%s",
+    log.info("fork opened: thread=%s root=%s workspace=%s branch=%s mode=%s",
              thread_id, root_id, workspace.path if workspace else "",
-             workspace.branch if workspace else "")
+             workspace.branch if workspace else "", mode)
     self._spawn_turn(sess, prompt)
 
   @staticmethod

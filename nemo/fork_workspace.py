@@ -14,10 +14,10 @@ its own snapshot:
   Untracked files are copied in because ``stash create`` ignores them.
 
 A project that is not a git repo (or has no commit yet) gets **no** writable
-branch: ``create`` raises and the caller falls back to the original read-only
-fork. There is deliberately no plain-copy backend — duplicating an arbitrary
-directory (a home dir, a dataset) is expensive, unbounded, and has no branch
-to review or merge the work back from.
+branch: ``create`` raises and the caller REFUSES the command, pointing at
+`/consult`. There is deliberately no plain-copy backend — duplicating an
+arbitrary directory (a home dir, a dataset) is expensive, unbounded, and has
+no branch to review or merge the work back from.
 
 The project directory is never the fork's cwd and is never an added
 directory, so a branch's own commands and its ``--isolated`` sandbox are
@@ -26,9 +26,10 @@ settings instead (``ForkWorkspaceSpec.full_access``), where the project is
 read-only by instruction only.
 
 The **daemon** commits the snapshot when the fork closes (see
-``ForkWorkspace.commit``) — the fork's own ``git`` may be blocked by its OS
-sandbox, the daemon is not. The worktree is then removed but its branch
-survives, so closing a fork never loses work.
+``ForkWorkspace.commit``) — an isolated fork's own ``git`` may be blocked by
+its OS sandbox, the daemon is not, and the branch is the same either way. The
+worktree is then removed but its branch survives, so closing a fork never
+loses work.
 """
 
 from __future__ import annotations
@@ -466,17 +467,24 @@ def _create_worktree(
 def _git_write_roots(worktree: str) -> tuple[str, ...]:
   """The git directory a fork's Bash may write: its own, and nothing shared.
 
-  A linked worktree needs to refresh its own index, which lives in the
-  per-worktree git dir under ``<common>/worktrees/<name>/``. The repo's
-  SHARED ``objects`` / ``refs`` / ``logs`` are deliberately NOT writable: a
-  fork could then ``git update-ref refs/heads/main`` or delete a real branch,
-  and those are the user's history, not the snapshot's. Reading them still
-  works (the sandbox confines writes, not reads), so status/diff/log need
-  nothing more. A consequence is that a fork cannot stage or commit — the
-  daemon makes the commit when the fork closes, which is the design.
-  ``hooks`` and ``config`` are excluded for the same reason as before: a
-  write into either is not metadata, it is code (or the redirection of it)
-  the user's repo would execute later.
+  This list is the OS sandbox's writable-root set for a branch, so it only
+  BINDS the ``/fork --isolated`` mode. A DEFAULT (inheriting) ``/fork`` runs
+  with no sandbox at all, so for it ``add_dirs`` is inert and the guarantees
+  below hold by the branch's own directive, not by the OS — a default branch
+  that ignores its instructions CAN touch the live repo. Keep that in mind
+  before relying on shared-refs immutability for anything but `--isolated`.
+
+  Under the sandbox: a linked worktree needs to refresh its own index, which
+  lives in the per-worktree git dir under ``<common>/worktrees/<name>/``. The
+  repo's SHARED ``objects`` / ``refs`` / ``logs`` are deliberately NOT
+  writable: a fork could then ``git update-ref refs/heads/main`` or delete a
+  real branch, and those are the user's history, not the snapshot's. Reading
+  them still works (the sandbox confines writes, not reads), so
+  status/diff/log need nothing more. The consequence — a confined fork cannot
+  stage or commit — is by design: the daemon makes the commit when the fork
+  closes. ``hooks`` and ``config`` are excluded for the same reason as
+  before: a write into either is not metadata, it is code (or the redirection
+  of it) the user's repo would execute later.
   """
   roots: list[str] = []
   own = _git_out(worktree, "rev-parse", "--git-dir").strip()

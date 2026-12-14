@@ -593,6 +593,42 @@ class _ForkManagerStub:
     pass
 
 
+class _RecordingForkManager:
+  """ForkManager stand-in that records every `open` call's kwargs.
+
+  The `/fork` command reaches the manager as a token (`__fork_safe__:…`)
+  that the main loop DECODES into ``writable`` / ``fresh`` / ``isolated``;
+  a transposed argument at either dispatch site would silently open the
+  wrong kind of branch, so both sites are driven here.
+  """
+
+  def __init__(self, *_a, **_k):
+    self.opened = []
+    self.routed = []
+
+  def get(self, _thread_id):
+    return None  # no live fork → thread routing is a no-op here
+
+  def count(self):
+    return 0
+
+  def branch_labels(self):
+    return []
+
+  async def open(self, **kwargs):
+    self.opened.append(kwargs)
+
+  def route(self, thread_id, prompt):
+    self.routed.append((thread_id, prompt))
+    return False
+
+  async def close(self, _thread_id):
+    return False
+
+  async def shutdown(self):
+    pass
+
+
 def _run_with_forks(channel, branches, project_dir):
   """Drive one main_loop with `branches` live forks; returns (result, send)."""
   send_response = mock.AsyncMock()
@@ -1766,34 +1802,7 @@ def test_fork_command_during_turn_opens_fork(tmp_path):
   blocking the turn. Validates the agent.py → ForkManager wiring."""
   from nemo.channel import IncomingMessage
 
-  class _SpyForkManager:
-    def __init__(self, *_a, **_k):
-      self.opened = []
-      self.routed = []
-
-    def get(self, _thread_id):
-      return None  # no live fork → thread routing is a no-op here
-
-    def count(self):
-      return 0
-
-    def branch_labels(self):
-      return []
-
-    async def open(self, **kwargs):
-      self.opened.append(kwargs)
-
-    def route(self, thread_id, prompt):
-      self.routed.append((thread_id, prompt))
-      return False
-
-    async def close(self, _thread_id):
-      return False
-
-    async def shutdown(self):
-      pass
-
-  spy = _SpyForkManager()
+  spy = _RecordingForkManager()
 
   class _ForkCmdChannel(_QueuedChannel):
     def __init__(self):
@@ -1803,7 +1812,8 @@ def test_fork_command_during_turn_opens_fork(tmp_path):
                         msg_type="text", text="work on it", create_time="1"),
         IncomingMessage(event_type="im.message.receive_v1", chat_id="oc_test",
                         sender_id="ou_user", message_id="om_fork",
-                        msg_type="text", text="/fork investigate the bug",
+                        msg_type="text",
+                        text="/fork --isolated investigate the bug",
                         create_time="2"),
         IncomingMessage(event_type="im.message.receive_v1", chat_id="oc_test",
                         sender_id="ou_user", message_id="om_exit",
@@ -1857,8 +1867,49 @@ def test_fork_command_during_turn_opens_fork(tmp_path):
   assert len(spy.opened) == 1, f"expected one fork open, got {spy.opened}"
   assert spy.opened[0]["prompt"] == "investigate the bug"
   assert spy.opened[0]["anchor_msg_id"] == "om_fork"
-  # `/fork` is the writable command; `/consult` is the read-only one.
+  # `/fork` is the writable command; `/consult` is the read-only one. The
+  # MODE flags must survive the token the loop decodes — a transposition
+  # here would open the sandboxed branch for a default `/fork` (or worse).
   assert spy.opened[0]["writable"] is True
+  assert spy.opened[0]["fresh"] is False
+  assert spy.opened[0]["isolated"] is True
+
+
+def test_an_idle_consult_fresh_command_carries_its_flags(tmp_path):
+  """The IDLE dispatch site (a command sent while no turn is running) shares
+  the same decode — covered separately because the loop has two sites."""
+  from nemo.channel import IncomingMessage
+
+  spy = _RecordingForkManager()
+  channel = _QueuedChannel("oc_test", [
+    IncomingMessage(event_type="im.message.receive_v1", chat_id="oc_test",
+                    sender_id="ou_user", message_id="om_c",
+                    msg_type="text", text="/consult --fresh review it",
+                    create_time="1"),
+    IncomingMessage(event_type="im.message.receive_v1", chat_id="oc_test",
+                    sender_id="ou_user", message_id="om_exit",
+                    msg_type="text", text="/exit", create_time="2"),
+  ])
+
+  with mock.patch("nemo.agent.load_credentials", return_value={
+    "app_id": "app_id", "app_secret": "app_secret",
+    "email": "user@example.com",
+  }), \
+       mock.patch("nemo.agent.Database", _FakeDB), \
+       mock.patch("nemo.agent.LarkChannel", return_value=channel), \
+       mock.patch("nemo.agent.build_coding_agent", return_value=_FakeAgent()), \
+       mock.patch("nemo.agent.ForkManager", return_value=spy), \
+       mock.patch("nemo.group_config.load_config", return_value={}), \
+       mock.patch("nemo.config.load_relay_config", return_value=("", "")), \
+       mock.patch("signal.signal"):
+    result = asyncio.run(main_loop("oc_test", str(tmp_path), "claude-opus-4-6"))
+
+  assert result == 0
+  assert len(spy.opened) == 1, f"expected one fork open, got {spy.opened}"
+  assert spy.opened[0]["prompt"] == "review it"
+  assert spy.opened[0]["writable"] is False
+  assert spy.opened[0]["fresh"] is True
+  assert spy.opened[0]["isolated"] is False
 
 
 def test_commands_inside_a_branch_thread_act_on_the_branch(tmp_path):

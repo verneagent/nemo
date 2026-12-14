@@ -504,6 +504,13 @@ class CodexCodingAgent(CodingAgent):
   def supports_fork(self) -> bool:
     return True
 
+  def full_access_refusal(self) -> str:
+    """Codex has no approval gate to lose: every turn runs with
+    `approvalPolicy: "never"`, so an inheriting branch escalates nothing.
+    The mode is expressed entirely by the sandbox
+    (`danger-full-access` vs `workspace-write`)."""
+    return ""
+
   async def fork(
     self, parent_session_id: str, project_dir: str, model: str,
     workspace: ForkWorkspaceSpec | None = None,
@@ -512,8 +519,11 @@ class CodexCodingAgent(CodingAgent):
 
     Branches the parent thread by copying its rollout to a private id (Codex
     resume APPENDS, so a shared id would clobber the main session) and resuming
-    that copy. With a ``workspace`` it runs sandboxMode=workspace-write with
-    the workspace as cwd (the project stays read-only); without one it is
+    that copy. With a ``workspace`` it runs sandboxMode=danger-full-access
+    when the spec says ``full_access`` (the default branch inherits the
+    session — the project is read-only by INSTRUCTION) and
+    sandboxMode=workspace-write otherwise (`--isolated`: the workspace as cwd,
+    the project enforced read-only by the sandbox); without a workspace it is
     read-only against the project. Inherits this agent's endpoint / effort /
     system prompt. If the parent rollout isn't on disk, the fork starts fresh
     (no branched context).

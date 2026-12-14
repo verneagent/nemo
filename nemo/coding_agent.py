@@ -250,11 +250,13 @@ class CodingAgent(ABC):
 
     Forking branches the *current* conversation context into an
     independent, multi-turn, tool-enabled sub-session. With a
-    ``ForkWorkspaceSpec`` the fork may write — but only inside its own
-    isolated snapshot, never in the live project (see
-    ``nemo.fork_workspace``). Claude (SDK ``fork_session`` + bash sandbox)
-    and Codex (rollout-copy + sandbox modes) support it; OpenCode inherits
-    ``False``.
+    ``ForkWorkspaceSpec`` the fork's cwd is its own snapshot of the project,
+    never the live tree: a DEFAULT branch inherits the session's settings and
+    the project is read-only to it by INSTRUCTION (its directives forbid
+    writing it), while ``--isolated`` confines it with the OS sandbox, which
+    enforces the same thing (see ``nemo.fork_workspace``). Claude (SDK
+    ``fork_session`` + bash sandbox) and Codex (rollout-copy + sandbox
+    modes) support it; OpenCode inherits ``False``.
     """
     return False
 
@@ -266,10 +268,17 @@ class CodingAgent(ABC):
     branch: the branch would either block forever or run UNAPPROVED — with
     more privilege than its parent. Such a session refuses the inheriting
     branch and names `--isolated` (sandboxed, needs no approval) instead;
-    the host surfaces the returned text verbatim. Adapters whose backend
-    has no approval gate inherit "" (no refusal).
+    the host surfaces the returned text verbatim.
+
+    FAILS CLOSED: an adapter must opt IN with "" once it has established
+    that its forks really inherit the session (and that it has no approval
+    gate to lose). A new fork-capable adapter that forgets gets a refusal,
+    not a silent privilege escalation.
     """
-    return ""
+    return (
+      "This agent has not declared how a `/fork` branch inherits its "
+      "session's permissions, so a branch like this chat's is refused. "
+      "Use `/fork --isolated`.")
 
   async def fork(
     self, parent_session_id: str, project_dir: str, model: str,

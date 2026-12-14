@@ -163,6 +163,80 @@ def test_fork_close():
   assert not is_fork_close("/fork closely look at this")
 
 
+def test_a_flag_prefixed_close_still_closes():
+  """A flag-stripped `close` closes, it does not open a branch whose prompt
+  is the word "close" (which spawned a worktree + subprocess for it)."""
+  for text in ("/fork --isolated close", "/fork --safe close",
+               "/fork --fresh close", "/fork --fresh --isolated close",
+               "/consult --fresh close", "/consult --clean close"):
+    handled, resp = try_dispatch(text, _ctx())
+    assert handled, text
+    assert resp == "__fork_close__", text
+
+
+def test_control_a_close_check_before_the_strip_opens_a_branch():
+  """Permanent control: the pre-fix ORDER, built from the real primitives.
+
+  This is an ordering fix, so `mock.patch.object` cannot express it — no
+  helper's return value encodes which statement runs first. The control
+  therefore replays the old order through the SAME `strip_branch_flags` and
+  `fork_kind` the dispatcher uses, and shows the bug: the close check sees
+  the raw argument, the branch opens, and the prompt is the word "close".
+  The production order itself is pinned structurally by
+  `test_the_close_check_runs_after_flag_stripping`.
+  """
+  import re as _re
+  m = _re.match(r"^/fork(?:\s+(.+))?$", "/fork --isolated close",
+                _re.IGNORECASE | _re.DOTALL)
+  arg = (m.group(1) or "").strip()
+  # OLD order: none of the flags are stripped before this comparison.
+  assert arg.lower() != "close"
+  fresh, isolated, arg = commands.strip_branch_flags(arg)
+  assert arg == "close"
+  assert f"{commands.fork_kind(writable=True, fresh=fresh, isolated=isolated)}:{arg}" == (
+    "__fork_safe__:close"), (
+    "the old order must be shown to open a branch, not close")
+
+
+def test_the_close_check_runs_after_flag_stripping():
+  """Structural pin for the order, in BOTH routers.
+
+  Swapping these two statements is invisible to behaviour tests written
+  against either reading, so assert it in the source: flag stripping must
+  precede the `close` comparison in `try_dispatch` and in
+  `fork_thread_command`. A future edit that moves the check back (or adds a
+  second close check above the strip) fails here.
+  """
+  import ast
+  import inspect
+  import textwrap
+
+  def _order(fn) -> tuple[int, int]:
+    tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+    strip = [
+      n.lineno for n in ast.walk(tree)
+      if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+      and n.func.id == "strip_branch_flags"]
+    close = [
+      n.lineno for n in ast.walk(tree)
+      if isinstance(n, ast.Compare)
+      and isinstance(n.left, ast.Call)
+      and isinstance(n.left.func, ast.Attribute)
+      and n.left.func.attr == "lower"
+      and any(isinstance(c, ast.Constant) and c.value == "close"
+              for c in n.comparators)]
+    assert strip and close, (
+      f"{fn.__name__}: no strip_branch_flags call or no `x.lower() == 'close'`"
+      " comparison found — this pin no longer describes the code")
+    return min(strip), min(close)
+
+  for fn in (try_dispatch, fork_thread_command):
+    strip_line, close_line = _order(fn)
+    assert strip_line < close_line, (
+      f"{fn.__name__}: the `close` check must come AFTER flag stripping "
+      f"(strip line {strip_line}, close line {close_line})")
+
+
 def test_fork_no_arg_shows_usage():
   handled, resp = try_dispatch("/fork", _ctx())
   assert handled
@@ -229,6 +303,9 @@ def test_fork_kind_round_trips_through_the_dispatch_token():
           continue
         kind = fork_kind(writable=writable, fresh=fresh, isolated=isolated)
         assert parse_fork_kind(kind) == (writable, fresh, isolated), kind
+        # The dispatch sites gate on this tuple, so a token missing from it
+        # falls through as an ordinary response and the branch never opens.
+        assert f"{kind}:" in commands.FORK_DISPATCH_PREFIXES, kind
 
 
 def test_consult_never_consumes_an_isolation_flag():
@@ -280,6 +357,10 @@ def test_consult_fresh_and_clean_are_the_same_clean_context_branch():
   assert handled
   assert resp == "__consult_fresh__:review the diff"
   handled, resp = try_dispatch("/consult --fresh review the diff", _ctx())
+  assert resp == "__consult_fresh__:review the diff"
+  # Both spellings of the SAME flag may lead; each is consumed (a duplicate
+  # synonym is not prompt text), and one clean-context mode results.
+  handled, resp = try_dispatch("/consult --fresh --clean review the diff", _ctx())
   assert resp == "__consult_fresh__:review the diff"
 
 
@@ -335,6 +416,39 @@ def test_fork_thread_command_classification():
   assert fork_thread_command("/compact") == ("refuse", "compact")
   # ...including opening a branch from a branch.
   assert fork_thread_command("/fork fix it") == ("refuse", "fork")
+
+
+def test_a_flag_prefixed_close_closes_inside_a_branch_thread():
+  """A user who opened with `/fork --isolated …` mirrors that spelling to
+  close. The branch router must strip flags before the close check, exactly
+  like the main dispatcher — otherwise the close is refused and the branch
+  (with its subprocess and worktree) stays open."""
+  from nemo.commands import fork_thread_command
+  for text in ("/fork --isolated close", "/fork --safe close",
+               "/fork --fresh close", "/consult --fresh close",
+               "/consult --clean close"):
+    assert fork_thread_command(text) == ("close", ""), text
+  # `/consult` does NOT absorb /fork-only spellings (they stay prompt text),
+  # so this is not a close — it falls through and is refused as an attempt
+  # to open a branch from inside one.
+  assert fork_thread_command("/consult --unsafe close") == ("refuse", "consult")
+
+
+def test_control_the_old_branch_router_refuses_the_close():
+  """Permanent control: the pre-fix branch router, replayed with the REAL
+  primitives — the raw rest is compared to "close", so the command is
+  refused instead of closing the branch it was meant to end. The production
+  order is pinned structurally by
+  `test_the_close_check_runs_after_flag_stripping`."""
+  import re as _re
+  m = _re.match(r"^/([A-Za-z][A-Za-z-]*)(?:\s+(.*))?$",
+                "/fork --isolated close", _re.DOTALL)
+  name = m.group(1).lower()
+  rest = (m.group(2) or "").strip()
+  # OLD router: no flag stripping before the comparison.
+  assert not (name in ("fork", "consult") and rest.lower() == "close")
+  assert name in commands._MAIN_ONLY_COMMANDS
+  assert ("refuse", name) == ("refuse", "fork")
   # Plain prose and unknown slash text are prompts, not commands.
   assert fork_thread_command("please fix the typo") is None
   assert fork_thread_command("/api/users is broken") is None

@@ -2848,11 +2848,16 @@ def _start_local_relay(port: int):
   return _stop, vtok, akey
 
 
-def _inject_local_webhook(relay_url: str, vtok: str, message: dict) -> None:
-  """POST an im.message.receive_v1 webhook to a (local) relay /webhook."""
+def _inject_local_webhook(relay_url: str, vtok: str, message: dict,
+                          event_id: str = "") -> None:
+  """POST an im.message.receive_v1 webhook to a (local) relay /webhook.
+
+  ``event_id`` defaults to the message id. The relay DEDUPES by event_id, so
+  a phase that reuses a real anchor message id must pass a distinct one.
+  """
   payload = {
     "header": {"token": vtok, "event_type": "im.message.receive_v1",
-               "event_id": f"evt_{message['message_id']}"},
+               "event_id": event_id or f"evt_{message['message_id']}"},
     "event": {"message": message,
               "sender": {"sender_type": "user",
                          "sender_id": {"open_id": OPERATOR_OPEN_ID}}},
@@ -2981,6 +2986,18 @@ def run_fork_tests(chat_id: str, result: "E2EResult", agent: str = "claude",
       return chat_id
     result.ok("T101 /fork opens thread", f"thread={thread_id[:24]}")
 
+    # T101b: the branch's EFFECTIVE confinement, read from the options the
+    # adapter actually built (not from the flag): a default branch must carry
+    # no sandbox key, run bypassPermissions, and inherit the session settings.
+    if log.wait_for_since(
+        r"fork confinement: sandbox=inherited "
+        r"permission=bypassPermissions settings=user,project", m, timeout=15):
+      result.ok("T101b default branch inherits the session",
+                "no sandbox, bypassPermissions, session settings")
+    else:
+      result.fail("T101b default branch inherits the session",
+                  "no matching 'fork confinement' line in the daemon log")
+
     # T102: the read-only fork ran its first turn.
     print("  [T102] fork first turn runs...")
     if log.wait_for_since(r"fork turn start: thread=", m, timeout=15):
@@ -3106,6 +3123,89 @@ def run_fork_tests(chat_id: str, result: "E2EResult", agent: str = "claude",
     cm = re.search(r"fork closed: thread=\S+ branch=(\S*) card=(\S+)", closed)
     close_branch = cm.group(1) if cm else ""
     close_card = cm.group(2) if cm else ""
+
+    # T110: `/fork --isolated` still drives the OS-sandboxed branch. The
+    # default `/fork` above is UNSANDBOXED (it inherits the session), so
+    # without this phase a regression in the sandbox/write-guard — the
+    # security-critical path — would ship with no live coverage. The branch
+    # must still be USABLE (write in its own worktree) and the project must
+    # stay clean.
+    print("  [T110] /fork --isolated opens a sandboxed branch and works...")
+    m_iso = log.mark()
+    ts_i = str(int(time.time() * 1000))
+    _inject_local_webhook(relay_url, vtok, {
+      "chat_id": chat_id, "message_type": "text",
+      "content": json.dumps({
+        "text": "/fork --isolated Create a file named e2e_iso_probe.txt in "
+                "the current directory containing exactly the line: isolated "
+                "ok. Then stop — do not touch any other file."}),
+      "create_time": ts_i,
+      # `/fork` replies into a thread anchored on the message it came from,
+      # and Lark rejects a reply to a FABRICATED id: anchor on the daemon's
+      # start card (a real message) — never on a made-up one. That id was
+      # already used by T101, so give this event its own event_id (the relay
+      # dedupes by it and would otherwise drop the injection).
+      "message_id": anchor_id},
+      event_id=f"evt_iso_{ts_i}")
+    if log.wait_for_since(r"fork opened: thread=", m_iso, timeout=90):
+      iso = log.read_since(m_iso)
+      im = re.search(r"fork opened: thread=(\S+) root=\S+ workspace=(\S+) "
+                     r"branch=\S+ mode=(\S+)", iso)
+      iso_thread = im.group(1) if im else ""
+      iso_ws = im.group(2) if im else ""
+      iso_mode = im.group(3) if im else ""
+      if iso_mode != "isolated":
+        result.fail("T110 isolated branch mode", f"mode={iso_mode!r}")
+      elif not iso_thread.startswith("omt_") or iso_ws in ("", "None"):
+        result.fail("T110 isolated branch mode",
+                    f"thread={iso_thread!r} workspace={iso_ws!r}")
+      else:
+        result.ok("T110 isolated branch mode", "opened in the OS sandbox")
+        # The mode= line says which flag was typed. This one says the SDK
+        # options actually carry the sandbox — a regression that kept the
+        # flag and dropped the key would pass every other check here.
+        if log.wait_for_since(
+            r"fork confinement: sandbox=on "
+            r"permission=default settings=none", m_iso, timeout=15):
+          result.ok("T110 isolated branch really runs sandboxed",
+                    "sandbox on, permission=default, no settings sources")
+        else:
+          result.fail("T110 isolated branch really runs sandboxed",
+                      "no matching 'fork confinement' line")
+        iso_probe = os.path.join(iso_ws, "e2e_iso_probe.txt")
+        deadline = time.time() + 180
+        while time.time() < deadline and not os.path.exists(iso_probe):
+          time.sleep(2)
+        if os.path.exists(iso_probe):
+          time.sleep(3)
+          result.ok("T110 isolated branch writes its worktree", iso_probe)
+        else:
+          result.fail("T110 isolated branch writes its worktree",
+                      f"{iso_probe} never appeared")
+          log.dump_tail(30, "T110")
+        if os.path.exists(os.path.join(fork_proj, "e2e_iso_probe.txt")):
+          result.fail("T110 isolated branch keeps the project clean",
+                      "the sandbox let the branch write the live project")
+        else:
+          result.ok("T110 isolated branch keeps the project clean",
+                    "project has no probe file")
+        m_ic = log.mark()
+        ts_ic = str(int(time.time() * 1000))
+        _inject_local_webhook(relay_url, vtok, {
+          "chat_id": chat_id, "message_type": "text",
+          "content": json.dumps({"text": "/fork close"}),
+          "create_time": ts_ic, "message_id": f"fork_iso_close_{ts_ic}",
+          "thread_id": iso_thread})
+        if log.wait_for_since(
+            r"fork closed: thread=" + re.escape(iso_thread), m_ic, timeout=30):
+          result.ok("T110 isolated branch closes", "torn down")
+        else:
+          result.fail("T110 isolated branch closes",
+                      "no 'fork closed' for the isolated branch")
+    else:
+      result.fail("T110 isolated branch mode",
+                  "no 'fork opened' for `/fork --isolated`")
+      log.dump_tail(30, "T110")
 
     # T107: the close card's Merge button — a fork_merge:<token> click over
     # the relay must land the branch in the project's current checkout. The

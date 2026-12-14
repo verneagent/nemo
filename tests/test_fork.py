@@ -9,6 +9,7 @@ copy of a tiny temp project), because open() builds it. End-to-end behaviour
 import asyncio
 import base64
 import os
+import re
 import subprocess
 from unittest import mock
 
@@ -183,7 +184,7 @@ def test_open_creates_thread_and_runs_first_turn(tmp_path):
     notes = []
     mgr = _mgr(ch, notes, tmp_path)
     project = _proj(tmp_path)
-    await mgr.open(main_agent=main, anchor_msg_id="om_fork",
+    await mgr.open(isolated=False, main_agent=main, anchor_msg_id="om_fork",
                    parent_sid="psid", project_dir=project, model="m",
                    prompt="investigate the auth flow")
     # Forked from the live parent session, in the right project.
@@ -208,7 +209,7 @@ def test_route_runs_followup_turn_on_same_fork(tmp_path):
     ch = _ThreadChannel()
     main = _FakeMainAgent()
     mgr = _mgr(ch, [], tmp_path)
-    await mgr.open(main_agent=main, anchor_msg_id="om_fork",
+    await mgr.open(isolated=False, main_agent=main, anchor_msg_id="om_fork",
                    parent_sid="psid", project_dir=_proj(tmp_path), model="m",
                    prompt="first")
     await asyncio.gather(*list(mgr._tasks))
@@ -226,7 +227,7 @@ def test_close_stops_agent_and_unregisters(tmp_path):
     ch = _ThreadChannel()
     main = _FakeMainAgent()
     mgr = _mgr(ch, [], tmp_path)
-    await mgr.open(main_agent=main, anchor_msg_id="om_fork",
+    await mgr.open(isolated=False, main_agent=main, anchor_msg_id="om_fork",
                    parent_sid="psid", project_dir=_proj(tmp_path), model="m",
                    prompt="first")
     await asyncio.gather(*list(mgr._tasks))
@@ -245,7 +246,7 @@ def test_decline_when_agent_cannot_fork(tmp_path):
     main = _FakeMainAgent(supports=False)
     notes = []
     mgr = _mgr(ch, notes, tmp_path)
-    await mgr.open(main_agent=main, anchor_msg_id="om_fork",
+    await mgr.open(isolated=False, main_agent=main, anchor_msg_id="om_fork",
                    parent_sid="", project_dir=_proj(tmp_path), model="m", prompt="x")
     assert mgr.count() == 0
     assert ch.thread_cards == []
@@ -259,7 +260,7 @@ def test_decline_when_channel_has_no_threads(tmp_path):
     main = _FakeMainAgent()
     notes = []
     mgr = _mgr(ch, notes, tmp_path)
-    await mgr.open(main_agent=main, anchor_msg_id="om_fork",
+    await mgr.open(isolated=False, main_agent=main, anchor_msg_id="om_fork",
                    parent_sid="", project_dir=_proj(tmp_path), model="m", prompt="x")
     assert mgr.count() == 0
     assert main.fork_calls == []  # bailed before spinning up an agent
@@ -274,10 +275,10 @@ def test_decline_when_max_forks_reached(tmp_path):
     notes = []
     mgr = _mgr(ch, notes, tmp_path, max_forks=2)
     for i in range(2):
-      await mgr.open(main_agent=main, anchor_msg_id=f"om_{i}",
+      await mgr.open(isolated=False, main_agent=main, anchor_msg_id=f"om_{i}",
                      parent_sid="", project_dir=_proj(tmp_path), model="m", prompt="x")
     assert mgr.count() == 2
-    await mgr.open(main_agent=main, anchor_msg_id="om_3",
+    await mgr.open(isolated=False, main_agent=main, anchor_msg_id="om_3",
                    parent_sid="", project_dir=_proj(tmp_path), model="m", prompt="x")
     assert mgr.count() == 2  # rejected
     assert notes and "Too many open branches" in notes[-1]
@@ -295,7 +296,7 @@ def test_a_default_fork_is_refused_when_the_session_asks_for_approval(tmp_path):
     notes = []
     main = _FakeMainAgent(refusal="needs approval; use `/fork --isolated`")
     mgr = _mgr(ch, notes, tmp_path)
-    await mgr.open(main_agent=main, anchor_msg_id="om_fork",
+    await mgr.open(isolated=False, main_agent=main, anchor_msg_id="om_fork",
                    parent_sid="psid", project_dir=_proj(tmp_path),
                    model="m", prompt="x")
     assert mgr.count() == 0
@@ -321,7 +322,7 @@ def test_control_without_the_refusal_a_limited_session_opens_a_branch(tmp_path):
     main = _FakeMainAgent(refusal="needs approval")
     with mock.patch.object(main, "full_access_refusal", return_value=""):
       mgr = _mgr(ch, notes, tmp_path)
-      await mgr.open(main_agent=main, anchor_msg_id="om_fork",
+      await mgr.open(isolated=False, main_agent=main, anchor_msg_id="om_fork",
                      parent_sid="psid", project_dir=_proj(tmp_path),
                      model="m", prompt="x")
     assert mgr.count() == 1
@@ -385,7 +386,7 @@ def test_interrupt_stops_in_flight_turn_renders_stopped(tmp_path):
 
     ch = _ThreadChannel()
     mgr = _mgr(ch, [], tmp_path)
-    await mgr.open(main_agent=_Main(), anchor_msg_id="om_f", parent_sid="p",
+    await mgr.open(isolated=False, main_agent=_Main(), anchor_msg_id="om_f", parent_sid="p",
                    project_dir=_proj(tmp_path), model="m", prompt="go")
     await asyncio.wait_for(started.wait(), 3)  # turn running, working card up
     assert mgr.get("omt_1").renderer is not None
@@ -412,7 +413,7 @@ def test_fork_working_card_has_fork_scoped_stop_button(tmp_path):
     ch = _ThreadChannel()
     main = _FakeMainAgent()
     mgr = _mgr(ch, [], tmp_path)
-    await mgr.open(main_agent=main, anchor_msg_id="om_f", parent_sid="p",
+    await mgr.open(isolated=False, main_agent=main, anchor_msg_id="om_f", parent_sid="p",
                    project_dir=_proj(tmp_path), model="m", prompt="go")
     await asyncio.gather(*list(mgr._tasks))
     # First card opened in the thread is the working card (build_turn_card).
@@ -439,7 +440,7 @@ def test_a_fork_working_card_uses_the_entity_transport(tmp_path):
   async def _run():
     ch = _ThreadChannel()
     mgr = _mgr(ch, [], tmp_path)
-    await mgr.open(main_agent=_FakeMainAgent(), anchor_msg_id="om_f",
+    await mgr.open(isolated=False, main_agent=_FakeMainAgent(), anchor_msg_id="om_f",
                    parent_sid="p", project_dir=_proj(tmp_path), model="m",
                    prompt="go")
     await asyncio.gather(*list(mgr._tasks))
@@ -505,7 +506,7 @@ def test_a_fork_done_card_keeps_narration_in_the_thinking_panel(tmp_path):
   async def _run():
     ch = _ThreadChannel()
     mgr = _mgr(ch, [], tmp_path)
-    await mgr.open(main_agent=_NarrationMainAgent(), anchor_msg_id="om_f",
+    await mgr.open(isolated=False, main_agent=_NarrationMainAgent(), anchor_msg_id="om_f",
                    parent_sid="p", project_dir=_proj(tmp_path), model="m",
                    prompt="go")
     await asyncio.gather(*list(mgr._tasks))
@@ -537,7 +538,7 @@ def test_a_fork_whose_done_card_fails_still_delivers_the_answer(tmp_path):
   async def _run():
     ch = _DeadFinalChannel()
     mgr = _mgr(ch, [], tmp_path)
-    await mgr.open(main_agent=_FakeMainAgent(), anchor_msg_id="om_f",
+    await mgr.open(isolated=False, main_agent=_FakeMainAgent(), anchor_msg_id="om_f",
                    parent_sid="p", project_dir=_proj(tmp_path), model="m",
                    prompt="go")
     await asyncio.gather(*list(mgr._tasks))
@@ -588,7 +589,7 @@ def test_a_concurrent_replacement_survives_a_stale_working_write(
   async def _run():
     ch = _RacingChannel()
     mgr = _mgr(ch, [], tmp_path)
-    await mgr.open(main_agent=_FakeMainAgent(), anchor_msg_id="om_f",
+    await mgr.open(isolated=False, main_agent=_FakeMainAgent(), anchor_msg_id="om_f",
                    parent_sid="p", project_dir=_proj(tmp_path), model="m",
                    prompt="go")
     await asyncio.gather(*list(mgr._tasks))
@@ -617,7 +618,7 @@ def test_a_fork_clock_ticks_the_entity_answer_element(tmp_path, monkeypatch):
   async def _run():
     ch = _ThreadChannel()
     mgr = _mgr(ch, [], tmp_path)
-    await mgr.open(main_agent=_FakeMainAgent(), anchor_msg_id="om_f",
+    await mgr.open(isolated=False, main_agent=_FakeMainAgent(), anchor_msg_id="om_f",
                    parent_sid="p", project_dir=_proj(tmp_path), model="m",
                    prompt="go")
     await asyncio.gather(*list(mgr._tasks))
@@ -642,7 +643,7 @@ def test_a_fork_working_refresh_never_finalizes_the_card(tmp_path):
   async def _run():
     ch = _ThreadChannel()
     mgr = _mgr(ch, [], tmp_path)
-    await mgr.open(main_agent=_FakeMainAgent(), anchor_msg_id="om_f",
+    await mgr.open(isolated=False, main_agent=_FakeMainAgent(), anchor_msg_id="om_f",
                    parent_sid="p", project_dir=_proj(tmp_path), model="m",
                    prompt="go")
     await asyncio.gather(*list(mgr._tasks))
@@ -673,7 +674,7 @@ def test_control_without_the_transport_choice_a_fork_card_has_a_header(
   async def _run():
     ch = _ThreadChannel()
     mgr = _mgr(ch, [], tmp_path)
-    await mgr.open(main_agent=_FakeMainAgent(), anchor_msg_id="om_f",
+    await mgr.open(isolated=False, main_agent=_FakeMainAgent(), anchor_msg_id="om_f",
                    parent_sid="p", project_dir=_proj(tmp_path), model="m",
                    prompt="go")
     await asyncio.gather(*list(mgr._tasks))
@@ -690,7 +691,7 @@ def test_open_gives_each_fork_its_own_writable_workspace(tmp_path):
     main = _FakeMainAgent()
     mgr = _mgr(ch, [], tmp_path)
     project = _proj(tmp_path)
-    await mgr.open(main_agent=main, anchor_msg_id="om_fork",
+    await mgr.open(isolated=False, main_agent=main, anchor_msg_id="om_fork",
                    parent_sid="psid", project_dir=project, model="m",
                    prompt="change the greeting")
     await asyncio.gather(*list(mgr._tasks))
@@ -710,7 +711,7 @@ def test_open_gives_each_fork_its_own_writable_workspace(tmp_path):
       assert f.read() == "print('hi')\n"
 
     # A second fork gets its OWN snapshot, not the first one's.
-    await mgr.open(main_agent=main, anchor_msg_id="om_fork2",
+    await mgr.open(isolated=False, main_agent=main, anchor_msg_id="om_fork2",
                    parent_sid="psid", project_dir=project, model="m",
                    prompt="other task")
     assert main.workspaces[1].path != spec.path
@@ -726,7 +727,7 @@ def test_a_branch_inherits_parent_settings_unless_isolated(tmp_path):
     main = _FakeMainAgent()
     mgr = _mgr(ch, [], tmp_path)
     project = _proj(tmp_path)
-    await mgr.open(main_agent=main, anchor_msg_id="om_inherit",
+    await mgr.open(isolated=False, main_agent=main, anchor_msg_id="om_inherit",
                    parent_sid="psid", project_dir=project, model="m",
                    prompt="install and test")
     assert main.workspaces[0].full_access is True
@@ -742,6 +743,51 @@ def test_a_branch_inherits_parent_settings_unless_isolated(tmp_path):
   asyncio.run(_run())
 
 
+def test_open_requires_the_confinement_mode_to_be_stated(tmp_path):
+  """`isolated` has no default: it decides whether the branch is confined, so
+  a caller must state it. A default would silently pick a privilege level for
+  whichever caller forgot it (the e2e greps the resulting `mode`)."""
+  import inspect
+  sig = inspect.signature(ForkManager.open)
+  assert sig.parameters["isolated"].default is inspect.Parameter.empty
+
+  async def _run():
+    ch = _ThreadChannel()
+    mgr = _mgr(ch, [], tmp_path)
+    with pytest.raises(TypeError):
+      await mgr.open(  # type: ignore[call-arg]
+        main_agent=_FakeMainAgent(), anchor_msg_id="om_f", parent_sid="p",
+        project_dir=str(tmp_path), model="m", prompt="x")
+  asyncio.run(_run())
+
+
+def test_the_reported_mode_matches_the_branch_confinement(tmp_path, caplog):
+  """The logged `mode` (which the e2e greps) and the spec the adapter reads
+  come from one value, so they cannot disagree about what actually ran."""
+  import logging as _logging
+
+  async def _run():
+    ch = _ThreadChannel()
+    main = _FakeMainAgent()
+    mgr = _mgr(ch, [], tmp_path)
+    project = _proj(tmp_path)
+    with caplog.at_level(_logging.INFO, logger="nemo.fork"):
+      await mgr.open(isolated=False, main_agent=main, anchor_msg_id="om_a",
+                     parent_sid="psid", project_dir=project, model="m",
+                     prompt="a")
+      await mgr.open(isolated=True, main_agent=main, anchor_msg_id="om_b",
+                     parent_sid="psid", project_dir=project, model="m",
+                     prompt="b")
+    modes = re.findall(r"fork opened: .* mode=(\S+)", caplog.text)
+    assert modes == ["inherit", "isolated"]
+    assert [w.full_access for w in main.workspaces] == [True, False]
+    sessions = list(mgr._forks.values())
+    assert [s.isolated for s in sessions] == [False, True]
+    await asyncio.gather(*list(mgr._tasks))
+
+  asyncio.run(_run())
+
+
 def test_a_fresh_branch_starts_with_no_parent_session(tmp_path):
   """`/fork --fresh` still gets a workspace, but NO parent transcript: the
   adapter must be asked to fork from an empty session id (Claude then starts
@@ -752,7 +798,7 @@ def test_a_fresh_branch_starts_with_no_parent_session(tmp_path):
     notes = []
     mgr = _mgr(ch, notes, tmp_path)
     project = _proj(tmp_path)
-    await mgr.open(main_agent=main, anchor_msg_id="om_fresh",
+    await mgr.open(isolated=False, main_agent=main, anchor_msg_id="om_fresh",
                    parent_sid="psid", project_dir=project, model="m",
                    prompt="start from scratch", fresh=True)
     assert main.fork_calls == [("", project, "m")], main.fork_calls
@@ -776,7 +822,7 @@ def test_a_normal_branch_still_inherits_the_parent_session(tmp_path):
     main = _FakeMainAgent()
     mgr = _mgr(ch, [], tmp_path)
     project = _proj(tmp_path)
-    await mgr.open(main_agent=main, anchor_msg_id="om_inh",
+    await mgr.open(isolated=False, main_agent=main, anchor_msg_id="om_inh",
                    parent_sid="psid", project_dir=project, model="m",
                    prompt="continue what we discussed")
     assert main.fork_calls == [("psid", project, "m")]
@@ -794,7 +840,7 @@ def test_a_non_git_project_is_refused_and_points_at_consult(tmp_path):
     main = _FakeMainAgent()
     notes = []
     mgr = _mgr(ch, notes, tmp_path)
-    await mgr.open(main_agent=main, anchor_msg_id="om_f",
+    await mgr.open(isolated=False, main_agent=main, anchor_msg_id="om_f",
                    parent_sid="p", project_dir=_plain_proj(tmp_path),
                    model="m", prompt="go")
     assert mgr.count() == 0
@@ -813,7 +859,7 @@ def test_consult_opens_a_read_only_branch_without_a_workspace(tmp_path):
     main = _FakeMainAgent()
     notes = []
     mgr = _mgr(ch, notes, tmp_path)
-    await mgr.open(main_agent=main, anchor_msg_id="om_c",
+    await mgr.open(isolated=False, main_agent=main, anchor_msg_id="om_c",
                    parent_sid="p", project_dir=_plain_proj(tmp_path),
                    model="m", prompt="review this", writable=False)
     await asyncio.gather(*list(mgr._tasks))
@@ -835,7 +881,7 @@ def test_close_reports_the_branch_a_fork_left_its_work_on(tmp_path):
     main = _FakeMainAgent()
     mgr = _mgr(ch, [], tmp_path)
     project = _proj(tmp_path)
-    await mgr.open(main_agent=main, anchor_msg_id="om_f",
+    await mgr.open(isolated=False, main_agent=main, anchor_msg_id="om_f",
                    parent_sid="p", project_dir=project, model="m", prompt="go")
     await asyncio.gather(*list(mgr._tasks))
     spec = main.workspaces[0]
@@ -861,7 +907,7 @@ def test_notice_posts_into_the_branch_thread(tmp_path):
     ch = _ThreadChannel()
     main = _FakeMainAgent()
     mgr = _mgr(ch, [], tmp_path)
-    await mgr.open(main_agent=main, anchor_msg_id="om_f",
+    await mgr.open(isolated=False, main_agent=main, anchor_msg_id="om_f",
                    parent_sid="p", project_dir=_proj(tmp_path), model="m",
                    prompt="go")
     await asyncio.gather(*list(mgr._tasks))
@@ -881,7 +927,7 @@ def test_shutdown_stops_all_forks(tmp_path):
     main = _FakeMainAgent()
     mgr = _mgr(ch, [], tmp_path)
     for i in range(2):
-      await mgr.open(main_agent=main, anchor_msg_id=f"om_{i}",
+      await mgr.open(isolated=False, main_agent=main, anchor_msg_id=f"om_{i}",
                      parent_sid="", project_dir=_proj(tmp_path), model="m", prompt="x")
     await asyncio.gather(*list(mgr._tasks))
     await mgr.shutdown()
@@ -913,7 +959,7 @@ def _closed_fork_with_changes(tmp_path):
     main = _FakeMainAgent()
     mgr = _mgr(ch, [], tmp_path)
     project = _proj(tmp_path)
-    await mgr.open(main_agent=main, anchor_msg_id="om_f",
+    await mgr.open(isolated=False, main_agent=main, anchor_msg_id="om_f",
                    parent_sid="p", project_dir=project, model="m", prompt="go")
     await asyncio.gather(*list(mgr._tasks))
     spec = main.workspaces[0]
@@ -984,7 +1030,7 @@ def test_no_buttons_when_the_fork_changed_nothing(tmp_path):
   async def _run():
     ch = _ThreadChannel()
     mgr = _mgr(ch, [], tmp_path)
-    await mgr.open(main_agent=_FakeMainAgent(), anchor_msg_id="om_f",
+    await mgr.open(isolated=False, main_agent=_FakeMainAgent(), anchor_msg_id="om_f",
                    parent_sid="p", project_dir=_proj(tmp_path), model="m",
                    prompt="go")
     await asyncio.gather(*list(mgr._tasks))
@@ -1057,7 +1103,7 @@ def test_a_close_card_on_a_detached_checkout_names_the_detached_head(tmp_path):
     main = _FakeMainAgent()
     mgr = _mgr(ch, [], tmp_path)
     project = _proj(tmp_path)
-    await mgr.open(main_agent=main, anchor_msg_id="om_d", parent_sid="p",
+    await mgr.open(isolated=False, main_agent=main, anchor_msg_id="om_d", parent_sid="p",
                    project_dir=project, model="m", prompt="go")
     await asyncio.gather(*list(mgr._tasks))
     spec = main.workspaces[0]
@@ -1248,7 +1294,7 @@ def test_clear_forgets_this_branch_only(tmp_path):
     main = _FakeMainAgent()
     mgr = _mgr(ch, [], tmp_path)
     proj = _proj(tmp_path)
-    await mgr.open(main_agent=main, anchor_msg_id="om_f", parent_sid="p",
+    await mgr.open(isolated=False, main_agent=main, anchor_msg_id="om_f", parent_sid="p",
                    project_dir=proj, model="m", prompt="go")
     await asyncio.gather(*list(mgr._tasks))
     agent = main.fork_agents[0]
@@ -1318,7 +1364,7 @@ def test_clear_waits_for_the_running_turn_instead_of_killing_it(tmp_path):
 
     mgr = _mgr(_ThreadChannel(), [], tmp_path)
     proj = _proj(tmp_path)
-    await mgr.open(main_agent=_Main(), anchor_msg_id="om_f", parent_sid="p",
+    await mgr.open(isolated=False, main_agent=_Main(), anchor_msg_id="om_f", parent_sid="p",
                    project_dir=proj, model="m", prompt="go")
     await asyncio.wait_for(started.wait(), 3)
 
@@ -1377,7 +1423,7 @@ def test_clear_on_a_branch_closed_while_it_waited_is_a_no_op(tmp_path):
         return agent
 
     mgr = _mgr(_ThreadChannel(), [], tmp_path)
-    await mgr.open(main_agent=_Main(), anchor_msg_id="om_f", parent_sid="p",
+    await mgr.open(isolated=False, main_agent=_Main(), anchor_msg_id="om_f", parent_sid="p",
                    project_dir=_proj(tmp_path), model="m", prompt="go")
     await asyncio.wait_for(started.wait(), 3)
 

@@ -369,9 +369,13 @@ def try_dispatch(
   )
   if fork_m:
     arg = (fork_m.group(1) or "").strip()
+    # Flags are stripped BEFORE the `close` check: `/fork --isolated close`
+    # must close, not open a branch whose prompt is the word "close" (which
+    # is exactly what happened — a worktree and an SDK subprocess for a
+    # one-word prompt, the opposite of the request).
+    fresh, isolated, arg = strip_branch_flags(arg)
     if arg.lower() == "close":
       return True, "__fork_close__"
-    fresh, isolated, arg = strip_branch_flags(arg)
     if not arg:
       return True, (
         "Usage: `/fork <prompt>` — open a writable branch in a Lark "
@@ -400,9 +404,10 @@ def try_dispatch(
   )
   if consult_m:
     arg = (consult_m.group(1) or "").strip()
+    # See `/fork`: a flag-prefixed close still closes.
+    fresh, arg = strip_fresh_flag(arg)
     if arg.lower() == "close":
       return True, "__fork_close__"
-    fresh, arg = strip_fresh_flag(arg)
     if not arg:
       return True, (
         "Usage: `/consult <prompt>` — open a READ-ONLY branch in a Lark "
@@ -801,13 +806,27 @@ def _strip_flags(arg: str, *, branch_flags: bool) -> tuple[bool, bool, str]:
   return fresh, isolated, rest
 
 
+# The whole branch wire vocabulary in ONE table: `try_dispatch` emits a
+# token, `parse_fork_kind` decodes one, and `FORK_DISPATCH_PREFIXES` decides
+# what the main loop reacts to. Three hand-written copies drifted silently
+# otherwise — a token missing from the prefixes never dispatches, and a
+# substring decoder (`"_safe" in kind`) would read a future token that
+# merely CONTAINS "_safe" as the wrong mode. `/consult` has no isolation
+# flag, so that combination is deliberately absent (a KeyError is loud).
+_BRANCH_TOKENS: dict[tuple[bool, bool, bool], str] = {
+  (True, False, False): "__fork__",
+  (True, True, False): "__fork_fresh__",
+  (True, False, True): "__fork_safe__",
+  (True, True, True): "__fork_fresh_safe__",
+  (False, False, False): "__consult__",
+  (False, True, False): "__consult_fresh__",
+}
+_TOKEN_MODES = {token: mode for mode, token in _BRANCH_TOKENS.items()}
+
+
 def fork_kind(*, writable: bool, fresh: bool, isolated: bool) -> str:
   """The dispatch token for a branch (see ``parse_fork_kind``)."""
-  if not writable:
-    return "__consult_fresh__" if fresh else "__consult__"
-  return "__fork_fresh_safe__" if (fresh and isolated) else (
-    "__fork_safe__" if isolated else (
-      "__fork_fresh__" if fresh else "__fork__"))
+  return _BRANCH_TOKENS[(writable, fresh, isolated)]
 
 
 def parse_fork_kind(kind: str) -> tuple[bool, bool, bool]:
@@ -816,17 +835,14 @@ def parse_fork_kind(kind: str) -> tuple[bool, bool, bool]:
   The token is the ONLY thing that survives from `/fork` to the agent, so the
   router and ``fork_kind`` must agree — pinned by a round-trip test.
   """
-  return (not kind.startswith("__consult"), "_fresh" in kind,
-          "_safe" in kind)
+  return _TOKEN_MODES[kind]
 
 
 # Every branch dispatch token, as it arrives from `try_dispatch`. Shared by
 # both dispatch sites in the main loop, so a new kind cannot be handled in one
-# place and dropped in the other.
-FORK_DISPATCH_PREFIXES = (
-  "__fork__:", "__fork_fresh__:", "__fork_safe__:", "__fork_fresh_safe__:",
-  "__consult__:", "__consult_fresh__:",
-)
+# place and dropped in the other. Derived from the table above, so a new
+# kind cannot exist in one and be missing from the other.
+FORK_DISPATCH_PREFIXES = tuple(f"{token}:" for token in _TOKEN_MODES)
 
 
 def is_fork_close(text: str) -> bool:
@@ -903,8 +919,19 @@ def fork_thread_command(text: str) -> tuple[str, str] | None:
     return None
   name = m.group(1).lower()
   rest = (m.group(2) or "").strip()
-  if name in ("fork", "consult") and rest.lower() == "close":
-    return ("close", "")
+  if name in ("fork", "consult"):
+    # Same rule as the main dispatcher: strip the branch flags BEFORE the
+    # close check. A branch opened with `/fork --isolated …` invites a
+    # `/fork --isolated close`, which must close — not be refused as an
+    # attempt to open a branch from inside one. `/consult` absorbs only the
+    # fresh spellings (see `try_dispatch`), so `/consult --unsafe close`
+    # stays a prompt rather than being silently swallowed.
+    if name == "fork":
+      _, _, branch_rest = strip_branch_flags(rest)
+    else:
+      _, branch_rest = strip_fresh_flag(rest)
+    if branch_rest.lower() == "close":
+      return ("close", "")
   if name == "esc":
     return ("esc", rest)
   if name == "help":
