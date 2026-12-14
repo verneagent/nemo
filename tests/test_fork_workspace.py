@@ -577,6 +577,88 @@ def test_a_detached_card_is_verified_against_the_commit(tmp_path):
   assert (repo / "a.txt").read_text() == "from the fork\n"
 
 
+def test_a_merge_over_uncommitted_edits_is_refused_and_changes_nothing(
+  tmp_path,
+):
+  """The user's own uncommitted edits in a file the merge writes is a REFUSAL,
+  not something the daemon quietly stashes for them. The checkout is left
+  byte-for-byte as it was — no stash, no partial merge, HEAD unmoved — because
+  the fork (its worktree included) is still in place, so the user can resolve
+  it themselves and click Merge again."""
+  repo = _repo(tmp_path)
+  lines = [f"line{i}\n" for i in range(1, 21)]
+  (repo / "a.txt").write_text("".join(lines), encoding="utf-8")
+  _git(repo, "add", "-A")
+  _git(repo, "commit", "-qm", "lines")
+  head = _git(repo, "rev-parse", "HEAD").strip()
+
+  ws = fork_workspace.create(str(repo), _root(tmp_path), "m7")
+  Path(ws.path, "a.txt").write_text(
+    "".join(lines[:-1] + ["fork last line\n"]), encoding="utf-8")
+  ws.commit("fork work")
+  ws.cleanup()
+
+  # The user has an UNCOMMITTED edit in the same file the merge would write.
+  dirty = "user first line\n" + "".join(lines[1:])
+  (repo / "a.txt").write_text(dirty, encoding="utf-8")
+
+  try:
+    fork_workspace.merge_branch(
+      str(repo), "nemo/fork-m7", fork_workspace.head_target(str(repo)))
+  except fork_workspace.ForkWorkspaceError as e:
+    assert "overwritten" in str(e)
+  else:
+    raise AssertionError("a dirty checkout must be refused, not merged over")
+
+  assert (repo / "a.txt").read_text() == dirty, "the user's edit is untouched"
+  assert _git(repo, "rev-parse", "HEAD").strip() == head, "HEAD unmoved"
+  assert _git(repo, "stash", "list").strip() == "", "nothing was stashed"
+  assert _git(repo, "status", "--porcelain").strip() == "M a.txt", "no half-merge"
+  # The branch still holds the fork's work, so a retry after the user resolves
+  # it lands the same thing.
+  assert _git(repo, "log", "--format=%s", "-1", "nemo/fork-m7").strip() == (
+    "fork work")
+
+
+def test_a_merge_blocked_by_an_untracked_file_is_refused_not_stashed(tmp_path):
+  """`git stash` does not capture untracked files, so that block must stay a
+  refusal (with git's message) instead of a stash that would not help."""
+  repo = _repo(tmp_path)
+  ws = fork_workspace.create(str(repo), _root(tmp_path), "m10")
+  Path(ws.path, "new.txt").write_text("fork file\n", encoding="utf-8")
+  ws.commit("fork adds a file")
+  ws.cleanup()
+  (repo / "new.txt").write_text("user's untracked file\n", encoding="utf-8")
+
+  try:
+    fork_workspace.merge_branch(
+      str(repo), "nemo/fork-m10", fork_workspace.head_target(str(repo)))
+  except fork_workspace.ForkWorkspaceError as e:
+    assert "untracked working tree files" in str(e)
+  else:
+    raise AssertionError("an untracked collision must be refused")
+  assert _git(repo, "stash", "list").strip() == ""
+  assert (repo / "new.txt").read_text() == "user's untracked file\n"
+
+
+def test_a_retried_merge_is_a_no_op_and_leaves_the_tree_alone(tmp_path):
+  """A second click (or a hand merge) must not run a stash/merge/pop cycle
+  over the user's working copy just to discover there is nothing to do."""
+  repo = _repo(tmp_path)
+  ws = fork_workspace.create(str(repo), _root(tmp_path), "m11")
+  Path(ws.path, "a.txt").write_text("from the fork\n", encoding="utf-8")
+  ws.commit("fork work")
+  ws.cleanup()
+  home = fork_workspace.head_target(str(repo))
+  fork_workspace.merge_branch(str(repo), "nemo/fork-m11", home)
+
+  (repo / "b.txt").write_text("dirty after the merge\n", encoding="utf-8")
+  target = fork_workspace.merge_branch(str(repo), "nemo/fork-m11", home)
+  assert target == home
+  assert _git(repo, "stash", "list").strip() == ""
+  assert (repo / "b.txt").read_text() == "dirty after the merge\n"
+
+
 def test_a_conflicting_merge_is_aborted_and_the_branch_survives(tmp_path):
   """A merge that cannot be completed must not leave a half-merged checkout:
   the user's tree is restored and the fork's work stays on its branch."""
@@ -1100,3 +1182,59 @@ def test_control_a_leaked_git_index_breaks_a_nested_git_command(
 
   with pytest.raises(fork_workspace.ForkWorkspaceError):
     fork_workspace.create(str(repo), _root(tmp_path), "leaky")
+
+
+def _absolute_git_dir(ws) -> Path:
+  return Path(_git(ws.worktree_top, "rev-parse", "--absolute-git-dir").strip())
+
+
+def test_a_real_commit_failure_raises_instead_of_reading_as_nothing(tmp_path):
+  """A `git commit` that FAILS must not return False.
+
+  `commit()` returning False means "there was nothing to commit" — the close
+  path then treats the fork as empty, releases the checkout and pops the
+  session. A real commit failure leaves the branch equal to its base, so
+  `changed_files()` is empty and the same False made a failed fork look
+  empty: the retry path was unreachable. A held index.lock is a plain,
+  non-raising git failure, so it pins the distinction.
+  """
+  import pytest
+  repo = _repo(tmp_path)
+  ws = fork_workspace.create(str(repo), _root(tmp_path), "f15")
+  Path(ws.path, "c.txt").write_text("hello\n", encoding="utf-8")
+  lock = _absolute_git_dir(ws) / "index.lock"
+  lock.write_text("", encoding="utf-8")
+  try:
+    with pytest.raises(fork_workspace.ForkWorkspaceError):
+      ws.commit("fork work")
+  finally:
+    lock.unlink()
+  # Control: the SAME workspace with nothing to commit returns False, so the
+  # two outcomes above are genuinely distinguished.
+  assert ws.commit("fork work") is True
+  assert ws.changed_files() == ["c.txt"]
+  ws.cleanup()
+
+
+def test_cleanup_of_a_vanished_worktree_releases_the_branch(tmp_path):
+  """A worktree dir removed outside the daemon must not be reported "kept".
+
+  `cleanup()` used to run `git status` in a missing directory, get an
+  OSError, and treat that as "still dirty" — so the decision's Discard
+  reported a false reason and never reached the branch delete. A directory
+  that is gone holds no work to protect.
+  """
+  import shutil
+  repo = _repo(tmp_path)
+  ws = fork_workspace.create(str(repo), _root(tmp_path), "f16")
+  branch = ws.branch
+  gone = ws.worktree_top
+  shutil.rmtree(gone)
+  # Control: the pre-fix dirty check ran `git status` in the missing dir and
+  # got a FAILURE — which the old code read as "still dirty, keep it", so it
+  # never reached the branch delete and reported a false reason.
+  assert fork_workspace._run(
+    ["git", "-C", ws.path, "status", "--porcelain"]).returncode != 0
+  assert ws.cleanup() == ""
+  assert ws.branch == "", "the untouched branch is dropped, not left behind"
+  assert _git(repo, "rev-parse", "--verify", branch, check=False).strip() == ""

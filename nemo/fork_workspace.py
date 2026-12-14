@@ -95,9 +95,17 @@ class ForkWorkspace:
 
   def commit(self, message: str) -> bool:
     """Stage and commit everything in the workspace. Daemon-side on purpose:
-    the fork's sandbox may block writes to the repo's git dir. Returns True if
-    a commit was created."""
-    _git_ok(self.worktree_top, "add", "-A")
+    the fork's sandbox may block writes to the repo's git dir.
+
+    Returns True if a commit was created, False when there was NOTHING to
+    commit. A git FAILURE raises ``ForkWorkspaceError`` — the two must not be
+    conflated: the caller uses False to mean "this fork made no changes", and
+    a failure whose commit never landed leaves the branch identical to its
+    base (`changed_files()` empty), so a False there read as an empty fork:
+    its worktree was treated as nothing-to-land and the session was dropped,
+    losing the retry path the kept-worktree design exists for.
+    """
+    self._stage_all()
     # -c user.* : a daemon host may have no global git identity configured.
     commit = _run([
       "git", "-C", self.worktree_top,
@@ -106,12 +114,24 @@ class ForkWorkspace:
     ])
     if commit.returncode == 0:
       return True
+    out = (commit.stdout or "") + (commit.stderr or "")
     # "nothing to commit" is the normal no-change case, not a failure.
-    if "nothing to commit" in (commit.stdout + commit.stderr):
+    if "nothing to commit" in out:
       return False
-    log.warning("fork workspace commit failed: %s",
-                (commit.stderr or commit.stdout).strip()[:400])
-    return False
+    detail = (commit.stderr or commit.stdout).strip()[:400]
+    raise ForkWorkspaceError(f"git commit failed: {detail or 'unknown error'}")
+
+  def _stage_all(self) -> None:
+    """`git add -A`, but a failure here is the commit's failure too.
+
+    `_git_ok` ignores the exit code by design elsewhere (best-effort housekeeping);
+    here a failed `add` followed by a "nothing to commit" answer would look
+    exactly like an empty fork, so it must raise.
+    """
+    staged = _run(["git", "-C", self.worktree_top, "add", "-A"])
+    if staged.returncode != 0:
+      detail = (staged.stderr or staged.stdout).strip()[:400]
+      raise ForkWorkspaceError(f"git add failed: {detail or 'unknown error'}")
 
   def cleanup(self) -> str:
     """Release the workspace. Returns a non-empty path if it was kept.
@@ -124,25 +144,37 @@ class ForkWorkspace:
     # "" for a non-zero exit, an OSError and a timeout alike, so using it here
     # read a failed/timeout `git status` as "clean" and force-removed a
     # worktree whose uncommitted work the commit had just failed to save.
-    try:
-      status = _run(["git", "-C", self.path, "status", "--porcelain"])
-    except (OSError, subprocess.TimeoutExpired) as e:
-      log.warning(
-        "fork workspace: cannot check %s for uncommitted changes (%s) — "
-        "keeping it", self.path, e)
-      return self.path
-    if status.returncode != 0:
-      log.warning(
-        "fork workspace: git status failed for %s (%s) — keeping it",
-        self.path, (status.stderr or status.stdout).strip()[:300])
-      return self.path
-    if status.stdout.strip():
-      log.warning(
-        "fork workspace: %s still has uncommitted changes — keeping it",
-        self.path)
-      return self.path
-    changed = _git_out(self.worktree_top, "rev-parse", self.branch).strip()
-    base = _git_out(self.worktree_top, "rev-parse", self.base).strip()
+    # A worktree directory that is GONE is the one exception: there is no
+    # work left in it to protect, and treating it as "kept" reported a false
+    # reason and blocked the decision's branch operation.
+    if os.path.isdir(self.path):
+      try:
+        status = _run(["git", "-C", self.path, "status", "--porcelain"])
+      except (OSError, subprocess.TimeoutExpired) as e:
+        log.warning(
+          "fork workspace: cannot check %s for uncommitted changes (%s) — "
+          "keeping it", self.path, e)
+        return self.path
+      if status.returncode != 0:
+        log.warning(
+          "fork workspace: git status failed for %s (%s) — keeping it",
+          self.path, (status.stderr or status.stdout).strip()[:300])
+        return self.path
+      if status.stdout.strip():
+        log.warning(
+          "fork workspace: %s still has uncommitted changes — keeping it",
+          self.path)
+        return self.path
+    else:
+      log.info("fork workspace: %s is already gone; releasing its branch",
+               self.path)
+    # Address the repo through the PROJECT: by now the worktree (and with it
+    # `worktree_top`) may be gone, and a branch operation is fine from the
+    # project — a subdirectory of it included. `rev-parse` on a missing
+    # worktree returned "" for BRANCH, which made a vanished worktree's
+    # branch look non-empty and left it behind.
+    changed = _git_out(self.project, "rev-parse", self.branch).strip()
+    base = _git_out(self.project, "rev-parse", self.base).strip()
     # The worktree is registered at its TOP, which differs from `self.path`
     # when the project is a subdirectory of the repo (`path` is then
     # `<worktree>/sub`). Removing `path` is rejected by git ("not a working
@@ -159,7 +191,10 @@ class ForkWorkspace:
     if removed.returncode != 0:
       # Best effort: a stale/locked worktree still must not leak a directory.
       shutil.rmtree(self.worktree_top or self.path, ignore_errors=True)
-      _git_ok(self.worktree_top, "worktree", "prune")
+      # Prune from the PROJECT: the worktree is gone, so `-C <worktree>`
+      # cannot run — and without the prune the branch stays "checked out"
+      # and `git branch -D` refuses it.
+      _git_ok(self.project, "worktree", "prune")
     if changed and base and changed == base:
       # Nothing was written — drop the empty branch instead of littering.
       # The worktree dir is gone by now, so address the repo through the
@@ -191,12 +226,15 @@ def head_target(project: str) -> str:
 
 
 def merge_branch(project: str, branch: str, expected_target: str) -> str:
-  """Merge a CLOSED fork's branch into the project's current HEAD.
+  """Merge a fork's branch into the project's current HEAD.
 
   Returns the branch that was merged into. Raises ``ForkWorkspaceError`` when
-  git refuses (a conflict, or a dirty working tree) — the merge is then
-  ABORTED so the checkout returns to its pre-merge state, and the branch is
-  left untouched (it still holds the work).
+  git refuses (a conflict, or uncommitted edits in a file the merge writes),
+  and the merge is then ABORTED so the checkout returns to its pre-merge state
+  and the branch is left untouched (it still holds the work). The user's own
+  edits are never touched or stashed for them: the fork stays in place, so a
+  failed merge leaves everything exactly as it was and the user can resolve it
+  and click again.
 
   ``expected_target`` is the destination the close card NAMED (see
   ``head_target``), and it is REQUIRED: the click can arrive long after that
@@ -239,14 +277,12 @@ def merge_branch(project: str, branch: str, expected_target: str) -> str:
         f"this card merges into `{expected_target}`, but the project is on "
         f"`{target}` now — nothing was merged. Check out `{expected_target}` "
         "and click again, or merge by hand.")
-  # --no-ff keeps the fork's work as one identifiable merge commit instead of
-  # silently fast-forwarding it into the main line.
+  # A retried click after the branch was already merged (here, or by hand) has
+  # nothing to write.
+  if _is_ancestor(top, feature):
+    return target
   try:
-    done = _run([
-      "git", "-C", top,
-      "-c", "user.name=nemo", "-c", "user.email=nemo@localhost",
-      "merge", "--no-ff", "--no-verify", "-m", f"Merge {feature}", feature,
-    ])
+    done = _run(_merge_cmd(top, feature))
   except (OSError, subprocess.TimeoutExpired) as e:
     # A merge that never returned may have written MERGE_HEAD / conflict
     # markers before dying; leaving that behind while reporting a clean
@@ -261,6 +297,25 @@ def merge_branch(project: str, branch: str, expected_target: str) -> str:
   _git_ok(top, "merge", "--abort")
   detail = (done.stderr or done.stdout).strip()
   raise ForkWorkspaceError(detail[:400] or "git merge failed")
+
+
+def _merge_cmd(top: str, feature: str) -> list[str]:
+  # --no-ff keeps the fork's work as one identifiable merge commit instead of
+  # silently fast-forwarding it into the main line.
+  return [
+    "git", "-C", top,
+    "-c", "user.name=nemo", "-c", "user.email=nemo@localhost",
+    "merge", "--no-ff", "--no-verify", "-m", f"Merge {feature}", feature,
+  ]
+
+
+def _is_ancestor(top: str, feature: str) -> bool:
+  try:
+    return _run(["git", "-C", top, "merge-base", "--is-ancestor",
+                 feature, "HEAD"]).returncode == 0
+  except (OSError, subprocess.TimeoutExpired) as e:
+    log.warning("fork merge: ancestor check could not run: %s", e)
+    return False
 
 
 def drop_branch(project: str, branch: str) -> str:

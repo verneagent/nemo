@@ -3133,6 +3133,15 @@ def run_fork_tests(chat_id: str, result: "E2EResult", agent: str = "claude",
     print("  [T110] /fork --isolated opens a sandboxed branch and works...")
     m_iso = log.mark()
     ts_i = str(int(time.time() * 1000))
+    # `/fork` replies into a thread anchored on the message it came from, and
+    # Lark rejects a reply to a FABRICATED id — but the anchor must also be a
+    # DIFFERENT real message from T101's: Lark derives the thread from the
+    # anchor, so reusing it would put both branches in ONE thread id, and the
+    # manager refuses that (one thread is one branch). Send a real message to
+    # anchor this fork on.
+    from nemo.lark.api import send_text as _send_text
+    iso_anchor = _send_text(
+      _get_bot_token(), chat_id, "e2e: anchor message for the isolated fork")
     _inject_local_webhook(relay_url, vtok, {
       "chat_id": chat_id, "message_type": "text",
       "content": json.dumps({
@@ -3140,12 +3149,7 @@ def run_fork_tests(chat_id: str, result: "E2EResult", agent: str = "claude",
                 "the current directory containing exactly the line: isolated "
                 "ok. Then stop — do not touch any other file."}),
       "create_time": ts_i,
-      # `/fork` replies into a thread anchored on the message it came from,
-      # and Lark rejects a reply to a FABRICATED id: anchor on the daemon's
-      # start card (a real message) — never on a made-up one. That id was
-      # already used by T101, so give this event its own event_id (the relay
-      # dedupes by it and would otherwise drop the injection).
-      "message_id": anchor_id},
+      "message_id": iso_anchor},
       event_id=f"evt_iso_{ts_i}")
     if log.wait_for_since(r"fork opened: thread=", m_iso, timeout=90):
       iso = log.read_since(m_iso)
@@ -3199,6 +3203,36 @@ def run_fork_tests(chat_id: str, result: "E2EResult", agent: str = "claude",
         if log.wait_for_since(
             r"fork closed: thread=" + re.escape(iso_thread), m_ic, timeout=30):
           result.ok("T110 isolated branch closes", "torn down")
+          # A close that holds work is DEFERRED: the worktree stays until the
+          # Merge/Discard card is answered. Discard it here so the phase does
+          # not leak a worktree registered against a project that the finally
+          # block deletes underneath it.
+          icy = log.read_since(m_ic)
+          icm = re.search(r"fork closed: thread=\S+ branch=(\S*) card=(\S+)",
+                          icy)
+          iso_close_branch = icm.group(1) if icm else ""
+          iso_close_card = icm.group(2) if icm else ""
+          if not iso_close_branch or not iso_close_card:
+            result.fail("T110 isolated branch reclaims its worktree",
+                        f"no branch/card in the close line "
+                        f"(branch={iso_close_branch!r} "
+                        f"card={iso_close_card!r})")
+          else:
+            from nemo.fork import encode_branch_action as _enc
+            m_idrop = log.mark()
+            _inject_local_card_action(
+              relay_url, vtok, chat_id,
+              _enc("fork_drop", fork_proj, iso_close_branch, ""),
+              card_message_id=iso_close_card)
+            if log.wait_for_since(
+                r"fork dropped: branch=" + re.escape(iso_close_branch),
+                m_idrop, timeout=30):
+              result.ok("T110 isolated branch reclaims its worktree",
+                        f"dropped {iso_close_branch}")
+            else:
+              result.fail("T110 isolated branch reclaims its worktree",
+                          "no 'fork dropped' for the isolated branch")
+              log.dump_tail(30, "T110 drop")
         else:
           result.fail("T110 isolated branch closes",
                       "no 'fork closed' for the isolated branch")
