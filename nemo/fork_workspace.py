@@ -19,9 +19,11 @@ fork. There is deliberately no plain-copy backend — duplicating an arbitrary
 directory (a home dir, a dataset) is expensive, unbounded, and has no branch
 to review or merge the work back from.
 
-The project directory stays outside the fork's writable sandbox in every
-case: cwd is the workspace and the project is never an added directory, so a
-runaway ``rm -rf`` only destroys the snapshot.
+The project directory is never the fork's cwd and is never an added
+directory, so a branch's own commands and its ``--isolated`` sandbox are
+confined to the snapshot. The default branch inherits the main session's
+settings instead (``ForkWorkspaceSpec.full_access``), where the project is
+read-only by instruction only.
 
 The **daemon** commits the snapshot when the fork closes (see
 ``ForkWorkspace.commit``) — the fork's own ``git`` may be blocked by its OS

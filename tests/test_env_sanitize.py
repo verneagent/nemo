@@ -7,6 +7,11 @@ model slug shadows WebFetch's summarizer and session-title generation
 (2026-12-11, oc_623b670aac618d155b0c76a1da8f74d7: a local Qwen chat asked
 omlx for ``deepseek-v4.1-flash`` and WebFetch failed with "There's an issue
 with the selected model").
+
+The same inheriting daemon also picks up ``DISABLE_PROMPT_CACHING`` from a
+parent chat whose gateway opts out of ``cache_control``. Claude Code reads it
+for every model, so the Qwen chat stopped attaching cache marks and omlx
+reported ``cache_read`` 0 on every card (2026-12-13).
 """
 
 from __future__ import annotations
@@ -44,15 +49,19 @@ _POLLUTED_ENV = {
   "ANTHROPIC_DEFAULT_SONNET_MODEL": "deepseek-v4.1-flash",
   "ANTHROPIC_DEFAULT_HAIKU_MODEL": "deepseek-v4.1-flash",
   "CLAUDE_CODE_SUBAGENT_MODEL": "deepseek-v4.1-flash",
+  # The parent endpoint opts out of cache_control, so its Claude CLI runs with
+  # the switch set — and the daemon started from that Bash tool inherits it.
+  "DISABLE_PROMPT_CACHING": "1",
+  "DISABLE_PROMPT_CACHING_HAIKU": "1",
 }
 
 
 @contextmanager
 def _only_env(values: dict[str, str]) -> Iterator[None]:
-  """Clear every ANTHROPIC_*/CLAUDE_CODE_* key, then set ``values``."""
+  """Clear every sanitizer-managed key, then set ``values``."""
   saved = dict(os.environ)
   for key in list(os.environ):
-    if key.startswith(("ANTHROPIC_", "CLAUDE_CODE_")):
+    if key.startswith(("ANTHROPIC_", "CLAUDE_CODE_", "DISABLE_PROMPT_CACHING")):
       del os.environ[key]
   os.environ.update(values)
   try:
@@ -81,6 +90,17 @@ def test_a_daemon_started_inside_a_claude_session_drops_the_sessions_model_env()
   assert "ANTHROPIC_DEFAULT_HAIKU_MODEL" in removed
   assert "ANTHROPIC_BASE_URL" in removed
   assert "CLAUDE_CODE_ENTRYPOINT" in removed
+  # Not ANTHROPIC_/CLAUDE_CODE_-prefixed, so the first version of the scrub
+  # missed it and the local Qwen chat reported cr 0 on every card.
+  assert "DISABLE_PROMPT_CACHING" in removed
+  assert "DISABLE_PROMPT_CACHING_HAIKU" in removed
+  assert not any(k.startswith("DISABLE_PROMPT_CACHING") for k in env)
+
+
+def test_control_a_plain_shell_prompt_caching_switch_is_left_alone():
+  env = {"PATH": "/usr/bin", "DISABLE_PROMPT_CACHING": "1"}
+  assert env_sanitize.scrub_inherited_session_env(env) == []
+  assert env["DISABLE_PROMPT_CACHING"] == "1"
 
 
 def test_control_a_plain_shell_env_is_left_alone():
@@ -109,6 +129,17 @@ def test_the_local_preset_model_reaches_web_fetches_small_model():
   ):
     assert env[key] == "Qwen4-35B-A3B-oQ8e-mtp", key
   assert env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8000"
+
+
+def test_the_local_chat_never_hands_a_leaked_cache_switch_to_the_cli():
+  # The SDK builds the CLI env as {**os.environ, **options.env}. A stale shell
+  # export has no session marker, so the startup scrub (correctly) leaves it
+  # alone — the endpoint's own config must still win, or every claude agent on
+  # this daemon loses prompt caching and omlx reports cr 0 (2026-12-13).
+  with _only_env({"PATH": "/usr/bin:/bin", "DISABLE_PROMPT_CACHING": "1"}):
+    env_sanitize.scrub_inherited_session_env(os.environ)
+    cli_env = {**os.environ, **_qwen_options_env()}
+  assert not cli_env.get("DISABLE_PROMPT_CACHING")
 
 
 def test_control_without_the_scrub_the_leaked_small_model_still_wins():

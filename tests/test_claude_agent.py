@@ -1102,11 +1102,49 @@ def test_build_env_disables_prompt_caching_only_for_opted_in_endpoints(tmp_path)
   )
   env = agent._build_env(str(tmp_path), "deepseek-v4.1-flash")
   assert env["DISABLE_PROMPT_CACHING"] == "1"
-  # Control: the default endpoint config must NOT disable caching.
+  # Control: the default endpoint config must NOT disable caching. The key is
+  # present but blank — that empty value is what overrides any switch the SDK
+  # would otherwise merge in from os.environ (see the test below).
   agent._endpoint = EndpointConfig(
     base_url="https://api.deepseek.com/anthropic", api_key="k")
-  assert "DISABLE_PROMPT_CACHING" not in agent._build_env(
-    str(tmp_path), "deepseek-v4-pro")
+  assert not agent._build_env(
+    str(tmp_path), "deepseek-v4-pro").get("DISABLE_PROMPT_CACHING")
+
+
+def test_build_env_overrides_a_leaked_prompt_caching_switch(tmp_path, monkeypatch):
+  """The SDK merges os.environ under options.env, so a DISABLE_PROMPT_CACHING*
+  left in the daemon's environment (stale shell export, or inherited from a
+  parent chat whose gateway opts out) silently turns caching off for every
+  model. The endpoint's config must be authoritative: blank the switch for a
+  default endpoint, keep it for one that opts out."""
+  from nemo.claude_agent import ClaudeCodingAgent
+  from nemo.coding_agent import EndpointConfig
+
+  monkeypatch.setenv("DISABLE_PROMPT_CACHING", "1")
+  monkeypatch.setenv("DISABLE_PROMPT_CACHING_HAIKU", "1")
+
+  agent = ClaudeCodingAgent.__new__(ClaudeCodingAgent)
+  agent._chat_id = "oc_chat"
+  agent._read_only = False
+  agent._scratch_dir = ""
+  agent._endpoint = EndpointConfig(
+    base_url="http://127.0.0.1:8000", api_key="blacktree@")
+
+  env = agent._build_env(str(tmp_path), "Qwen4-35B-A3B-oQ8e-mtp")
+  # Blank, not absent: the empty string is what overrides the SDK's merge,
+  # and Claude Code treats any non-empty value as "caching off".
+  assert env["DISABLE_PROMPT_CACHING"] == ""
+  assert env["DISABLE_PROMPT_CACHING_HAIKU"] == ""
+
+  # The endpoint-level opt-out still wins.
+  agent._endpoint = EndpointConfig(
+    base_url="https://opencode.ai/inference/anthropic",
+    api_key="sk-payg",
+    anthropic_auth="api_key",
+    disable_prompt_caching=True,
+  )
+  env = agent._build_env(str(tmp_path), "deepseek-v4.1-flash")
+  assert env["DISABLE_PROMPT_CACHING"] == "1"
 
 
 def _fake_cli(path, version: str):

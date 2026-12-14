@@ -171,6 +171,9 @@ class Preset:
   # makes the adapter export DISABLE_PROMPT_CACHING=1 for it. Not a cost knob:
   # opencode.ai accepts the blocks and prefix-caches without them (measured
   # 2026-11-17), so enabling it there changes neither hit rate nor bill.
+  # This flag is the only way to set it: the endpoints are authoritative, so a
+  # daemon-wide ``export DISABLE_PROMPT_CACHING=1`` is overridden (a value
+  # inherited from a parent chat caused cr 0 on every card, 2026-12-13).
   disable_prompt_caching: bool = False
   # OpenAI-protocol endpoint. Empty → not callable via --agent codex
   # (or via opencode against an openai/* model).

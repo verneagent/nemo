@@ -223,6 +223,33 @@ _FORK_WRITE_DIRECTIVE = (
   "the user."
 )
 
+# The settings sources a MAIN turn loads. A default `/fork` inherits them
+# (see `_build_fork_options`); one constant so the two builders cannot drift.
+_MAIN_SETTING_SOURCES = ("user", "project")
+
+# Appended after the main system prompt for the DEFAULT `/fork` branch, which
+# inherits the parent session's settings: same permission mode, same sandbox
+# (none for the usual `bypassPermissions` main session), same settings
+# sources. The branch has the main chat's reach; only this instruction keeps
+# it off the live project.
+_FORK_INHERIT_DIRECTIVE = (
+  "FORK MODE — writable branch inheriting this session's settings. You are "
+  "a forked side-conversation. {context} You run with the SAME permissions "
+  "and sandbox as the main session (normally no OS sandbox), so you may "
+  "write files and run commands anywhere the main session can — caches, "
+  "`~/.nemo`, system sockets, global installs — and there is no per-command "
+  "approval. Do your WORK in your own "
+  "checkout at {workspace}, {tracking}. The project at {project} is the "
+  "user's LIVE tree — your checkout is only a snapshot of it: never write "
+  "it, and never run a mutating git command against it (that includes "
+  "{project}/.git: its refs, hooks and config are the user's real "
+  "repository) — a write there lands in the main workspace and races the "
+  "main conversation. You may commit inside your own checkout, but never "
+  "touch a branch other than yours. When you finish, report "
+  "which files you changed and how you verified the change. Do NOT merge "
+  "into the project or the main branch yourself — the host commits the "
+  "workspace when this branch closes and reports the branch to the user."
+)
 # What a fork is told about its context. A `--fresh` branch carries no parent
 # transcript, so telling it that it "branched from the main session's context"
 # would make it invent history it never saw.
@@ -231,9 +258,10 @@ _FORK_CONTEXT_FRESH = (
   "You started with NO prior conversation — the task below is all the "
   "context you have, so read the project to orient yourself.")
 
-# Tools every fork may use: everything investigative, plus Bash (the OS
-# sandbox is what limits writes, not the tool list, so a fork can still run
-# tests / git / grep). A writable fork additionally gets _FORK_WRITE_TOOLS.
+# Tools every fork may use: everything investigative, plus Bash (an isolated
+# fork's OS sandbox is what limits its writes, so it can still run tests /
+# git / grep). A writable default branch additionally gets _FORK_WRITE_TOOLS
+# (unconfined); an isolated one reaches Write/Edit through the path guard.
 _FORK_ALLOWED_TOOLS = [
   "Bash", "BashOutput", "KillShell",
   "Read", "Grep", "Glob", "WebSearch", "WebFetch", "TodoWrite",
@@ -310,7 +338,10 @@ def _build_fork_write_guard(
       if tool_name == "Bash" and tool_input.get("dangerouslyDisableSandbox"):
         return _PermissionDeny(
           "Bash 不能在分支里关闭沙箱（dangerouslyDisableSandbox）。"
-          f"分支的写操作只能发生在 {workspace} 里。")
+          f"分支的写操作只能发生在 {workspace} 里。这是 `--isolated` 分支；"
+          "如果任务需要完整机器权限（写缓存、访问系统 socket、动 ~/.nemo、"
+          "全局安装等），请在主聊天里用不带 `--isolated` 的 `/fork <prompt>` "
+          "重开这个分支（默认会继承本 session 的设置）。")
       if tool_name in _FORK_PASSTHROUGH_TOOLS:
         return _PermissionAllow()
       # Fail closed: an unknown tool is not provably confined to the workspace.
@@ -1614,6 +1645,26 @@ class ClaudeCodingAgent(CodingAgent):
   def supports_fork(self) -> bool:
     return True
 
+  def full_access_refusal(self) -> str:
+    """A session that asks for approval cannot hand its settings to a branch.
+
+    Only `bypassPermissions` has no approval gate to lose. Under `default`,
+    `acceptEdits` or `plan`, a branch would have to run unapproved — strictly
+    more privilege than the parent — because a fork turn owns no channel of
+    its own to post an approval card to (the main turn's handler reads the
+    main queue, which a concurrent fork would race). Refused, never
+    downgraded silently: `/fork --isolated` needs no approval and is offered
+    by name.
+    """
+    if self._permission_mode == "bypassPermissions":
+      return ""
+    return (
+      f"This session runs `--permission-mode {self._permission_mode}`: tools "
+      "need your approval, and a branch thread cannot show approval cards, "
+      "so a default `/fork` could only run unapproved — more privilege than "
+      "this chat. Use `/fork --isolated` (sandboxed; no approval needed) or "
+      "do the work in this chat.")
+
   async def fork(
     self, parent_session_id: str, project_dir: str, model: str,
     workspace: ForkWorkspaceSpec | None = None,
@@ -1622,8 +1673,9 @@ class ClaudeCodingAgent(CodingAgent):
 
     Branches from ``parent_session_id`` (fork_session=True) so the fork sees
     the current context but writes to a throwaway transcript. With a
-    ``workspace`` it may edit files there (the project itself stays
-    read-only); without one it is read-only against the scratch cwd.
+    ``workspace`` it may edit files there — inheriting this session's
+    settings by default, or confined by the OS sandbox when the workspace
+    says ``--isolated``; without one it is read-only against the scratch cwd.
     Inherits this agent's credentials / endpoint / effort / system prompt so
     the fork hits the same model routing (and the parent's cached prefix).
     """
@@ -1827,6 +1879,19 @@ class ClaudeCodingAgent(CodingAgent):
       # with the flag on (opencode.ai, 2026-11-17: 16.6k tokens cached either
       # way), so this exists only for an endpoint that 400s on the blocks.
       env["DISABLE_PROMPT_CACHING"] = "1"
+    else:
+      # The SDK builds the CLI's env as {**os.environ, **options.env}, so a
+      # DISABLE_PROMPT_CACHING* left in the daemon's environment wins unless
+      # this dict overrides it. That happens when the daemon is started from
+      # inside another chat whose endpoint opts out (env_sanitize scrubs that
+      # path) or from a stale shell export. Claude Code treats any non-empty
+      # value as off, so an empty string re-enables caching for THIS endpoint
+      # without touching the daemon env (2026-12-13: the local Qwen chat
+      # reported cr 0 on every card for exactly this reason).
+      env["DISABLE_PROMPT_CACHING"] = ""
+      for key in list(os.environ):
+        if key.startswith("DISABLE_PROMPT_CACHING_"):
+          env[key] = ""
 
     # When pointing at a third-party Anthropic-compatible endpoint, the
     # remote almost certainly does not understand the canonical Claude
@@ -1846,18 +1911,21 @@ class ClaudeCodingAgent(CodingAgent):
   def _build_fork_options(
     self, project_dir: str, model: str, resume: str = "",
   ) -> object:
-    """Options for a fork (see _FORK_DIRECTIVE / _FORK_WRITE_DIRECTIVE).
+    """Options for a branch (see _FORK_DIRECTIVE and friends).
 
     cwd is the fork's own workspace (or, read-only, a private scratch dir) —
-    never the project. The project is not added to the writable set, so the
-    OS bash sandbox makes it physically read-only while reads/Read/Grep/Glob
-    still work on absolute project paths. A writable fork's Write/Edit are
-    permission-gated by `_build_fork_write_guard` (so it runs `default`
-    permission mode) and it loads NO settings sources, so a user-level
-    permission allowlist cannot pre-approve its way past that guard. Bash
-    stays confined by the OS sandbox. The only extra writable root is this
-    worktree's own git dir — never the repo's shared objects/refs/logs (a
-    fork could rewrite a real branch) and never its hooks or config.
+    never the project. A DEFAULT (`full_access`) branch inherits the parent
+    session's settings: the same permission mode, settings sources and no OS
+    sandbox, so it can do whatever the main chat can while working in its own
+    checkout; the project is read-only to it by INSTRUCTION (the directive).
+    An `/fork --isolated` branch re-enables the OS sandbox (the project is
+    physically read-only; reads/Read/Grep/Glob still work on absolute project
+    paths), permission-gates Write/Edit with `_build_fork_write_guard` (so it
+    runs `default` mode) and loads NO settings sources — a user-level
+    permission allowlist must not be able to pre-approve its way past that
+    guard. In both modes the extra writable root is this worktree's own git
+    dir — never the repo's shared objects/refs/logs (a fork could rewrite a
+    real branch) and never its hooks or config.
     """
     from claude_agent_sdk import ClaudeAgentOptions, HookMatcher
     from claude_agent_sdk.types import PermissionMode
@@ -1873,7 +1941,10 @@ class ClaudeCodingAgent(CodingAgent):
         f"on branch `{self._workspace.branch}`"
         if self._workspace.branch else
         "(no git branch — this project is not a git repository)")
-      fork_note = _FORK_WRITE_DIRECTIVE.format(
+      template = (
+        _FORK_INHERIT_DIRECTIVE if self._workspace.full_access
+        else _FORK_WRITE_DIRECTIVE)
+      fork_note = template.format(
         project=project_dir, workspace=self._workspace.path,
         tracking=tracking, context=context)
     else:
@@ -1886,20 +1957,39 @@ class ClaudeCodingAgent(CodingAgent):
       log.info("[fork-stderr] %s", line.rstrip())
 
     allowed = list(_FORK_ALLOWED_TOOLS)
+    full_access = bool(
+      writable and self._workspace is not None
+      and self._workspace.full_access)
+    if full_access:
+      # A DEFAULT branch works like the main chat, so the file mutators are
+      # ordinary tools rather than guarded ones.
+      allowed.extend(_FORK_WRITE_TOOLS)
     denied = (
       [*_FORK_DENIED_TOOLS, *_CRON_DISALLOWED_TOOLS] if writable
       else list(_FORK_DISALLOWED_TOOLS))
     opts: dict[str, object] = dict(
       allowed_tools=allowed,
       disallowed_tools=denied,
-      sandbox={"enabled": True, "autoAllowBashIfSandboxed": True},
+      # The DEFAULT branch inherits the parent session: no OS sandbox (the
+      # main turn runs `bypassPermissions` with none). `--isolated` puts the
+      # sandbox back, with Bash auto-approved once sandboxed.
+      sandbox=(
+        {"enabled": False} if full_access
+        else {"enabled": True, "autoAllowBashIfSandboxed": True}),
+      # A branch cannot render an interactive permission prompt, so it runs
+      # with no approval gate. That is only honest when the parent had none
+      # either: `full_access_refusal()` refuses an inheriting branch in a
+      # session that asks for approval, so a `default`/`plan` parent never
+      # reaches this line with `full_access` set. `bypassPermissions` is also
+      # what makes the inherited (unguarded) Write/Edit work.
       permission_mode=cast(PermissionMode, "bypassPermissions"),
-      # Load NO settings sources. A user-level `permissions.allow: ["Write"]`
-      # would pre-approve Write and the call would never reach
-      # can_use_tool — the path guard is the ONLY thing confining a writable
-      # fork's edits, so it must not be bypassable by the user's own settings
-      # (which were written for the main session, not for a sandboxed fork).
-      setting_sources=[],
+      # An ISOLATED branch loads NO settings sources: a user-level
+      # `permissions.allow: ["Write"]` would pre-approve Write and the call
+      # would never reach can_use_tool — the path guard is the ONLY thing
+      # confining its edits. The default branch inherits the main turn's
+      # settings sources, like the rest of its settings.
+      setting_sources=(
+        list(_MAIN_SETTING_SOURCES) if full_access else []),
       system_prompt={
         "type": "preset",
         "preset": "claude_code",
@@ -1923,18 +2013,18 @@ class ClaudeCodingAgent(CodingAgent):
       },
       max_buffer_size=16 * 1024 * 1024,
     )
-    if writable:
-      # Write/Edit are NOT pre-approved: they must reach can_use_tool so the
-      # path guard can confine them to the workspace. `default` (rather than
-      # bypass) is what makes the CLI consult that guard at all.
+    if writable and not full_access:
+      # `/fork --isolated`: Write/Edit are NOT pre-approved — they must reach
+      # can_use_tool so the path guard can confine them to the workspace, and
+      # `default` (rather than bypass) is what makes the CLI consult it.
       opts["permission_mode"] = cast(PermissionMode, "default")
       opts["can_use_tool"] = _build_fork_write_guard(
         self._workspace.path, project_dir)
-      if self._workspace is not None and self._workspace.add_dirs:
-        # The worktree's own git dir (its index/HEAD/locks) must be writable
-        # for `git status`-style commands. The repo's shared refs/objects are
-        # read-only to the fork on purpose: they are the user's history.
-        opts["add_dirs"] = list(self._workspace.add_dirs)
+    if writable and self._workspace is not None and self._workspace.add_dirs:
+      # The worktree's own git dir (its index/HEAD/locks) must be writable
+      # for `git status`-style commands. The repo's shared refs/objects are
+      # read-only to the fork on purpose: they are the user's history.
+      opts["add_dirs"] = list(self._workspace.add_dirs)
     if resume:
       opts["resume"] = resume
       # Branch from the parent transcript on first connect (and on any
@@ -1997,7 +2087,7 @@ class ClaudeCodingAgent(CodingAgent):
         "mcp__*",
       ],
       disallowed_tools=list(_CRON_DISALLOWED_TOOLS),
-      setting_sources=["user", "project"],
+      setting_sources=list(_MAIN_SETTING_SOURCES),
       permission_mode=cast(PermissionMode, self._permission_mode),
       system_prompt={
         "type": "preset",

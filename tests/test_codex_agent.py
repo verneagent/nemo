@@ -789,6 +789,29 @@ def test_codex_writable_fork_runs_in_its_workspace(tmp_path):
   assert ws in prompt and project in prompt and "READ-ONLY" in prompt
 
 
+def test_a_default_codex_branch_inherits_full_access(tmp_path):
+  """`/fork` inherits the parent session: the main Codex turn runs with no
+  `--sandbox` (danger-full-access), so the default branch does too. The
+  isolated branch is the one that passes workspace-write."""
+  from nemo.coding_agent import ForkWorkspaceSpec
+
+  ws = str(tmp_path / "ws")
+  git_dir = str(tmp_path / "proj" / ".git")
+  agent = CodexCodingAgent(
+    {}, "", None, None, read_only=True,
+    workspace=ForkWorkspaceSpec(
+      path=ws, branch="nemo/fork-x", add_dirs=(git_dir,), full_access=True))
+  agent._project_dir = str(tmp_path / "proj")
+  agent._model = "m"
+
+  cmd = agent._build_command()
+
+  assert cmd[cmd.index("--cwd") + 1] == ws
+  assert cmd[cmd.index("--sandbox") + 1] == "danger-full-access"
+  prompt = agent._prepare_prompt("go")
+  assert "inheriting this session's settings" in prompt
+
+
 def test_control_codex_fork_without_a_workspace_stays_read_only(tmp_path):
   """Control for the test above: the flags follow the workspace, so dropping
   it restores the read-only sandbox."""

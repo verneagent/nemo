@@ -331,6 +331,42 @@ def test_a_writable_fork_runs_in_its_workspace_with_write_tools(tmp_path):
   assert "Write" not in opts.disallowed_tools
 
 
+def test_a_default_branch_inherits_the_parent_sessions_settings(tmp_path):
+  """`/fork` inherits the main session (user, 2026-12-13: "Fork 出来的
+  session 里无法突破沙箱"). The main turn runs `bypassPermissions` with no OS
+  sandbox, so a branch does too: no sandbox, no edit guard, the same settings
+  sources, and the file mutators available. Isolation is the opt-in
+  (`--isolated`), not the default."""
+  ws_path = str(tmp_path / "forks" / "f9")
+  os.makedirs(ws_path)
+  spec = ForkWorkspaceSpec(
+    path=ws_path, branch="nemo/fork-f9", full_access=True)
+
+  opts = _fork_options(tmp_path, spec)
+
+  assert opts.sandbox == {"enabled": False}
+  assert opts.permission_mode == "bypassPermissions"
+  assert opts.can_use_tool is None
+  assert opts.setting_sources == ["user", "project"]
+  assert "Write" in opts.allowed_tools and "Edit" in opts.allowed_tools
+  assert "FORK MODE — writable branch inheriting this session's settings" in (
+    opts.system_prompt["append"])
+
+
+def test_control_without_full_access_the_writable_fork_stays_isolated(tmp_path):
+  """Control for the test above: the same spec WITHOUT `full_access` keeps
+  the OS sandbox + edit guard, so the default really is what changed."""
+  ws_path = str(tmp_path / "forks" / "f9")
+  os.makedirs(ws_path)
+  spec = ForkWorkspaceSpec(path=ws_path, branch="nemo/fork-f9")
+
+  opts = _fork_options(tmp_path, spec)
+
+  assert opts.sandbox == {"enabled": True, "autoAllowBashIfSandboxed": True}
+  assert opts.permission_mode == "default"
+  assert opts.can_use_tool is not None
+
+
 def test_the_write_guard_confines_edits_to_the_workspace(tmp_path):
   """The load-bearing rule: Write/Edit may target the workspace and nothing
   else — most importantly not the main project."""

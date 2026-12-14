@@ -4,6 +4,7 @@ import os
 from unittest.mock import patch
 import unittest.mock
 
+from nemo import commands
 from nemo.commands import (
   try_dispatch, is_inline_safe, fork_thread_command, AgentContext)
 
@@ -177,6 +178,101 @@ def test_fork_fresh_starts_a_clean_context_branch():
   assert handled
   assert resp == "__fork_fresh__:investigate the auth flow"
   assert is_inline_safe(resp)
+
+
+def test_a_branch_inherits_the_parent_settings_by_default():
+  """`/fork` is not a narrower session: it inherits the main chat's settings
+  (there is no flag to pass), so the token is the plain writable kind."""
+  handled, resp = try_dispatch("/fork fix the flaky test", _ctx())
+  assert handled
+  assert resp == "__fork__:fix the flaky test"
+
+
+def test_isolated_flag_opts_into_the_sandbox():
+  handled, resp = try_dispatch("/fork --isolated review the diff", _ctx())
+  assert handled
+  assert resp == "__fork_safe__:review the diff"
+  # alias
+  handled, resp = try_dispatch("/fork --safe review the diff", _ctx())
+  assert resp == "__fork_safe__:review the diff"
+
+
+def test_fork_flags_stack_in_any_order():
+  for text in ("/fork --fresh --isolated go", "/fork --isolated --fresh go"):
+    handled, resp = try_dispatch(text, _ctx())
+    assert handled
+    assert resp == "__fork_fresh_safe__:go", text
+
+
+def test_unsafe_is_an_explicit_spelling_of_the_default():
+  """`--unsafe`/`--yolo` predate the default changing; accepting them keeps
+  an old note working without a second code path."""
+  for text in ("/fork --unsafe go", "/fork --yolo go"):
+    handled, resp = try_dispatch(text, _ctx())
+    assert resp == "__fork__:go", text
+
+
+def test_fork_usage_names_the_inherited_settings_and_the_isolation_flag():
+  handled, usage = try_dispatch("/fork", _ctx())
+  assert handled
+  assert "inherits" in usage and "--isolated" in usage
+
+
+def test_fork_kind_round_trips_through_the_dispatch_token():
+  """`fork_kind` and `parse_fork_kind` are the two halves of one wire format;
+  a mismatch silently opens the wrong kind of branch."""
+  from nemo.commands import fork_kind, parse_fork_kind
+  for writable in (True, False):
+    for fresh in (True, False):
+      for isolated in (True, False):
+        if not writable and isolated:
+          continue
+        kind = fork_kind(writable=writable, fresh=fresh, isolated=isolated)
+        assert parse_fork_kind(kind) == (writable, fresh, isolated), kind
+
+
+def test_consult_never_consumes_an_isolation_flag():
+  """`/consult` has no sandboxed-workspace mode; `--isolated` must stay
+  prompt text rather than being silently swallowed."""
+  handled, resp = try_dispatch("/consult --isolated look at this", _ctx())
+  assert handled
+  assert resp == "__consult__:--isolated look at this"
+
+
+def test_consult_keeps_fork_only_spellings_as_prompt_text():
+  """`--unsafe` / `--yolo` are `/fork`-only spellings of the inheriting
+  default. `/consult` used to consume them, silently deleting words from the
+  prompt the model was asked to act on."""
+  for flag in ("--unsafe", "--yolo"):
+    handled, resp = try_dispatch(f"/consult {flag} look at this", _ctx())
+    assert handled
+    assert resp == f"__consult__:{flag} look at this"
+
+
+def test_control_without_the_guard_a_fork_only_flag_is_eaten():
+  """Permanent control: reproduce the pre-fix `_strip_flags` (which only
+  special-cased `--isolated`) and show the token vanishing from `/consult`."""
+  def _old_strip_flags(arg, *, branch_flags):
+    fresh = isolated = False
+    rest = arg.strip()
+    while True:
+      m = commands._BRANCH_FLAG_RE.match(rest)
+      if not m:
+        break
+      flag = commands._BRANCH_FLAGS[m.group(1).lower()]
+      if flag == "isolated" and not branch_flags:
+        break
+      if flag == "fresh":
+        fresh = True
+      elif flag == "isolated":
+        isolated = True
+      rest = (m.group(2) or "").strip()
+    return fresh, isolated, rest
+
+  with patch.object(commands, "_strip_flags", _old_strip_flags):
+    handled, resp = try_dispatch("/consult --unsafe look at this", _ctx())
+  assert handled
+  assert resp == "__consult__:look at this"
 
 
 def test_consult_fresh_and_clean_are_the_same_clean_context_branch():

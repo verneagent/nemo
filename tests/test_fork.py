@@ -10,6 +10,7 @@ import asyncio
 import base64
 import os
 import subprocess
+from unittest import mock
 
 import pytest
 
@@ -67,14 +68,18 @@ class _FakeForkAgent:
 
 
 class _FakeMainAgent:
-  def __init__(self, supports=True):
+  def __init__(self, supports=True, refusal=""):
     self._supports = supports
+    self.refusal = refusal
     self.fork_agents = []
     self.fork_calls = []
     self.workspaces = []
 
   def supports_fork(self):
     return self._supports
+
+  def full_access_refusal(self):
+    return self.refusal
 
   async def fork(self, parent_sid, project_dir, model, workspace=None):
     self.fork_calls.append((parent_sid, project_dir, model))
@@ -279,6 +284,60 @@ def test_decline_when_max_forks_reached(tmp_path):
   asyncio.run(_run())
 
 
+def test_a_default_fork_is_refused_when_the_session_asks_for_approval(tmp_path):
+  """A default branch INHERITS the session's permissions, so a session that
+  gates tools on user approval cannot have one: a fork turn has no channel
+  of its own to show an approval card, and running it unapproved would give
+  the branch MORE privilege than the chat it came from. Refused, and the
+  refusal names `--isolated` (which needs no approval)."""
+  async def _run():
+    ch = _ThreadChannel()
+    notes = []
+    main = _FakeMainAgent(refusal="needs approval; use `/fork --isolated`")
+    mgr = _mgr(ch, notes, tmp_path)
+    await mgr.open(main_agent=main, anchor_msg_id="om_fork",
+                   parent_sid="psid", project_dir=_proj(tmp_path),
+                   model="m", prompt="x")
+    assert mgr.count() == 0
+    assert main.fork_calls == [], "an unapproved branch was started anyway"
+    assert notes and "--isolated" in notes[-1]
+
+    # The escape hatch still works: an ISOLATED branch needs no approval.
+    await mgr.open(main_agent=main, anchor_msg_id="om_fork2",
+                   parent_sid="psid", project_dir=_proj(tmp_path),
+                   model="m", prompt="x", isolated=True)
+    assert mgr.count() == 1
+  asyncio.run(_run())
+
+
+def test_control_without_the_refusal_a_limited_session_opens_a_branch(tmp_path):
+  """Permanent control: the check above is what blocks the branch, not some
+  other validation. With the refusal patched away the same limited session
+  opens. Without the guard, the branch runs `bypassPermissions` while its
+  parent asks for approval."""
+  async def _run():
+    ch = _ThreadChannel()
+    notes = []
+    main = _FakeMainAgent(refusal="needs approval")
+    with mock.patch.object(main, "full_access_refusal", return_value=""):
+      mgr = _mgr(ch, notes, tmp_path)
+      await mgr.open(main_agent=main, anchor_msg_id="om_fork",
+                     parent_sid="psid", project_dir=_proj(tmp_path),
+                     model="m", prompt="x")
+    assert mgr.count() == 1
+  asyncio.run(_run())
+
+
+def test_a_close_card_does_not_call_a_default_checkout_isolated():
+  """The no-changes note said "isolated checkout" for EVERY branch, which is
+  false for the default (inheriting, unsandboxed) one."""
+  ws = mock.Mock(branch="nemo/fork-x", base="abc123", project="/p")
+  default = ForkManager._close_card_text(ws, [], "", False)
+  isolated = ForkManager._close_card_text(ws, [], "", False, isolated=True)
+  assert "isolated checkout" not in default
+  assert "isolated checkout" in isolated
+
+
 def test_interrupt_stops_in_flight_turn_renders_stopped(tmp_path):
   """The fork-scoped Stop interrupts only this fork's turn: PATCHes its card
   to Stopping → Stopped and calls the fork agent's interrupt()."""
@@ -317,6 +376,9 @@ def test_interrupt_stops_in_flight_turn_renders_stopped(tmp_path):
     class _Main:
       def supports_fork(self):
         return True
+
+      def full_access_refusal(self):
+        return ""
 
       async def fork(self, *_a, **_kw):
         return agent
@@ -652,6 +714,31 @@ def test_open_gives_each_fork_its_own_writable_workspace(tmp_path):
                    parent_sid="psid", project_dir=project, model="m",
                    prompt="other task")
     assert main.workspaces[1].path != spec.path
+  asyncio.run(_run())
+
+
+def test_a_branch_inherits_parent_settings_unless_isolated(tmp_path):
+  """The spec handed to the adapter decides the sandbox: `/fork` INHERITS the
+  parent session (full access), `/fork --isolated` opts back into the OS
+  sandbox + edit guard. The root card states which one the user got."""
+  async def _run():
+    ch = _ThreadChannel()
+    main = _FakeMainAgent()
+    mgr = _mgr(ch, [], tmp_path)
+    project = _proj(tmp_path)
+    await mgr.open(main_agent=main, anchor_msg_id="om_inherit",
+                   parent_sid="psid", project_dir=project, model="m",
+                   prompt="install and test")
+    assert main.workspaces[0].full_access is True
+    assert "read-only by instruction" in repr(ch.thread_cards[0][1])
+
+    await mgr.open(main_agent=main, anchor_msg_id="om_iso",
+                   parent_sid="psid", project_dir=project, model="m",
+                   prompt="review only", isolated=True)
+    assert main.workspaces[1].full_access is False
+    sessions = list(mgr._forks.values())
+    assert [s.isolated for s in sessions] == [False, True]
+    await asyncio.gather(*list(mgr._tasks))
   asyncio.run(_run())
 
 
@@ -1223,6 +1310,9 @@ def test_clear_waits_for_the_running_turn_instead_of_killing_it(tmp_path):
       def supports_fork(self):
         return True
 
+      def full_access_refusal(self):
+        return ""
+
       async def fork(self, *_a, **_kw):
         return agent
 
@@ -1279,6 +1369,9 @@ def test_clear_on_a_branch_closed_while_it_waited_is_a_no_op(tmp_path):
     class _Main:
       def supports_fork(self):
         return True
+
+      def full_access_refusal(self):
+        return ""
 
       async def fork(self, *_a, **_kw):
         return agent

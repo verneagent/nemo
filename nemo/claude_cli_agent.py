@@ -898,6 +898,16 @@ class ClaudeCliCodingAgent(CodingAgent):
     for key in list(env):
       if key.startswith("CLAUDE_CODE") or key in ("CLAUDECODE", "AI_AGENT"):
         env.pop(key, None)
+    # The endpoint owns the prompt-caching choice. Drop any switch inherited
+    # from the daemon's environment (a parent chat on a gateway that opts out
+    # exports it for its own CLI), then re-add it only for an endpoint that
+    # declares the opt-out — Claude Code reads it for every model, so a leaked
+    # value silently turns caching off here too (see nemo/env_sanitize.py).
+    for key in list(env):
+      if key.startswith("DISABLE_PROMPT_CACHING"):
+        env.pop(key, None)
+    if self._endpoint.disable_prompt_caching:
+      env["DISABLE_PROMPT_CACHING"] = "1"
     if self._endpoint.base_url:
       env["ANTHROPIC_BASE_URL"] = self._endpoint.base_url
     if self._endpoint.api_key:

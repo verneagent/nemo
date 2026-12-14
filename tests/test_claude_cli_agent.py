@@ -518,6 +518,25 @@ def test_steer_declines_when_no_tui() -> None:
   assert asyncio.run(a.steer("hello")) is False
 
 
+def test_build_env_strips_a_leaked_prompt_caching_switch(monkeypatch) -> None:
+  """The pty adapter inherits the daemon's whole environment. Claude Code
+  reads DISABLE_PROMPT_CACHING for every model, so a value left over from a
+  parent chat's gateway opt-out would turn the local model's cache off and
+  every card would show cr 0 (2026-12-13). Endpoint config must win."""
+  from nemo.coding_agent import EndpointConfig
+
+  monkeypatch.setenv("DISABLE_PROMPT_CACHING", "1")
+  a = _agent()
+  assert "DISABLE_PROMPT_CACHING" not in a._build_env()
+
+  a.set_endpoint(EndpointConfig(
+    base_url="https://opencode.ai/inference/anthropic",
+    api_key="sk-payg",
+    disable_prompt_caching=True,
+  ))
+  assert a._build_env()["DISABLE_PROMPT_CACHING"] == "1"
+
+
 def test_steer_declines_empty_text() -> None:
   import asyncio
   a = _agent()
