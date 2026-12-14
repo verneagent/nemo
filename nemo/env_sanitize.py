@@ -17,6 +17,17 @@ small/haiku tier, so they asked the omlx endpoint for a model it does not
 serve — ``Model 'deepseek-v4.1-flash' not found`` surfaced to the user as
 "There's an issue with the selected model (deepseek-v4.1-flash)".
 
+The parent's cached-state switches ride along too. ``DISABLE_PROMPT_CACHING``
+is not prefixed with ``ANTHROPIC_``/``CLAUDE_CODE_``, so it slipped past the
+first version of this scrub: a parent chat on a gateway that opts out of
+``cache_control`` (opencode.ai/zen/go) exported it for its own Claude CLI, and
+every daemon started from that Bash tool inherited it. Claude Code's caching
+gate (``nq()`` in the 2.1.322 bundle) reads it for ALL models, so the local
+Qwen chat stopped attaching ``cache_control``; oMLX then reported the legacy
+usage shape (input = whole prompt, ``cache_read`` = 0) and every card showed
+``cr 0`` even though the server's prefix cache kept hitting
+(2026-12-13, oc_623b670aac618d155b0c76a1da8f74d7).
+
 Genuine shell exports must keep working (see
 ``test_claude_shell_env_passthrough_overlay``), so scrubbing is conditional:
 ``CLAUDE_CODE_ENTRYPOINT`` is set by the Claude CLI and inherited by every
@@ -32,12 +43,15 @@ import logging
 log = logging.getLogger(__name__)
 
 SESSION_MARKER = "CLAUDE_CODE_ENTRYPOINT"
-_SESSION_ENV_PREFIXES = ("ANTHROPIC_", "CLAUDE_CODE_")
+# Prefixes are matched, so "DISABLE_PROMPT_CACHING" covers the per-tier
+# variants Claude Code also honours (_HAIKU/_SONNET/_OPUS/_FABLE/_MYTHOS).
+_SESSION_ENV_PREFIXES = (
+  "ANTHROPIC_", "CLAUDE_CODE_", "DISABLE_PROMPT_CACHING")
 
 
 def scrub_inherited_session_env(environ: MutableMapping[str, str]) -> list[str]:
-  """Remove ``ANTHROPIC_*`` / ``CLAUDE_CODE_*`` inherited from a parent
-  Claude session.
+  """Remove model-routing and caching env inherited from a parent Claude
+  session (``ANTHROPIC_*`` / ``CLAUDE_CODE_*`` / ``DISABLE_PROMPT_CACHING*``).
 
   Returns the removed key names (empty when the process was not started
   from inside a Claude session), so callers and tests can see what

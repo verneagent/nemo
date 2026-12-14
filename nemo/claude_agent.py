@@ -1879,6 +1879,19 @@ class ClaudeCodingAgent(CodingAgent):
       # with the flag on (opencode.ai, 2026-11-17: 16.6k tokens cached either
       # way), so this exists only for an endpoint that 400s on the blocks.
       env["DISABLE_PROMPT_CACHING"] = "1"
+    else:
+      # The SDK builds the CLI's env as {**os.environ, **options.env}, so a
+      # DISABLE_PROMPT_CACHING* left in the daemon's environment wins unless
+      # this dict overrides it. That happens when the daemon is started from
+      # inside another chat whose endpoint opts out (env_sanitize scrubs that
+      # path) or from a stale shell export. Claude Code treats any non-empty
+      # value as off, so an empty string re-enables caching for THIS endpoint
+      # without touching the daemon env (2026-12-13: the local Qwen chat
+      # reported cr 0 on every card for exactly this reason).
+      env["DISABLE_PROMPT_CACHING"] = ""
+      for key in list(os.environ):
+        if key.startswith("DISABLE_PROMPT_CACHING_"):
+          env[key] = ""
 
     # When pointing at a third-party Anthropic-compatible endpoint, the
     # remote almost certainly does not understand the canonical Claude
