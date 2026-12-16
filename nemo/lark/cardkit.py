@@ -40,7 +40,7 @@ import uuid as uuidlib
 from collections.abc import Callable
 from typing import NoReturn
 
-from ..cards import STATUS_ELEMENT_ID, TIMELINE_ELEMENT_ID
+from ..cards import COMPACT_ELEMENT_ID, STATUS_ELEMENT_ID, TIMELINE_ELEMENT_ID
 from ..http_retry import is_transient
 from ..types import JsonObject
 from . import api
@@ -289,12 +289,14 @@ def plan_entity_update(stored: JsonObject, incoming: JsonObject) -> JsonObject:
   Returns one of:
 
   - ``{"kind": "none"}`` — identical renders; zero ops, zero sequences.
-  - ``{"kind": "elements", "status": str | None, "append": list | None}``
-    — at least one element-level op. ``status`` (when not None) is the new
-    content for the ``status`` markdown element (one PATCH); ``append``
-    (when not None) are the timeline children to APPEND (one POST). The
-    timeline is append-only by construction (cards.py entity builders), so
-    a positional prefix match is exact — no fuzzy diffing.
+  - ``{"kind": "elements", "status": str | None, "compact": str | None,
+    "append": list | None}`` — at least one element-level op. ``status``
+    (when not None) is the new content for the ``status`` markdown element
+    (one PATCH); ``compact`` (when not None) is the new content for the
+    ``compact`` markdown element after the Thinking panel (one PATCH);
+    ``append`` (when not None) are the timeline children to APPEND (one
+    POST). The timeline is append-only by construction (cards.py entity
+    builders), so a positional prefix match is exact — no fuzzy diffing.
   - ``{"kind": "whole", "card": incoming}`` — any structural change
     (header threshold, answered/pending questions, stop button, a rewritten
     or reordered timeline, …). A whole PUT is always safe, so the
@@ -320,9 +322,13 @@ def plan_entity_update(stored: JsonObject, incoming: JsonObject) -> JsonObject:
 
   def split(
       elements: list[JsonObject],
-  ) -> tuple[JsonObject | None, JsonObject | None, list[JsonObject]]:
+  ) -> tuple[
+      JsonObject | None, JsonObject | None, JsonObject | None,
+      list[JsonObject],
+  ]:
     status: JsonObject | None = None
     timeline: JsonObject | None = None
+    compact: JsonObject | None = None
     others: list[JsonObject] = []
     for el in elements:
       element_id = el.get("element_id")
@@ -330,33 +336,58 @@ def plan_entity_update(stored: JsonObject, incoming: JsonObject) -> JsonObject:
         status = el
       elif element_id == TIMELINE_ELEMENT_ID:
         timeline = el
+      elif element_id == COMPACT_ELEMENT_ID:
+        compact = el
       else:
         others.append(el)
-    return status, timeline, others
+    return status, timeline, compact, others
 
-  s_status, s_timeline, s_others = split(stored_elements)
-  i_status, i_timeline, i_others = split(incoming_elements)
+  s_status, s_timeline, s_compact, s_others = split(stored_elements)
+  i_status, i_timeline, i_compact, i_others = split(incoming_elements)
   if (s_status is None or i_status is None
       or s_timeline is None or i_timeline is None
+      or s_compact is None or i_compact is None
       or s_others != i_others):
     return whole
 
-  plan: JsonObject = {"kind": "elements", "status": None, "append": None}
+  plan: JsonObject = {
+      "kind": "elements", "status": None, "compact": None, "append": None}
   changed = False
+
+  def _content_patch(
+      stored_el: JsonObject, incoming_el: JsonObject,
+  ) -> tuple[bool, str]:
+    """(needs_whole, new_content) for a content-only element change."""
+    if stored_el == incoming_el:
+      return False, ""
+    if (_attributes_without(stored_el, "content")
+        != _attributes_without(incoming_el, "content")):
+      return True, ""
+    new_content = incoming_el.get("content")
+    if not isinstance(new_content, str):
+      return True, ""
+    return False, new_content
 
   # Status: patchable only when EVERYTHING but the content is unchanged.
   # A content-only PATCH is the expressible subset by design (a PATCH
   # cannot change the element's tag at all — 300312); anything else about
   # the element goes through the whole PUT. The builders only ever vary
   # the content today, so this guards future shapes.
+  needs_whole, status_content = _content_patch(s_status, i_status)
+  if needs_whole:
+    return whole
   if s_status != i_status:
-    if (_attributes_without(s_status, "content")
-        != _attributes_without(i_status, "content")):
-      return whole
-    new_content = i_status.get("content")
-    if not isinstance(new_content, str):
-      return whole
-    plan["status"] = new_content
+    plan["status"] = status_content
+    changed = True
+
+  # Compact: same content-only PATCH rule. Its own element so a compaction
+  # notice change does not touch the Thinking panel (a whole PUT would
+  # collapse it).
+  needs_whole, compact_content = _content_patch(s_compact, i_compact)
+  if needs_whole:
+    return whole
+  if s_compact != i_compact:
+    plan["compact"] = compact_content
     changed = True
 
   # Timeline: append-only. The stored children must be a positional prefix

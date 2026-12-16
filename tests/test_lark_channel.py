@@ -1266,12 +1266,14 @@ def _work_card(
   *,
   status_notice: str = "",
   current_tool: str = "",
+  compact_notice: str = "",
   steps: list[ThinkingStep] | None = None,
 ) -> dict:
   return build_entity_working_card(
     steps=steps or [],
     current_tool=current_tool,
     status_notice=status_notice,
+    compact_notice=compact_notice,
   )
 
 
@@ -1580,6 +1582,30 @@ def test_update_turn_card_patches_only_the_status_element():
   entity.add_elements.assert_not_called()
   entity.update_whole.assert_not_called()
   assert ch._cardkit_entities["om_e1"][1] == incoming
+
+
+def test_a_compact_notice_refresh_patches_the_compact_element_only():
+  """A mid-turn compaction notice change costs ONE content PATCH of the
+  ``compact`` element (which renders after the Thinking panel) — never a
+  whole PUT, which would collapse an open Thinking panel."""
+  ch = _entity_channel()
+  card = _work_card(steps=[ThinkingStep("tool", "ls")])
+  ref, entity = _register_entity_card(ch, card)
+  entity.reset_mock()
+  incoming = _work_card(
+    steps=[ThinkingStep("tool", "ls")],
+    compact_notice="🗜 上下文自动压缩中…",
+  )
+  with _cardkit_ok():
+    result = asyncio.run(ch.update_turn_card(ref, incoming))
+  assert result == ref
+  entity.update_whole.assert_not_called()
+  entity.add_elements.assert_not_called()
+  entity.patch_element.assert_called_once()
+  element_id, payload = entity.patch_element.call_args[0]
+  assert element_id == "compact"
+  assert payload["content"] == (
+    "<font color='grey'>🗜 上下文自动压缩中…</font>")
 
 
 def test_a_step_arriving_mid_stream_never_rebuilds_the_card():

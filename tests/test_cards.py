@@ -16,10 +16,11 @@ from nemo.cards import (
   _usage_text,
   _collapsible_thinking, _render_tool_lines,
   build_entity_working_card, build_stale_card,
-  entity_status_content, entity_answer_content,
+  entity_status_content, entity_compact_content, entity_answer_content,
   thinking_preview,
   entity_step_element, entity_step_id, entity_timeline_children,
   ANSWER_ELEMENT_ID, STATUS_ELEMENT_ID, TIMELINE_ELEMENT_ID,
+  COMPACT_ELEMENT_ID,
   LARK_CARD_BYTE_LIMIT, TIMELINE_CHAR_BUDGET, MAX_CHARTS_PER_CARD,
   MAX_CARD_ELEMENTS,
   card_content_bytes, is_card_oversized, timeline_overflows,
@@ -505,11 +506,10 @@ def test_working_card_no_rate_limit_notice_by_default():
   assert "Rate limit" not in elements[0]["content"]
 
 
-def test_working_card_renders_compact_notice_above_thinking():
-  """Compact-notice banner sits at the top of the working card body —
-  ABOVE the collapsible thinking panel — so a 10–60s silent compaction
-  is explained as it happens instead of buried in the thinking timeline
-  the user has to expand to see.
+def test_working_card_renders_compact_notice_after_thinking():
+  """Compact-notice banner sits AFTER the collapsible thinking panel
+  (outside it), so the compaction info text reads below thinking while
+  still visible without expanding the panel.
 
   Regression: pre-refactor compaction surfaced as a ThinkingStep
   ("compact", "🗜 上下文压缩中…") that got grouped into the
@@ -525,14 +525,17 @@ def test_working_card_renders_compact_notice_above_thinking():
     chat_id="oc_x",
   )
   elements = card["body"]["elements"]
-  # First element is the grey compact-notice banner (outside the
-  # collapsible thinking panel).
-  assert elements[0]["tag"] == "markdown"
-  assert "压缩中" in elements[0]["content"]
-  assert "<font color='grey'>" in elements[0]["content"]
-  # No element after the banner should be a collapsible_panel that
-  # contains a "压缩" step — the notice must NOT be duplicated inside
-  # the thinking timeline.
+  indices = [
+    i for i, el in enumerate(elements)
+    if el.get("tag") == "markdown" and "压缩中" in el.get("content", "")
+  ]
+  assert len(indices) == 1
+  banner_idx = indices[0]
+  assert "<font color='grey'>" in elements[banner_idx]["content"]
+  panel_idx = next(i for i, el in enumerate(elements)
+                   if el.get("tag") == "collapsible_panel")
+  assert banner_idx > panel_idx, "compact notice must sit after thinking"
+  # The notice must NOT be duplicated inside the thinking timeline.
   for el in elements:
     if el.get("tag") == "collapsible_panel":
       assert "压缩" not in repr(el), (
@@ -541,11 +544,11 @@ def test_working_card_renders_compact_notice_above_thinking():
 
 
 def test_working_card_renders_both_notices_distinct_colors():
-  """Rate-limit (orange) and compact (grey) can coexist as two banners
-  at the top of the working card. They share the same slot but stack
-  in declaration order so the user sees both."""
+  """Rate-limit (orange) stays at the top while compact (grey) sits
+  after the Thinking panel — distinct colours, distinct slots."""
   card = build_turn_card(
     "working",
+    steps=[ThinkingStep("tool", "Read: a.py")],
     current_tool="Read: a.py",
     rate_limit_notice="⛔ Rate limit hit",
     compact_notice="🗜 上下文压缩中…",
@@ -556,9 +559,13 @@ def test_working_card_renders_both_notices_distinct_colors():
   assert elements[0]["tag"] == "markdown"
   assert "Rate limit" in elements[0]["content"]
   assert "<font color='orange'>" in elements[0]["content"]
-  assert elements[1]["tag"] == "markdown"
-  assert "压缩中" in elements[1]["content"]
-  assert "<font color='grey'>" in elements[1]["content"]
+  compact_idx = next(
+    i for i, el in enumerate(elements)
+    if "压缩中" in el.get("content", ""))
+  panel_idx = next(i for i, el in enumerate(elements)
+                   if el.get("tag") == "collapsible_panel")
+  assert compact_idx > panel_idx
+  assert "<font color='grey'>" in elements[compact_idx]["content"]
 
 
 def test_working_card_no_compact_notice_by_default():
@@ -705,12 +712,17 @@ def test_done_card_preserves_compact_notice():
   card = build_turn_card(
     "done",
     body="Done.",
+    steps=[ThinkingStep("tool", "Read: a.py")],
     compact_notice="🗜 Context compacted: 12k → 4k tokens",
   )
   elements = card["body"]["elements"]
-  assert elements[0]["tag"] == "markdown"
-  assert "Context compacted" in elements[0]["content"]
-  assert elements[1]["content"] == "Done."
+  # Body, thinking panel, then the compact info line, then the footer note.
+  assert elements[0]["content"] == "Done."
+  assert elements[1]["tag"] == "collapsible_panel"
+  assert elements[2]["tag"] == "markdown"
+  assert "Context compacted" in elements[2]["content"]
+  assert elements[3]["tag"] == "markdown"
+  assert elements[3] == elements[-1]
 
 
 # ---------------------------------------------------------------------------
@@ -2842,12 +2854,17 @@ def test_container_ends_at_the_first_bare_fence_when_nothing_was_opened():
 def test_entity_status_content_joins_banners_in_legacy_order():
   content = entity_status_content(
     status_notice="reading", rate_limit_notice="slow",
-    compact_notice="compacting", current_tool="Bash")
+    current_tool="Bash")
   assert content == (
     "<font color='blue'>reading</font>  \n"
     "<font color='orange'>slow</font>  \n"
-    "<font color='grey'>compacting</font>  \n"
     "`Bash`")
+
+
+def test_entity_compact_content_is_a_grey_line_or_blank_placeholder():
+  assert entity_compact_content("compacting") == (
+    "<font color='grey'>compacting</font>")
+  assert entity_compact_content("") == " "
 
 
 def test_entity_status_content_blank_placeholder_when_all_empty():
@@ -3009,16 +3026,43 @@ def test_build_entity_working_card_structure():
   assert "header" not in card
   elements = card["body"]["elements"]
   # The answer element comes FIRST so ``⏱ 12s  <answer>`` sits above the
-  # current-tool line (the status element).
+  # current-tool line (the status element). The compact element sits AFTER
+  # the Thinking panel and before the stop button.
   assert [el.get("element_id") or el["tag"] for el in elements] == [
-    ANSWER_ELEMENT_ID, STATUS_ELEMENT_ID, TIMELINE_ELEMENT_ID, "column_set"]
+    ANSWER_ELEMENT_ID, STATUS_ELEMENT_ID, TIMELINE_ELEMENT_ID,
+    COMPACT_ELEMENT_ID, "column_set"]
   # Stage B/C target: blank placeholder until the live stream / clock writes.
   assert elements[0]["content"] == " "
   assert elements[1]["content"] == "`Bash`"
   # Empty steps → an empty timeline (verified acceptable at create, spike3).
   assert elements[2]["elements"] == []
   assert elements[2]["header"]["title"]["content"] == "Thinking"
+  # No compaction → the blank placeholder (Lark rejects empty markdown).
+  assert elements[3]["content"] == " "
   assert card["config"]["update_multi"] is True
+
+
+def test_entity_working_card_puts_the_compact_notice_after_thinking():
+  """The context-compaction info text renders BELOW the Thinking panel —
+  its own element after the timeline, never inside status (above thinking)."""
+  card = build_entity_working_card(
+    steps=[ThinkingStep(kind="tool", content="Bash: ls")],
+    current_tool="Bash",
+    compact_notice="🗜 上下文自动压缩中…",
+    chat_id="oc_1",
+  )
+  elements = card["body"]["elements"]
+  ids = [el.get("element_id") or el["tag"] for el in elements]
+  compact_idx = ids.index(COMPACT_ELEMENT_ID)
+  timeline_idx = ids.index(TIMELINE_ELEMENT_ID)
+  status_idx = ids.index(STATUS_ELEMENT_ID)
+  assert compact_idx > timeline_idx > status_idx
+  assert elements[compact_idx]["content"] == (
+    "<font color='grey'>🗜 上下文自动压缩中…</font>")
+  # The notice is not duplicated in the status element (above thinking).
+  assert "压缩" not in elements[status_idx]["content"]
+  # Nor inside the Thinking panel's children.
+  assert "压缩" not in repr(elements[timeline_idx])
 
 
 def test_build_entity_working_card_carries_steps_and_questions():

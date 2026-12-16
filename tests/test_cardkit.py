@@ -363,6 +363,35 @@ def test_plan_status_change_is_a_content_patch():
   assert plan["append"] is None
 
 
+def test_plan_compact_notice_change_is_a_content_patch():
+  """A mid-turn compaction notice change must be a content PATCH of the
+  post-thinking ``compact`` element — never a whole PUT, which would collapse
+  the user's open Thinking panel."""
+  stored = _working()
+  incoming = _working(compact_notice="🗜 上下文自动压缩中…")
+  plan = plan_entity_update(stored, incoming)
+  assert plan["kind"] == "elements"
+  assert plan["compact"] == (
+    "<font color='grey'>🗜 上下文自动压缩中…</font>")
+  assert plan["status"] is None
+  assert plan["append"] is None
+  # started → finished summary is another content-only patch.
+  finished = _working(compact_notice="🗜 上下文已压缩（1,000 → 200 tokens）")
+  next_plan = plan_entity_update(incoming, finished)
+  assert next_plan["kind"] == "elements"
+  assert next_plan["compact"] == (
+    "<font color='grey'>🗜 上下文已压缩（1,000 → 200 tokens）</font>")
+
+
+def test_plan_compact_attribute_change_is_a_whole_put():
+  stored = _working()
+  incoming = _working(compact_notice="compacting")
+  for el in incoming["body"]["elements"]:
+    if el.get("element_id") == "compact":
+      el["text_size"] = "notation"
+  assert plan_entity_update(stored, incoming)["kind"] == "whole"
+
+
 def test_plan_timeline_growth_is_an_append():
   steps = [ThinkingStep("tool", "ls"), ThinkingStep("answer", "done")]
   stored = _working(steps[:1])

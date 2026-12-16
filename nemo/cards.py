@@ -1907,8 +1907,8 @@ def _working_elements(
     # Live "what's happening right now" hint, shown above the timeline so
     # an otherwise-silent stretch (e.g. a recall turn reading a transcript
     # before first-token) doesn't look like the daemon has stalled. Blue
-    # reads as in-progress info, distinct from rate-limit's orange warning
-    # and compact's grey. Callers clear it once real progress streams.
+    # reads as in-progress info, distinct from rate-limit's orange warning.
+    # Callers clear it once real progress streams.
     elements.append({
       "tag": "markdown",
       "content": f"<font color='blue'>{status_notice}</font>",
@@ -1917,14 +1917,6 @@ def _working_elements(
     elements.append({
       "tag": "markdown",
       "content": f"<font color='orange'>{rate_limit_notice}</font>",
-    })
-  if compact_notice:
-    # Same banner slot as rate_limit, different colour so they're
-    # distinguishable when both fire in the same turn. Grey reads as
-    # "informational status" vs rate-limit's orange "watch out".
-    elements.append({
-      "tag": "markdown",
-      "content": f"<font color='grey'>{compact_notice}</font>",
     })
   # Answered questions sit just below status banners and above the
   # current-tool / thinking sections so the user keeps seeing what they
@@ -1937,6 +1929,13 @@ def _working_elements(
     elements.append({"tag": "markdown", "content": f"`{current_tool}`"})
   if steps:
     elements.append(_collapsible_thinking(steps, expanded=thinking_expanded))
+  if compact_notice:
+    # After the Thinking panel: the compaction info text sits below
+    # thinking. Grey reads as informational status.
+    elements.append({
+      "tag": "markdown",
+      "content": f"<font color='grey'>{compact_notice}</font>",
+    })
   if include_stop_button:
     elements.append(_stop_button(chat_id, stop_action))
   return elements
@@ -1971,6 +1970,11 @@ def _working_elements(
 
 STATUS_ELEMENT_ID = "status"
 TIMELINE_ELEMENT_ID = "timeline"
+#: The grey context-compaction status line. Its own element AFTER the
+#: Thinking panel (the user asked for the compaction info text to sit below
+#: thinking), addressable so a mid-turn compact notice change is one content
+#: PATCH and never a whole PUT that would collapse the open panel.
+COMPACT_ELEMENT_ID = "compact"
 #: The answer body. Empty (" " blank placeholder) while working; Stage B
 #: streams the final text into it. A whole PUT (Done) replaces the card, so
 #: the element only lives on the working-phase render.
@@ -1986,7 +1990,6 @@ def entity_status_content(
   *,
   status_notice: str = "",
   rate_limit_notice: str = "",
-  compact_notice: str = "",
   current_tool: str = "",
 ) -> str:
   """The consolidated status block: banners + current tool in one element.
@@ -1995,8 +1998,12 @@ def entity_status_content(
   element; the entity card consolidates them because the element's content
   is the unit of patch — N banners would cost N ops per refresh, this
   costs one. Lines join with "  \\n" (Lark markdown hard break) in the
-  legacy order: blue status, orange rate-limit, grey compact, then the
-  backticked current tool.
+  legacy order: blue status, orange rate-limit, then the backticked current
+  tool.
+
+  The grey context-compaction notice is deliberately NOT here — it has its
+  own element AFTER the Thinking panel (``entity_compact_content`` /
+  ``COMPACT_ELEMENT_ID``), so the info text sits below thinking.
 
   The grey elapsed time is deliberately NOT here — it lives on the answer
   line instead (``entity_answer_content``), so the card reads
@@ -2012,13 +2019,24 @@ def entity_status_content(
     lines.append(f"<font color='blue'>{status_notice}</font>")
   if rate_limit_notice:
     lines.append(f"<font color='orange'>{rate_limit_notice}</font>")
-  if compact_notice:
-    lines.append(f"<font color='grey'>{compact_notice}</font>")
   if current_tool:
     lines.append(f"`{current_tool}`")
   if not lines:
     return " "
   return "  \n".join(lines)
+
+
+def entity_compact_content(compact_notice: str = "") -> str:
+  """The compaction status element: a grey one-liner, or the blank placeholder.
+
+  Lives in its own element after the Thinking panel: the notice changes
+  twice per compaction (started → finished summary), and an element PATCH
+  is the only update that does not rebuild the card (a whole PUT resets
+  the Thinking panel's client-local open state).
+  """
+  if not compact_notice:
+    return " "
+  return f"<font color='grey'>{compact_notice}</font>"
 
 
 #: A markdown line may not start with these once an inline time prefix is
@@ -2227,7 +2245,6 @@ def build_entity_working_card(
     "content": entity_status_content(
       status_notice=status_notice,
       rate_limit_notice=rate_limit_notice,
-      compact_notice=compact_notice,
       current_tool=current_tool,
     ),
   }]
@@ -2249,6 +2266,15 @@ def build_entity_working_card(
     "header": {"title": {"tag": "plain_text", "content": "Thinking"}},
     "vertical_spacing": "4px",
     "elements": entity_timeline_children(steps),
+  })
+  elements.append({
+    # The grey compaction status line sits AFTER the Thinking panel (the
+    # user asked for the info text below thinking). Its own addressable
+    # element, not part of status: a started/finished notice change is a
+    # content PATCH, never a whole PUT that collapses an open panel.
+    "tag": "markdown",
+    "element_id": COMPACT_ELEMENT_ID,
+    "content": entity_compact_content(compact_notice),
   })
   elements.append(_stop_button(chat_id, stop_action))
   return {
@@ -2357,10 +2383,10 @@ def build_turn_card(
     progress streams so it doesn't linger as stale.
   rate_limit_notice: short banner shown above the working state to flag
     upstream rate-limit pressure (only rendered in working/stopping/stopped).
-  compact_notice: short banner explaining a context-compaction pause —
-    rendered in the same banner slot as rate_limit_notice. Lives outside
-    the collapsible thinking panel so a 10–60s silent compaction doesn't
-    look like the daemon has stalled.
+  compact_notice: the grey context-compaction info line — rendered AFTER
+    the Thinking panel (its own addressable element on the entity working
+    card) so the info text sits below thinking, while still visible without
+    expanding the panel.
   answered_questions: previously-answered AskUserQuestion entries, shown
     as a compact ``❓ <header> → ✅ <answer>`` block near the top of the
     card in every phase. Persists through working/done so the user can
@@ -2450,11 +2476,6 @@ def build_turn_card(
     }
 
   elif phase == "done":
-    if compact_notice:
-      elements.append({
-        "tag": "markdown",
-        "content": f"<font color='grey'>{compact_notice}</font>",
-      })
     # Answered questions sit above the model's final response so the
     # decisions the user made stay visible in the terminal card.
     if answered_questions:
@@ -2472,6 +2493,12 @@ def build_turn_card(
     # Thinking timeline
     if steps:
       elements.append(_collapsible_thinking(steps))
+    # Compaction info line sits AFTER the Thinking panel (before the footer).
+    if compact_notice:
+      elements.append({
+        "tag": "markdown",
+        "content": f"<font color='grey'>{compact_notice}</font>",
+      })
     # Note: duration + tokens + session
     note_parts = [_elapsed_text(elapsed)]
     if usage:

@@ -4332,12 +4332,17 @@ def test_done_card_fallback_preserves_compact_notice():
   result = _run_fallback(
     channel,
     compact_notice="Context compacted: 12k -> 4k tokens",
+    thinking=[cards.ThinkingStep("tool", "Read: a.py")],
   )
   assert result.message_id == "om_card1"
   _, card = channel.calls[0]
   elements = card["body"]["elements"]
-  assert "Context compacted" in elements[0]["content"]
-  assert elements[1]["content"] == "answer body"
+  assert elements[0]["content"] == "answer body"
+  # Body, then Thinking panel, then the compact info line, then the footer.
+  assert elements[1]["tag"] == "collapsible_panel"
+  assert "Context compacted" in elements[2]["content"]
+  assert elements[2]["tag"] == "markdown"
+  assert elements[-1] is elements[3]
 
 
 def test_done_card_transport_error_recovers_via_preview_retry():
@@ -5205,11 +5210,11 @@ def test_compact_events_set_banner_not_thinking_steps(tmp_path):
   ``ThinkingStep("compact", …)`` and got grouped into the collapsible
   thinking panel — so a 10–60s silent compaction was invisible until
   the user expanded thinking. After: the latest compact message lives
-  in a banner above the thinking panel (same slot as rate-limit) and
-  ``_turn_steps`` carries no "compact" entries.
+  in its own element AFTER the thinking panel and ``_turn_steps``
+  carries no "compact" entries.
 
   Oracle: every update_card payload emitted during the turn must
-  contain the compact-notice banner (grey markdown above the
+  contain the compact-notice banner (grey markdown after the
   collapsible) and no ThinkingStep with the compact glyph inside the
   thinking panel.
   """
@@ -5282,7 +5287,8 @@ def test_compact_events_set_banner_not_thinking_steps(tmp_path):
   # post-fact summary that mentions tokens or duration. The very last
   # working-phase update should carry the summary banner.
   # The working card is the entity card: it carries no header, and its
-  # banner slot is the consolidated STATUS element.
+  # compaction info line is its own `compact` element AFTER the Thinking
+  # panel (never inside the status element above it).
   working_updates = [
     c for c in update_card_payloads
     if any(el.get("element_id") == "status"
@@ -5291,9 +5297,20 @@ def test_compact_events_set_banner_not_thinking_steps(tmp_path):
   assert working_updates, "no working-phase card updates"
   banners_seen = []
   for card in working_updates:
-    for el in card["body"]["elements"]:
-      if (el.get("element_id") == "status"
+    elements = card["body"]["elements"]
+    timeline_idx = next(
+      i for i, el in enumerate(elements)
+      if el.get("element_id") == "timeline")
+    for i, el in enumerate(elements):
+      if el.get("element_id") == "status":
+        assert "🗜" not in el.get("content", ""), (
+          "compact notice leaked back into the status element above thinking"
+        )
+      if (el.get("element_id") == "compact"
           and "<font color='grey'>" in el.get("content", "")):
+        assert i > timeline_idx, (
+          "compact notice must sit after the Thinking panel"
+        )
         banners_seen.append(el["content"])
   assert banners_seen, (
     f"no grey compact-notice banner in any of {len(working_updates)} "

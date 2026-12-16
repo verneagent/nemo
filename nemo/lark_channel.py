@@ -16,6 +16,7 @@ log = logging.getLogger(__name__)
 from . import preflight
 from .cards import (
   ANSWER_ELEMENT_ID,
+  COMPACT_ELEMENT_ID,
   STATUS_ELEMENT_ID,
   TIMELINE_ELEMENT_ID,
   build_stale_card,
@@ -1014,9 +1015,11 @@ class LarkChannel(Channel):
         self._register_cardkit_entity(ref.message_id, entity, card)
         if log.isEnabledFor(logging.DEBUG):
           log.debug(
-            "cardkit update applied (message=%s kind=%s status=%s append=%d)",
+            "cardkit update applied (message=%s kind=%s status=%s compact=%s "
+            "append=%d)",
             ref.message_id, plan.get("kind"),
             "yes" if plan.get("status") is not None else "no",
+            "yes" if plan.get("compact") is not None else "no",
             len(plan.get("append") or []))
         return ref
       if self._is_edge_403(err):
@@ -1384,7 +1387,7 @@ class LarkChannel(Channel):
   def _cardkit_run_ops(self, entity: CardEntity, plan: JsonObject) -> None:
     """Execute a plan's ops (synchronous — the CardKit API is urllib-based).
 
-    Op order: status patch first, timeline append second. Re-running a plan
+    Op order: status patch, compact patch, timeline append. Re-running a plan
     is safe: an op is only re-run after a failure that means it was NOT
     applied (auth/edge rejections happen before the write; a lost response
     is retried with the same uuid inside ``CardEntity``), so an append is
@@ -1404,6 +1407,11 @@ class LarkChannel(Channel):
       if not isinstance(status, str):
         raise TypeError(f"plan status is not a string: {type(status)}")
       entity.patch_element(STATUS_ELEMENT_ID, {"content": status})
+    compact = plan.get("compact")
+    if compact is not None:
+      if not isinstance(compact, str):
+        raise TypeError(f"plan compact is not a string: {type(compact)}")
+      entity.patch_element(COMPACT_ELEMENT_ID, {"content": compact})
     append = plan.get("append")
     if append:
       if not isinstance(append, list):
