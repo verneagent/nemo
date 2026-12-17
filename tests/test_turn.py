@@ -1933,6 +1933,79 @@ def test_compact_boundary_with_partial_metadata():
   assert notices[0].duration_ms == 0
 
 
+def test_a_successful_manual_compact_without_assistant_text_completes():
+  """The CLI's native /compact turn emits status/compact_boundary frames and
+  a Result with NO AssistantMessage text. It is a finished turn, not the
+  empty-response placeholder."""
+  @dataclass
+  class SystemMessage:
+    subtype: str
+    data: dict
+
+  @dataclass
+  class UserMessage:
+    content: str
+
+  messages = [
+    SystemMessage(subtype="status", data={
+      "type": "system", "subtype": "status", "status": "compacting",
+    }),
+    SystemMessage(subtype="status", data={
+      "type": "system", "subtype": "status", "status": None,
+      "compact_result": "success",
+    }),
+    SystemMessage(subtype="compact_boundary", data={
+      "type": "system", "subtype": "compact_boundary",
+      "compact_metadata": {
+        "trigger": "manual", "pre_tokens": 111_000,
+        "post_tokens": 4_000, "duration_ms": 1_234,
+      },
+    }),
+    UserMessage(content="<local-command-stdout>Compacted </local-command-stdout>"),
+    FakeResultMessage(result="", usage={"input_tokens": 0, "output_tokens": 0}),
+  ]
+  events: list = []
+  async def _run():
+    with mock.patch.dict("sys.modules", _sdk_modules()):
+      await run_turn(FakeClient(messages), "/compact", events.append)
+  asyncio.run(_run())
+
+  notices = [e for e in events if isinstance(e, CompactNoticeEvent)]
+  assert len(notices) == 1
+  assert notices[0].trigger == "manual"
+  assert notices[0].pre_tokens == 111_000
+  assert notices[0].post_tokens == 4_000
+  assert any(isinstance(e, DoneEvent) for e in events)
+
+
+def test_control_without_the_compaction_exemption_a_bare_compact_raises_empty():
+  """Permanent control: without treating a successful compaction as output,
+  the text-less /compact Result is mistaken for an empty model response."""
+  from nemo import claude_turn
+  from nemo.claude_turn import EmptyResponseError
+
+  @dataclass
+  class SystemMessage:
+    subtype: str
+    data: dict
+
+  messages = [
+    SystemMessage(subtype="compact_boundary", data={
+      "type": "system", "subtype": "compact_boundary",
+      "compact_metadata": {"trigger": "manual", "pre_tokens": 111_000},
+    }),
+    FakeResultMessage(result="", usage={"input_tokens": 0, "output_tokens": 0}),
+  ]
+
+  async def _run():
+    with mock.patch.dict("sys.modules", _sdk_modules()), mock.patch.object(
+        claude_turn, "_compacted_turn_is_content", return_value=False):
+      with pytest.raises(EmptyResponseError):
+        await run_turn(FakeClient(messages), "/compact", lambda _e: None)
+
+  asyncio.run(_run())
+
+
 def test_microcompact_boundary_is_suppressed():
   """SystemMessage(subtype="microcompact_boundary") should be silently
   dropped — the Claude CLI's UI also returns null for it. We still want

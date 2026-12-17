@@ -3911,6 +3911,16 @@ async def main_loop(
         await _clear_ack()
         continue
 
+      # An adapter-native slash command (/compact on the claude SDK agent)
+      # must reach the CLI verbatim as its own turn prompt — no parent-quote
+      # tail, shell context, pacing hint or restart notice prepended (any
+      # prefix would make the CLI treat it as prose instead of a local
+      # command).
+      _native_prompt = commands.native_prompt_command(
+        messages.strip_parent_quote(user_message), agent)
+      if _native_prompt is not None:
+        user_message = _native_prompt
+
       shell_shortcut = shell_command.parse_shell_shortcut(
         messages.strip_parent_quote(
           messages.strip_mentions_preserve_newlines(
@@ -4442,6 +4452,13 @@ async def main_loop(
           # Final response = last answer step (if any)
           answer_steps = [s for s in _turn_steps if s.kind == "answer"]
           final_text = answer_steps[-1].content if answer_steps else ""
+          # A bare `/compact` turn has no assistant text (the CLI reports
+          # success only through compact_boundary). Use the post-fact notice
+          # as the Done body and drop the separate info line so it is not
+          # shown twice.
+          if not final_text and _turn_compact_notice:
+            final_text = _turn_compact_notice
+            _turn_compact_notice = ""
           # A steer made this turn answer two questions. Keep the interrupted
           # answer in the body instead of letting the Done card show only the
           # last one (the other would be buried in the Thinking panel).
@@ -4540,25 +4557,32 @@ async def main_loop(
         except Exception as e:
           log.warning("Failed to send recall placeholder card: %s", e)
 
-      if _pending_shell_contexts:
-        log.info(
-          "Injecting %d shell context(s) into next turn",
-          len(_pending_shell_contexts),
-        )
-        shell_context = "\n\n".join(_pending_shell_contexts)
-        _pending_shell_contexts.clear()
-        user_message = shell_context + "\n\n[User message]\n" + user_message
-
-      if _pending_pacing_hint:
-        log.info("Prepending pacing hint after prior timeout")
-        prompt_for_agent = _PACING_HINT_PREFIX + user_message
-        _pending_pacing_hint = False
+      if _native_prompt is not None:
+        # Leave pending shell contexts / pacing hint / restart notice for the
+        # next ordinary turn — this prompt must stay the bare command line.
+        log.info("Delivering native slash command verbatim: %s",
+                 _native_prompt)
+        prompt_for_agent = _native_prompt
       else:
-        prompt_for_agent = user_message
-      if _pending_restart_notice:
-        log.info("Injecting the restart monitor notice into this turn")
-        prompt_for_agent = _pending_restart_notice + "\n\n" + prompt_for_agent
-        _pending_restart_notice = ""
+        if _pending_shell_contexts:
+          log.info(
+            "Injecting %d shell context(s) into next turn",
+            len(_pending_shell_contexts),
+          )
+          shell_context = "\n\n".join(_pending_shell_contexts)
+          _pending_shell_contexts.clear()
+          user_message = shell_context + "\n\n[User message]\n" + user_message
+
+        if _pending_pacing_hint:
+          log.info("Prepending pacing hint after prior timeout")
+          prompt_for_agent = _PACING_HINT_PREFIX + user_message
+          _pending_pacing_hint = False
+        else:
+          prompt_for_agent = user_message
+        if _pending_restart_notice:
+          log.info("Injecting the restart monitor notice into this turn")
+          prompt_for_agent = _pending_restart_notice + "\n\n" + prompt_for_agent
+          _pending_restart_notice = ""
       sdk_task = asyncio.create_task(
         coding_agent.run_turn(prompt_for_agent, _on_event)
       )
@@ -5039,6 +5063,13 @@ async def main_loop(
               if autoesc:
                 signal_detected = "autoesc"
                 return
+              continue
+            if commands.native_prompt_command(
+                messages.strip_parent_quote(stripped), agent) is not None:
+              # Native slash commands (claude /compact) must run as their own
+              # prompt turn — never be steered into the in-flight turn.
+              _pending_msgs.append(msg)
+              await _ack_pending(msg)
               continue
             shell_shortcut = shell_command.parse_shell_shortcut(
               messages.strip_parent_quote(

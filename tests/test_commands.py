@@ -1303,8 +1303,25 @@ def _ctx_agent(agent):
 def test_compact_forwards_only_for_claude_cli():
   handled, resp = try_dispatch("/compact", _ctx_agent("claude-cli"))
   assert handled and resp == "__forward__:/compact"
-  # other agents: handled, but a "not supported" message (not the sentinel)
+  # The SDK `claude` agent runs its CLI in-process and recognises /compact
+  # natively when it arrives verbatim as a prompt: the host must let it
+  # through (and the main loop supplies the exact command line).
   handled, resp = try_dispatch("/compact", _ctx_agent("claude"))
+  assert handled is False and resp is None
+  assert commands.native_prompt_command("/compact", "claude") == "/compact"
+  # Other agents have no native compaction: handled, static refusal message.
+  handled, resp = try_dispatch("/compact", _ctx_agent("codex"))
+  assert handled and resp is not None and "__forward__" not in resp
+  assert commands.native_prompt_command("/compact", "codex") is None
+
+
+def test_control_without_the_native_passthrough_claude_compact_is_refused():
+  """Permanent control: without the native-passthrough seam, `/compact` on
+  the SDK `claude` agent falls back to the old static refusal."""
+  with unittest.mock.patch.object(
+      commands, "_supports_native_prompt_command", return_value=False):
+    handled, resp = try_dispatch("/compact", _ctx_agent("claude"))
+    assert commands.native_prompt_command("/compact", "claude") is None
   assert handled and resp is not None and "__forward__" not in resp
 
 

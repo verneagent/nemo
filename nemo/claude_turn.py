@@ -868,6 +868,11 @@ async def _single_turn(
   thinking_after_answer = False
   transient_error_text: str = ""  # set if AssistantMessage body looked like API error
   non_retryable_error_text: str = ""
+  # A successful /compact turn is reported ONLY by SystemMessage frames
+  # (status compact_result=success and/or compact_boundary) — the CLI emits no
+  # AssistantMessage text for it. Track it so the empty-response guard below
+  # does not mistake a completed compaction for a broken empty turn.
+  compacted = False
   # Resumed-turn drain deadline (see RESUME_DRAIN_TIMEOUT note). Set when a
   # resumed turn's first ResultMessage is empty; cleared the moment any real
   # continuation message arrives; its expiry ends the turn so the
@@ -1082,6 +1087,7 @@ async def _single_turn(
       log.info("turn msg: SystemMessage[compact_boundary] trigger=%s pre=%s post=%s dur=%sms",
                meta.get("trigger"), meta.get("pre_tokens"),
                meta.get("post_tokens"), meta.get("duration_ms"))
+      compacted = True
       on_event(CompactNoticeEvent(
         trigger=str(meta.get("trigger") or ""),
         pre_tokens=int(meta.get("pre_tokens") or 0),
@@ -1090,6 +1096,21 @@ async def _single_turn(
       ))
       last_progress_at = _time.monotonic()
       continue
+    if sys_subtype == "status":
+      # The CLI's local /compact command also emits status frames:
+      # status="compacting" at the start and a frame with compact_result
+      # ("success" / "failed") + compact_error when it finishes. Use the
+      # success frame as a fallback in case a CLI build omits the
+      # compact_boundary frame.
+      data = getattr(message, "data", None) or {}
+      if isinstance(data, dict) and data.get("compact_result"):
+        result = str(data.get("compact_result"))
+        log.info("turn msg: SystemMessage[status] compact_result=%s err=%s",
+                 result, data.get("compact_error", ""))
+        if result == "success":
+          compacted = True
+        last_progress_at = _time.monotonic()
+        continue
     if sys_subtype == "microcompact_boundary":
       log.info("turn msg: SystemMessage[microcompact_boundary] (suppressed)")
       last_progress_at = _time.monotonic()
@@ -1422,7 +1443,8 @@ async def _single_turn(
   # Raise so the reconnect layer retries the same prompt once on the SAME
   # client, then the host surfaces an explicit empty-response error card.
   user_stopped = interrupted is not None and interrupted()
-  if saw_result and last_emitted == "":
+  if (saw_result and last_emitted == ""
+      and not _compacted_turn_is_content(compacted)):
     raise EmptyResponseError(
       "Model returned an empty response (no text, thinking, or tool use)")
 
@@ -1451,6 +1473,16 @@ async def _single_turn(
     last_thinking=last_thinking,
     thinking_after_answer=thinking_after_answer,
   )
+
+
+def _compacted_turn_is_content(compacted: bool) -> bool:
+  """Whether a successful compaction counts as turn output.
+
+  A manual /compact turn completes with a Result but NO AssistantMessage
+  text — the CLI reports success via its compact_boundary/system frames.
+  Treat that as a completed turn, not the empty-response placeholder.
+  """
+  return compacted
 
 
 def _should_arm_incomplete_drain(last_emitted: str) -> bool:

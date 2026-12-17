@@ -5332,6 +5332,189 @@ def test_compact_events_set_banner_not_thinking_steps(tmp_path):
         )
 
 
+def test_compact_for_the_claude_agent_reaches_the_cli_verbatim(tmp_path):
+  """`/compact` on the SDK `claude` agent is delivered as the exact bare
+  command prompt (parent-quote tail stripped) so the CLI's native slash
+  dispatcher handles it; the Done card uses the compact notice as its body."""
+  prompts: list[str] = []
+  cards: list[object] = []
+
+  class _CompactAgent(_FakeAgent):
+    async def run_turn(self, prompt, on_event):
+      prompts.append(prompt)
+      def _emit():
+        on_event(CompactStartedEvent(trigger="manual"))
+        on_event(CompactNoticeEvent(
+          trigger="manual", pre_tokens=120_000, post_tokens=4_000,
+          duration_ms=1_500,
+        ))
+        on_event(DoneEvent(cost=0.0, usage={"input_tokens": 1}))
+      await asyncio.to_thread(_emit)
+      return 0.0, {"input_tokens": 1}
+
+  class _CardChannel(_QueuedChannel):
+    def __init__(self):
+      super().__init__("oc_test", [
+        IncomingMessage(
+          event_type="im.message.receive_v1", chat_id="oc_test",
+          sender_id="ou_user", message_id="om_compact", msg_type="text",
+          text="/compact\n\n(The user is replying to this earlier message: hi)",
+          create_time="1",
+        ),
+        IncomingMessage(
+          event_type="im.message.receive_v1", chat_id="oc_test",
+          sender_id="ou_user", message_id="om_exit", msg_type="text",
+          text="/exit", create_time="2",
+        ),
+      ])
+
+    async def send_card(self, _chat_id, card):
+      cards.append(card)
+      return "om_card"
+
+    async def update_card(self, card_id, card):
+      cards.append(card)
+      return card_id
+
+  channel = _CardChannel()
+  result, send_response = _run_loop(channel, _CompactAgent(), tmp_path)
+
+  assert result == 0
+  assert prompts == ["/compact"]
+  send_response.assert_not_awaited()
+  blob = json.dumps(cards, ensure_ascii=False)
+  assert "上下文已手动压缩" in blob
+  assert "120,000 → 4,000 tokens" in blob
+
+
+def test_control_without_the_native_prompt_path_compact_is_refused(tmp_path):
+  """Permanent control: turning off the native-passthrough seam restores the
+  old static "only claude-cli" refusal and no turn runs."""
+  prompts: list[str] = []
+
+  class _Agent(_FakeAgent):
+    async def run_turn(self, prompt, on_event):
+      prompts.append(prompt)
+      return await super().run_turn(prompt, on_event)
+
+  channel = _QueuedChannel("oc_test", [
+    IncomingMessage(
+      event_type="im.message.receive_v1", chat_id="oc_test",
+      sender_id="ou_user", message_id="om_compact", msg_type="text",
+      text="/compact", create_time="1",
+    ),
+    IncomingMessage(
+      event_type="im.message.receive_v1", chat_id="oc_test",
+      sender_id="ou_user", message_id="om_exit", msg_type="text",
+      text="/exit", create_time="2",
+    ),
+  ])
+
+  with mock.patch.object(
+      nemo.commands, "_supports_native_prompt_command", return_value=False):
+    result, send_response = _run_loop(channel, _Agent(), tmp_path)
+
+  assert result == 0
+  assert prompts == []
+  sent = " ".join(str(c.args) for c in send_response.await_args_list)
+  assert "only available with" in sent
+
+
+def test_compact_during_a_turn_is_queued_not_steered(tmp_path):
+  """A `/compact` sent while a turn runs must wait for the next turn — never
+  be steered into the in-flight query as prose."""
+  prompts: list[str] = []
+  steered: list[str] = []
+  ack_seen = asyncio.Event()
+  turn2_done = asyncio.Event()
+
+  class _SteeringAgent(_FakeAgent):
+    def supports_steering(self):
+      return True
+
+    async def steer(self, text):
+      steered.append(text)
+      return True
+
+    async def run_turn(self, prompt, on_event):
+      prompts.append(prompt)
+      if len(prompts) == 1:
+        await asyncio.to_thread(lambda: on_event(
+          ProgressEvent(kind="tool", summary="Read", first=True)))
+        await ack_seen.wait()
+        await asyncio.to_thread(lambda: on_event(DoneEvent(
+          cost=0.0, usage={"input_tokens": 1})))
+      else:
+        await asyncio.to_thread(lambda: on_event(
+          CompactNoticeEvent(
+            trigger="manual", pre_tokens=50_000, post_tokens=2_000,
+            duration_ms=800)))
+        turn2_done.set()
+        await asyncio.to_thread(lambda: on_event(DoneEvent(
+          cost=0.0, usage={"input_tokens": 1})))
+      return 0.0, {"input_tokens": 1}
+
+  class _QueueChannel(_QueuedChannel):
+    def __init__(self):
+      super().__init__("oc_test", [
+        IncomingMessage(
+          event_type="im.message.receive_v1", chat_id="oc_test",
+          sender_id="ou_user", message_id="om_work", msg_type="text",
+          text="work on it", create_time="1",
+        ),
+        IncomingMessage(
+          event_type="im.message.receive_v1", chat_id="oc_test",
+          sender_id="ou_user", message_id="om_compact", msg_type="text",
+          text="/compact", create_time="2",
+        ),
+        IncomingMessage(
+          event_type="im.message.receive_v1", chat_id="oc_test",
+          sender_id="ou_user", message_id="om_exit", msg_type="text",
+          text="/exit", create_time="3",
+        ),
+      ])
+
+    def push_back(self, message):
+      self._messages.insert(0, message)
+
+    async def receive(self, timeout=300):
+      nxt = self._messages[0] if self._messages else None
+      if nxt is not None and nxt.text == "/compact":
+        await asyncio.sleep(0.05)
+      if nxt is not None and nxt.text == "/exit":
+        await turn2_done.wait()
+      return await super().receive(timeout)
+
+    async def add_reaction(self, message_id, emoji_type):
+      if message_id == "om_compact" and emoji_type == "OneSecond":
+        ack_seen.set()
+      return "r_" + emoji_type.lower()
+
+    async def send_card(self, _chat_id, _card):
+      return "om_card"
+
+    async def update_card(self, card_id, _card):
+      return card_id
+
+  channel = _QueueChannel()
+
+  with mock.patch("nemo.agent.load_credentials", return_value={
+    "app_id": "app_id", "app_secret": "app_secret",
+    "email": "user@example.com",
+  }), \
+       mock.patch("nemo.agent.Database", _FakeDB), \
+       mock.patch("nemo.agent.LarkChannel", return_value=channel), \
+       mock.patch("nemo.agent.build_coding_agent", return_value=_SteeringAgent()), \
+       mock.patch("nemo.group_config.load_config", return_value={}), \
+       mock.patch("nemo.config.load_relay_config", return_value=("", "")), \
+       mock.patch("signal.signal"):
+    result = asyncio.run(main_loop("oc_test", str(tmp_path), "claude-opus-4-6"))
+
+  assert result == 0
+  assert steered == []
+  assert prompts[:2] == ["work on it", "/compact"]
+
+
 def _burst_progress_updates(tmp_path, progress_events: int) -> list:
   """Run one turn emitting ``progress_events`` progress events back to back.
 

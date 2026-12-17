@@ -237,6 +237,30 @@ def _format_token_snapshot(ctx: AgentContext) -> str:
   return "\n".join(lines)
 
 
+# Slash commands an SDK adapter executes NATIVELY when the exact command line
+# arrives as a turn prompt. The claude SDK CLI recognises local slash commands
+# in its stream-json input pump (the same dispatcher the interactive CLI uses),
+# so /compact must reach it verbatim as its own turn instead of being answered
+# by the host or steered into a running turn.
+_NATIVE_PROMPT_COMMANDS: dict[str, frozenset[str]] = {
+  "claude": frozenset({"/compact"}),
+}
+
+
+def _supports_native_prompt_command(agent: str, command: str) -> bool:
+  """Whether ``agent`` executes ``command`` itself when it arrives as a prompt."""
+  return command in _NATIVE_PROMPT_COMMANDS.get(agent, frozenset())
+
+
+def native_prompt_command(text: str, agent: str) -> str | None:
+  """Return the canonical slash command line if ``text`` is an agent-native
+  command the host must deliver verbatim as a turn prompt, else ``None``."""
+  candidate = text.strip().lower()
+  if candidate and _supports_native_prompt_command(agent, candidate):
+    return candidate
+  return None
+
+
 # Each handler returns (handled: bool, response_text: str | None).
 # If handled=True the main loop skips SDK processing.
 # Special responses starting with __ are action codes handled by agent.py.
@@ -495,13 +519,19 @@ def try_dispatch(
       return True, "Usage is agent-specific under OpenCode. Run `opencode stats` locally for totals."
     return True, "Usage is agent-specific. Check the local CLI/account UI for totals."
 
-  # /compact — only the claude-cli agent can forward to the CLI's native
-  # context-compaction command; others have no equivalent host action.
+  # /compact — claude-cli forwards to the live TUI's native command; the SDK
+  # `claude` agent runs its CLI in-process and recognises /compact natively
+  # when it arrives verbatim as a prompt, so the host lets it through (see
+  # native_prompt_command and the main loop's exact-prompt path). Other agents
+  # have no equivalent host action.
   if t == "/compact":
     if ctx.agent == "claude-cli":
       return True, "__forward__:/compact"
-    return True, ("`/compact` is only available with the `claude-cli` agent "
-                  "(it forwards to the CLI's own context compaction).")
+    if _supports_native_prompt_command(ctx.agent, "/compact"):
+      return False, None
+    return True, ("`/compact` is only available with the `claude` and "
+                  "`claude-cli` agents (they use the Claude CLI's own context "
+                  "compaction).")
 
   # /tokens
   if t == "/tokens":
