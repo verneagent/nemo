@@ -144,8 +144,10 @@ CARD_RENDERING_HINT = (
   "a key number or status word — it is what makes a card readable at a "
   "glance, so reach for it for every result or exception. Never write "
   "<text_tag> or <span>: some clients do not know text_tag and print the "
-  "whole tag as literal text on the card. Never let a font tag span a "
-  "blank line.\n"
+  "whole tag as literal text on the card. Never wrap a <font> tag (or any "
+  "inline tag) in backticks or a code block: inside code Lark prints the "
+  "tag as literal text instead of styling it — the tag must sit bare in "
+  "prose. Never let a font tag span a blank line.\n"
   "Markdown tables need the | --- | separator row after the header; one "
   "markdown block renders at most 4 tables (we split the rest "
   "automatically)."
@@ -524,6 +526,23 @@ def _foreign_html_tags(text: str) -> list[str]:
     if name not in found:
       found.append(name)
   return found
+
+
+#: Inline tags a model writes deliberately. Inside an inline code span Lark
+#: prints them verbatim, so a span containing one is almost always a model
+#: that wrapped its own <font> in backticks (2026-12-17: a Done card showed
+#: `<font color='green'>1984 passed</font>` literally). The parser keeps such
+#: spans verbatim on purpose (a message documenting the syntax must keep its
+#: example), so this only WARNS in the log — the prompt line tells the model
+#: not to wrap tags in code in the first place.
+_STYLED_TAG_IN_CODE_RE = re.compile(
+  r"`[^`\n]*<\s*/?\s*(?:font|text_tag)\b[^`\n]*`", re.IGNORECASE)
+
+def _styled_tags_in_code_spans(text: str) -> bool:
+  """True when an inline code span (outside fences) contains a styled tag."""
+  outside = "\n".join(
+    chunk for inside, chunk in _outside_fences(text) if not inside)
+  return bool(_STYLED_TAG_IN_CODE_RE.search(outside))
 
 # The canonical block syntax is a fence, but the prompt also teaches INLINE
 # HTML (<font color=…>, <text_tag>), and a model that has just written those
@@ -1332,6 +1351,10 @@ def rich_elements(text: str, *, depth: int = 0) -> list[JsonObject]:
       if foreign:
         logger.warning(
           "reply contains HTML Lark renders verbatim: %s", ", ".join(foreign))
+      if _styled_tags_in_code_spans(payload):
+        logger.warning(
+          "reply wraps an inline <font>/<text_tag> in backticks; Lark "
+          "renders the tag as literal text there")
       content = _normalize_table_delimiters(
         _balance_font_tags(payload)).strip("\n")
       if content.strip():

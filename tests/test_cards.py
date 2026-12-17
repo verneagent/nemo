@@ -2379,6 +2379,23 @@ def test_a_mangled_span_inside_inline_code_is_left_verbatim():
     "`<text_tag color='green'>x</text_tag>`")
 
 
+def test_a_font_tag_wrapped_in_backticks_is_warned_about(caplog):
+  """The user-visible leak: a reply put its <font> inside an inline code span,
+  so Lark printed the tag literally instead of styling the text. The span
+  stays verbatim (documentation examples must), but the log names the slip."""
+  text = "全量测试 `<font color='green'>1984 passed</font>`，2 skipped"
+  with caplog.at_level(logging.WARNING, logger="nemo.cards"):
+    els = rich_elements(text)
+  assert els[0]["content"] == text
+  assert "wraps an inline <font>/<text_tag> in backticks" in caplog.text
+
+
+def test_the_prompt_forbids_wrapping_a_font_tag_in_backticks():
+  from nemo.cards import CARD_RENDERING_HINT
+  assert "Never wrap a <font> tag" in CARD_RENDERING_HINT
+  assert "in backticks" in CARD_RENDERING_HINT
+
+
 # --- text_tag -> font downgrade -------------------------------------------
 #
 # <text_tag> is newer than <font>; a client that does not know it prints the
