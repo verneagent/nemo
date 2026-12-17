@@ -19,6 +19,7 @@ from typing import Awaitable, Callable, cast
 
 from .channel import Channel
 from .cards import CARD_RENDERING_HINT
+from .claude_turn import PrefillMemoryGuardError
 from .coding_agent import CodingAgent, EndpointConfig, ForkWorkspaceSpec
 from .db import Database
 from .permissions import build_ask_user_question_handler, build_permission_handler
@@ -26,6 +27,7 @@ from .sdk_thread import SDKThread
 from .sessions import DIGEST_TASK_INTRO, claude_project_slug
 from .turn import (
   BackgroundTaskDoneEvent,
+  CompactNoticeEvent,
   CompactStartedEvent,
   TaskDoneEvent,
   TaskStartedEvent,
@@ -944,6 +946,26 @@ class ClaudeCodingAgent(CodingAgent):
     self._sdk.start_idle_drain(
       self._idle_sink, task_id_source=self._next_idle_fire_task_id)
 
+  async def _compact_for_prefill_guard(
+    self,
+    wrapped: Callable[[TurnEvent], None],
+    compact_sink: Callable[[TurnEvent], None],
+    is_paused: Callable[[], bool],
+  ) -> None:
+    """Run one native ``/compact`` turn on the current session.
+
+    ``_current_on_event`` is routed through ``compact_sink`` while the compact
+    turn runs so the SDK's PreCompact hook (which reads that attribute) also
+    lands on the sink instead of the user's card.
+    """
+    self._current_on_event = compact_sink
+    try:
+      await self._sdk.run_turn(
+        "/compact", compact_sink,
+        stale_tasks=self._stale_tasks, is_paused=is_paused)
+    finally:
+      self._current_on_event = wrapped
+
   async def run_turn(
     self,
     prompt: str,
@@ -972,15 +994,55 @@ class ClaudeCodingAgent(CodingAgent):
       # force-reconnect, discarding the in-flight question.
       return bool(getattr(self._channel, "permission_active", False))
 
+    def _compact_sink(ev: TurnEvent) -> None:
+      # The internal /compact turn runs on the same card, but only its
+      # compaction notices belong there: rewrite the trigger to "auto" and
+      # swallow its own answer/done events (the retried prompt produces the
+      # real answer and Done).
+      if isinstance(ev, CompactStartedEvent):
+        _wrapped(CompactStartedEvent(trigger="auto"))
+      elif isinstance(ev, CompactNoticeEvent):
+        _wrapped(CompactNoticeEvent(
+          trigger="auto", pre_tokens=ev.pre_tokens,
+          post_tokens=ev.post_tokens, duration_ms=ev.duration_ms))
+      else:
+        log.debug("auto-compact turn event suppressed: %s", type(ev).__name__)
+
     self._current_on_event = _wrapped
+    auto_compacted = False
     try:
-      return await self._sdk.run_turn_with_reconnect(
-        prompt, _wrapped,
-        stale_tasks=self._stale_tasks,
-        options=self._options,
-        options_factory=_options_factory,
-        is_paused=_is_paused,
-        steer_probe=self.steer_continuation_batches)
+      while True:
+        try:
+          return await self._sdk.run_turn_with_reconnect(
+            prompt, _wrapped,
+            stale_tasks=self._stale_tasks,
+            options=self._options,
+            options_factory=_options_factory,
+            is_paused=_is_paused,
+            steer_probe=self.steer_continuation_batches)
+        except PrefillMemoryGuardError as exc:
+          if auto_compacted:
+            # Already compacted once this turn — do not loop; surface it.
+            raise
+          auto_compacted = True
+          log.warning(
+            "Prefill memory guard rejected the prompt — running one "
+            "auto-compact turn and retrying: %s", str(exc)[:200])
+          # Route the compact turn (and its PreCompact hook) through the
+          # sink so the card gets an accurate "auto" compaction notice.
+          try:
+            await self._compact_for_prefill_guard(
+              _wrapped, _compact_sink, _is_paused)
+          except Exception as compact_exc:
+            log.warning(
+              "Auto-compact after prefill memory guard failed: %s",
+              str(compact_exc)[:200])
+            raise exc from compact_exc
+          if self._sdk.was_cancelled():
+            # The user pressed stop while compacting: never fire the
+            # original prompt after their stop.
+            raise asyncio.CancelledError("SDK turn cancelled")
+          # Loop retries the original prompt once with the shrunken context.
     finally:
       self._current_on_event = None
       # A host-driven turn swallows notification rows the idle drainer will

@@ -270,6 +270,31 @@ class TestRunTurnWithReconnect:
     # Recovery must NOT interrupt — the wedged control channel is dead.
     interrupt_mock.assert_not_called()
 
+  def test_prefill_memory_guard_propagates_without_reconnect(self, sdk_thread: SDKThread):
+    """A prefill-memory 400 is not a wedged connection: no reconnect round —
+    the adapter compacts and retries instead of re-sending the same prompt."""
+    from nemo.claude_turn import PrefillMemoryGuardError
+
+    call_count = 0
+
+    async def fake_turn(prompt, on_event, stale_tasks=None, is_paused=None,
+                      steer_probe=None, resumed=False):
+      nonlocal call_count
+      call_count += 1
+      raise PrefillMemoryGuardError("prefill memory guard rejected")
+
+    sdk_thread._client = mock.MagicMock()
+    with mock.patch.object(sdk_thread, "run_turn", side_effect=fake_turn), \
+         mock.patch.object(sdk_thread, "reconnect", new_callable=mock.AsyncMock) as reconnect:
+      with pytest.raises(PrefillMemoryGuardError):
+        _run(sdk_thread.run_turn_with_reconnect(
+          "hello", on_event=lambda _e: None,
+          options=mock.MagicMock(), max_attempts=3,
+        ))
+
+    assert call_count == 1
+    reconnect.assert_not_awaited()
+
   def test_raises_without_options(self, sdk_thread: SDKThread):
     """If options is None, TimeoutError propagates immediately."""
     sdk_thread._client = mock.MagicMock()

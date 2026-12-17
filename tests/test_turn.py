@@ -1038,6 +1038,84 @@ def test_non_retryable_402_api_error_raises_and_suppresses():
   )
 
 
+def test_prefill_memory_guard_error_raises_dedicated_error_and_consumes_result():
+  """oMLX's prefill memory guard 400 must surface as PrefillMemoryGuardError
+  (so the adapter can compact once and retry), not leak as answer text, and
+  the rejected Result must be consumed so a same-client re-query is safe."""
+  from nemo.claude_turn import PrefillMemoryGuardError
+  guard_text = (
+    "API Error: 400 oMLX prefill memory guard rejected this prompt: "
+    "Prefill would require ~70.85 GB peak (current 67.75 GB + KV+SDPA "
+    "3.10 GB) but the prefill limit is 69.17 GB"
+  )
+  messages = [
+    FakeAssistantMessage(content=[FakeTextBlock(text=guard_text)]),
+    FakeResultMessage(total_cost_usd=0.0),
+  ]
+  events: list = []
+  ledger = ResultLedger()
+
+  async def _run():
+    with mock.patch.dict("sys.modules", _sdk_modules()):
+      await run_turn(FakeClient(messages), "hello", events.append, ledger=ledger)
+
+  with pytest.raises(PrefillMemoryGuardError):
+    asyncio.run(_run())
+  assert ledger.settled, (
+    "the rejected Result was read off the stream; leaving the ledger owing "
+    "would make the compact/retry query hang or drain for a phantom Result")
+  assert not any(
+    isinstance(e, AnswerEvent) and "prefill memory guard" in e.text
+    for e in events
+  ), "prefill guard error leaked to user as AnswerEvent"
+
+
+def test_prefill_memory_guard_error_via_result_is_error_flag():
+  from nemo.claude_turn import PrefillMemoryGuardError
+  messages = [
+    FakeResultMessage(
+      total_cost_usd=0.0,
+      is_error=True,
+      result=(
+        "API Error: 400 oMLX prefill memory guard rejected this prompt: "
+        "Prefill would require ~70 GB peak"
+      ),
+    ),
+  ]
+
+  async def _run():
+    with mock.patch.dict("sys.modules", _sdk_modules()):
+      await run_turn(FakeClient(messages), "hi", lambda _e: None)
+
+  with pytest.raises(PrefillMemoryGuardError):
+    asyncio.run(_run())
+
+
+def test_control_without_the_prefill_guard_detector_it_reads_as_transient():
+  """Without the dedicated detector the same 400 falls through to the
+  generic 'API Error:' transient path (reconnect-and-retry the same prompt)."""
+  from nemo.claude_turn import PrefillMemoryGuardError, TransientAPIError
+  guard_text = (
+    "API Error: 400 oMLX prefill memory guard rejected this prompt: "
+    "Prefill would require ~70.85 GB peak"
+  )
+
+  async def _run():
+    with mock.patch.dict("sys.modules", _sdk_modules()), \
+         mock.patch("nemo.claude_turn._looks_like_prefill_memory_guard_error",
+                    return_value=False):
+      await run_turn(
+        FakeClient([
+          FakeAssistantMessage(content=[FakeTextBlock(text=guard_text)]),
+          FakeResultMessage(total_cost_usd=0.0),
+        ]),
+        "hello", lambda _e: None)
+
+  with pytest.raises(TransientAPIError) as excinfo:
+    asyncio.run(_run())
+  assert not isinstance(excinfo.value, PrefillMemoryGuardError)
+
+
 def test_transient_api_error_via_result_is_error_flag():
   """ResultMessage.is_error + transient-signal body → TransientAPIError."""
   from nemo.claude_turn import TransientAPIError

@@ -382,6 +382,22 @@ def test_turn_error_message_adds_compact_recovery_hint():
   assert "Original error" in out
 
 
+def test_turn_error_message_adds_prefill_memory_guard_recovery_hint():
+  msg = (
+    "API Error: 400 oMLX prefill memory guard rejected this prompt: "
+    "Prefill would require ~70.85 GB peak (current 67.75 GB + KV+SDPA "
+    "3.10 GB) but the prefill limit is 69.17 GB"
+  )
+
+  out = _format_turn_error_message(msg)
+
+  assert "prefill KV memory" in out
+  assert "attempted one compaction and retry" in out
+  assert "`/compact`" in out
+  assert "`/clear`" in out
+  assert "Original error" in out
+
+
 def test_turn_error_message_does_not_duplicate_existing_recovery_hint():
   msg = (
     "Codex session compaction failed.\n\n"

@@ -157,6 +157,17 @@ def _format_turn_error_message(message: str) -> str:
   lower = message.lower()
   if "Recommended recovery:" in message:
     return message
+  if "prefill memory guard" in lower:
+    return (
+      "The model provider rejected this prompt because its prefill KV memory "
+      "would exceed the server's memory-guard limit. Nemo automatically "
+      "attempted one compaction and retry, but the request was still "
+      "rejected.\n\n"
+      "Send your message again after the server frees memory, run `/compact` "
+      "to try compacting again, or use `/clear` (then `/session recall` to "
+      "restore a summary if needed) to start with a smaller context.\n\n"
+      f"Original error: {message}"
+    )
   if _is_compact_failure_message(message):
     return (
       "Session compaction failed. The current coding-agent context is large "

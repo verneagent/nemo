@@ -120,6 +120,15 @@ class NonRetryableAPIError(RuntimeError):
   """claude CLI surfaced a provider/account error that retrying won't fix."""
 
 
+class PrefillMemoryGuardError(RuntimeError):
+  """The provider rejected the prompt because prefill KV memory exceeds its guard.
+
+  Not transient: retrying the identical prompt hits the same limit. The
+  Claude adapter recovers by running one native ``/compact`` turn and then
+  retrying the original prompt once with the shrunken context.
+  """
+
+
 class StaleLeakError(TransientAPIError):
   """A prior turn's stale TaskNotification leaked into this turn's stream.
 
@@ -196,6 +205,17 @@ _NON_RETRYABLE_ERROR_SIGNALS: tuple[str, ...] = (
   "payment required",
 )
 
+# oMLX's prefill memory guard rejects a prompt when the KV+SDPA peak would
+# exceed its limit (e.g. "API Error: 400 oMLX prefill memory guard rejected
+# this prompt: Prefill would require ~70.85 GB peak ..."). Unlike a transient
+# network error, retrying the same prompt cannot help; compacting the session
+# shrinks the prompt. Match only the CLI error channel (API Error prefix or
+# ResultMessage.is_error) so a model discussing the guard isn't misread.
+_PREFILL_MEMORY_GUARD_SIGNALS: tuple[str, ...] = (
+  "prefill memory guard",
+  "prefill would require",
+)
+
 
 def _looks_like_transient_api_error(text: str, *, is_error_flag: bool = False) -> bool:
   """Return True only when the body clearly came from the CLI error channel.
@@ -231,6 +251,21 @@ def _looks_like_non_retryable_api_error(
     return False
   lowered = text.lower()
   return any(sig in lowered for sig in _NON_RETRYABLE_ERROR_SIGNALS)
+
+
+def _looks_like_prefill_memory_guard_error(
+  text: str,
+  *,
+  is_error_flag: bool = False,
+) -> bool:
+  """Return True when the provider rejected the prompt for prefill memory."""
+  if not text:
+    return False
+  stripped = text.lstrip()
+  if not stripped.startswith(_CLI_ERROR_PREFIX) and not is_error_flag:
+    return False
+  lowered = text.lower()
+  return any(sig in lowered for sig in _PREFILL_MEMORY_GUARD_SIGNALS)
 
 
 # Leaked tool-call markup.
@@ -868,6 +903,7 @@ async def _single_turn(
   thinking_after_answer = False
   transient_error_text: str = ""  # set if AssistantMessage body looked like API error
   non_retryable_error_text: str = ""
+  prefill_guard_error_text: str = ""
   # A successful /compact turn is reported ONLY by SystemMessage frames
   # (status compact_result=success and/or compact_boundary) — the CLI emits no
   # AssistantMessage text for it. Track it so the empty-response guard below
@@ -1232,6 +1268,9 @@ async def _single_turn(
         # Detect claude-CLI-surfaced API errors BEFORE emitting as a
         # user-facing AnswerEvent. Provider/account failures such as 402
         # balance are not retryable; network-ish failures are.
+        elif _looks_like_prefill_memory_guard_error(text):
+          log.warning("Prefill memory guard rejected prompt: %r", text[:200])
+          prefill_guard_error_text = text
         elif _looks_like_non_retryable_api_error(text):
           log.warning("Non-retryable API error in AssistantMessage: %r", text[:200])
           non_retryable_error_text = text
@@ -1329,6 +1368,19 @@ async def _single_turn(
       # fresh CLI for the retry.
       is_error_flag = bool(getattr(message, "is_error", False))
       result_text = getattr(message, "result", "") or ""
+      if (prefill_guard_error_text
+          or _looks_like_prefill_memory_guard_error(
+            result_text, is_error_flag=is_error_flag)):
+        err_sample = (prefill_guard_error_text or result_text)[:500]
+        log.warning("Prefill memory guard rejected prompt in turn result: %r",
+                    err_sample[:200])
+        await _stop_tasks(
+          client, _promote_pending_to_stale(pending_tasks, stale_tasks, watches=watch_tasks),
+          stop_task_disabled)
+        # This Result was read off the stream, so account for it before
+        # raising: recovery keeps this client, compacts, and re-queries it.
+        ledger.consume()
+        raise PrefillMemoryGuardError(err_sample)
       if (non_retryable_error_text
           or _looks_like_non_retryable_api_error(
             result_text, is_error_flag=is_error_flag)):

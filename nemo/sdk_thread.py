@@ -42,7 +42,9 @@ from typing import Callable
 
 from claude_agent_sdk import CLIConnectionError as _CLIConnectionError
 
-from .claude_turn import ResultLedger, drain_outstanding, run_turn
+from .claude_turn import (
+  PrefillMemoryGuardError, ResultLedger, drain_outstanding, run_turn,
+)
 from .turn import (
   BackgroundTaskDoneEvent, BackgroundTurnDoneEvent, TaskStartedEvent,
   TurnEvent,
@@ -762,6 +764,10 @@ class SDKThread:
     """Signal the SDK thread to abort reconnect loops."""
     self._cancelled.set()
 
+  def was_cancelled(self) -> bool:
+    """Whether ``cancel()`` was called since the last turn started."""
+    return self._cancelled.is_set()
+
   async def run_turn_with_reconnect(
     self,
     prompt: str,
@@ -789,6 +795,9 @@ class SDKThread:
       EmptyResponseError, IncompleteTurnError, NonRetryableAPIError,
       StaleLeakError, TransientAPIError,
     )  # avoid import cycle
+    # PrefillMemoryGuardError is not a connection/client failure: retrying
+    # the same prompt would hit the same limit. Let the Claude adapter catch
+    # it, compact once, and retry — never burn a reconnect round on it.
     self._cancelled.clear()
     # A turn may complete without a final answer:
     #   - EmptyResponseError: the CLI's "No response requested." placeholder —
@@ -853,6 +862,8 @@ class SDKThread:
         # No flag: the ledger still owes whatever this attempt never consumed,
         # so the next attempt owes two and drains both (see ResultLedger).
         continue
+      except PrefillMemoryGuardError:
+        raise
       except NonRetryableAPIError:
         log.warning("SDK turn non-retryable API error — closing client")
         await self.close_client()

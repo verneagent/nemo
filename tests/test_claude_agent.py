@@ -7,6 +7,8 @@ import json
 import os
 import sys
 
+import pytest
+
 from nemo.claude_agent import (
   _SESSION_SIZE_NUDGE,
   _SESSION_SIZE_STRONG,
@@ -408,6 +410,161 @@ def test_run_turn_factory_uses_initial_resume_before_first_done_event():
   asyncio.run(agent.run_turn("hi", on_event=lambda _e: None))
   assert captured["factory"]() == "OPTIONS(seed-from-start)"
   assert build_calls[-1] == "seed-from-start"
+
+
+def _prefill_guard_agent():
+  """ClaudeCodingAgent stub with a fake SDK (no real subprocess)."""
+  import asyncio
+  from unittest import mock
+  from nemo.claude_agent import ClaudeCodingAgent
+
+  agent = ClaudeCodingAgent.__new__(ClaudeCodingAgent)
+  agent._project_dir = "/proj"
+  agent._model = "local-model"
+  agent._latest_session_id = "sess-1"
+  agent._stale_tasks = set()
+  agent._options = "STATIC_OPTIONS"
+  agent._build_options = lambda project_dir, model, resume="": f"OPT({resume})"
+  agent._sdk = mock.MagicMock()
+  agent._sdk.was_cancelled = lambda: False
+  return agent, asyncio, mock
+
+
+def test_prefill_memory_guard_error_auto_compacts_once_and_retries():
+  """oMLX prefill guard 400 → run one native /compact turn (notices rewritten
+  as trigger=auto, internal answer/done swallowed) then retry the prompt."""
+  from nemo.claude_turn import PrefillMemoryGuardError
+  from nemo.turn import (
+    AnswerEvent, CompactNoticeEvent, CompactStartedEvent, DoneEvent,
+  )
+
+  agent, asyncio, mock = _prefill_guard_agent()
+  rwrc_prompts: list[str] = []
+  compact_prompts: list[str] = []
+
+  async def fake_rwrc(prompt, on_event, stale_tasks=None, options=None,
+                       options_factory=None, max_attempts=3, is_paused=None,
+                       steer_probe=None):
+    rwrc_prompts.append(prompt)
+    if len(rwrc_prompts) == 1:
+      raise PrefillMemoryGuardError(
+        "API Error: 400 oMLX prefill memory guard rejected this prompt")
+    on_event(AnswerEvent(text="recovered answer"))
+    on_event(DoneEvent(cost=0.2, usage={}, session_id="sess-1"))
+    return (0.2, {"input_tokens": 1})
+
+  async def fake_run_turn(prompt, on_event, stale_tasks=None, is_paused=None,
+                           steer_probe=None, resumed=False):
+    compact_prompts.append(prompt)
+    # PreCompact hook goes through _current_on_event (we point it at sink).
+    agent._current_on_event(CompactStartedEvent(trigger="manual"))
+    on_event(CompactNoticeEvent(
+      trigger="manual", pre_tokens=120000, post_tokens=4000, duration_ms=1500))
+    on_event(AnswerEvent(text="internal compact answer — must be swallowed"))
+    on_event(DoneEvent(cost=0.1, usage={}, session_id="sess-1"))
+    return (0.1, {})
+
+  agent._sdk.run_turn_with_reconnect = fake_rwrc
+  agent._sdk.run_turn = fake_run_turn
+
+  received: list[object] = []
+  result = asyncio.run(agent.run_turn("do the thing", on_event=received.append))
+
+  assert result == (0.2, {"input_tokens": 1})
+  assert compact_prompts == ["/compact"]
+  assert rwrc_prompts == ["do the thing", "do the thing"]
+  starts = [e for e in received if isinstance(e, CompactStartedEvent)]
+  notices = [e for e in received if isinstance(e, CompactNoticeEvent)]
+  assert [e.trigger for e in starts] == ["auto"]
+  assert [(e.trigger, e.pre_tokens, e.post_tokens, e.duration_ms)
+          for e in notices] == [("auto", 120000, 4000, 1500)]
+  assert [e.text for e in received if isinstance(e, AnswerEvent)] == [
+    "recovered answer"]
+  # The per-turn event hook is cleared when the whole turn ends.
+  assert agent._current_on_event is None
+
+
+def test_prefill_memory_guard_auto_compacts_at_most_once():
+  """If the prompt is still rejected after one auto-compact, surface the
+  error instead of compacting or retrying again."""
+  from nemo.claude_turn import PrefillMemoryGuardError
+
+  agent, asyncio, _mock = _prefill_guard_agent()
+  rwrc_prompts: list[str] = []
+  compact_prompts: list[str] = []
+
+  async def fake_rwrc(prompt, on_event, stale_tasks=None, options=None,
+                       options_factory=None, max_attempts=3, is_paused=None,
+                       steer_probe=None):
+    rwrc_prompts.append(prompt)
+    raise PrefillMemoryGuardError("prefill memory guard rejected")
+
+  async def fake_run_turn(prompt, on_event, stale_tasks=None, is_paused=None,
+                           steer_probe=None, resumed=False):
+    compact_prompts.append(prompt)
+    return (0.0, {})
+
+  agent._sdk.run_turn_with_reconnect = fake_rwrc
+  agent._sdk.run_turn = fake_run_turn
+
+  with pytest.raises(PrefillMemoryGuardError):
+    asyncio.run(agent.run_turn("oversized", on_event=lambda _e: None))
+
+  assert compact_prompts == ["/compact"]
+  assert rwrc_prompts == ["oversized", "oversized"]
+
+
+def test_failed_auto_compact_surfaces_the_original_guard_error():
+  from nemo.claude_turn import PrefillMemoryGuardError
+
+  agent, asyncio, _mock = _prefill_guard_agent()
+  rwrc_prompts: list[str] = []
+
+  async def fake_rwrc(prompt, on_event, stale_tasks=None, options=None,
+                       options_factory=None, max_attempts=3, is_paused=None,
+                       steer_probe=None):
+    rwrc_prompts.append(prompt)
+    raise PrefillMemoryGuardError("prefill memory guard rejected")
+
+  async def fake_run_turn(prompt, on_event, stale_tasks=None, is_paused=None,
+                           steer_probe=None, resumed=False):
+    raise RuntimeError("compact request failed")
+
+  agent._sdk.run_turn_with_reconnect = fake_rwrc
+  agent._sdk.run_turn = fake_run_turn
+
+  with pytest.raises(PrefillMemoryGuardError, match="prefill memory guard"):
+    asyncio.run(agent.run_turn("oversized", on_event=lambda _e: None))
+  # Original prompt is NOT retried when compacting failed.
+  assert rwrc_prompts == ["oversized"]
+
+
+def test_control_without_the_compact_step_the_guard_error_is_not_retried():
+  """Permanent control: if the auto-compact step is disabled, the guard error
+  surfaces immediately and the original prompt is never retried."""
+  from nemo.claude_agent import ClaudeCodingAgent
+  from nemo.claude_turn import PrefillMemoryGuardError
+
+  agent, asyncio, mock = _prefill_guard_agent()
+  rwrc_prompts: list[str] = []
+
+  async def fake_rwrc(prompt, on_event, stale_tasks=None, options=None,
+                       options_factory=None, max_attempts=3, is_paused=None,
+                       steer_probe=None):
+    rwrc_prompts.append(prompt)
+    raise PrefillMemoryGuardError("prefill memory guard rejected")
+
+  async def disabled_compact(self, wrapped, compact_sink, is_paused):
+    raise RuntimeError("auto-compact disabled")
+
+  agent._sdk.run_turn_with_reconnect = fake_rwrc
+
+  with mock.patch.object(ClaudeCodingAgent, "_compact_for_prefill_guard",
+                         disabled_compact):
+    with pytest.raises(PrefillMemoryGuardError):
+      asyncio.run(agent.run_turn("oversized", on_event=lambda _e: None))
+
+  assert rwrc_prompts == ["oversized"]
 
 
 # ---------------------------------------------------------------------------
