@@ -596,8 +596,9 @@ def try_dispatch(
        "`/fork --fresh <prompt>` starts it with a clean context. Multi-turn; "
        "`/fork close` to end (Claude/Codex)"),
       ("/forks",
-       "List this chat's branches — live and closed-awaiting-a-decision — "
-       "each with a link into its own thread"),
+       "List this chat's branches, **forks and consults in separate sections** "
+       "— live and closed-awaiting-a-decision — each with a link into its "
+       "own thread"),
       ("/consult <prompt>",
        "Open a **read-only** branch in a sub-thread: shares context and tools "
        "but cannot modify project files. `/consult --fresh <prompt>` starts "

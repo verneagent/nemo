@@ -242,13 +242,67 @@ def _opened_at(fork_id: str) -> str:
   return f"{m.group(1)}-{m.group(2)} {m.group(3)}:{m.group(4)}" if m else ""
 
 
+def _listing_entry(n: int, info: ForkInfo) -> list[str]:
+  """One branch as a list of PARAGRAPHS.
+
+  Separate paragraphs, joined with blank lines by the caller: an inline
+  ``<font>`` may not span a blank line (Lark leaks a bare ``</font>``), and two
+  entries must never merge into one paragraph — a soft-broken line pair would
+  run one branch's link into the next branch's name.
+  """
+  state = "closed, awaiting Merge/Discard" if info.closing else "live"
+  tag = f"<font color='{'orange' if info.closing else 'green'}'>{state}</font>"
+  link = thread_applink(info.thread_id, info.chat_id)
+  if info.writable:
+    # A writable branch is named by its git branch — the artifact the user
+    # reviews and merges. `fork_id` is the fallback for a branch whose
+    # workspace is already gone.
+    name = info.branch or info.fork_id
+    # Not "writable" — the section header already says it, and repeating it on
+    # every row buried the one qualifier that IS per-branch.
+    qualifier = "sandboxed, " if info.isolated else ""
+    head = f"**{n}.** `{name}` — {qualifier}{tag}"
+  else:
+    # A consult has no branch and no worktree, so there is nothing to name it
+    # by; its opening prompt (below) is the identity.
+    head = f"**{n}.** {tag}"
+  blocks = [f"{head}\n\n[▶ Open its thread]({link})"]
+  detail = []
+  when = _opened_at(info.fork_id)
+  if when:
+    detail.append(f"opened {when}")
+  if info.base:
+    detail.append(f"base {info.base[:7]}")
+  # The worktree only for a CLOSED branch: a live one is entered through its
+  # thread, while a closed one is a directory the user may want to inspect
+  # before answering its card — and it is the only place that work exists.
+  if info.worktree and info.closing:
+    detail.append(info.worktree)
+  if detail:
+    blocks.append("<font color='grey'>" + " · ".join(detail) + "</font>")
+  prompt = " ".join(info.prompt0.split())
+  if len(prompt) > _LISTING_PROMPT_CHARS:
+    prompt = prompt[:_LISTING_PROMPT_CHARS].rstrip() + "…"
+  if prompt:
+    # The branch's opening prompt is what tells two same-shaped branches
+    # apart at a glance.
+    blocks.append(f"<font color='grey'>{prompt}</font>")
+  return blocks
+
+
 def fork_listing_markdown(infos: list[ForkInfo]) -> str:
-  """The `/forks` card body: one clickable block per branch.
+  """The `/forks` card body: the two branch kinds, each one clickable entry.
 
   Every entry carries a link into its own Lark thread, because a branch is
   only reachable from inside that thread — the branch's commands, its cards
   and its follow-ups all live there, and before this the only way to find one
   was to scroll the group or run a daemon-ending command and read its refusal.
+
+  The two kinds are SECTIONS, not a flag on each row: `/fork` and `/consult`
+  differ in what they can do to the project (a worktree you merge, or nothing
+  to merge) and in how you end them, so one interleaved list made a consult
+  look like a fork you had forgotten to close. A kind with no branches gets no
+  header at all — an empty section is noise.
   """
   if not infos:
     return (
@@ -257,43 +311,21 @@ def fork_listing_markdown(infos: list[ForkInfo]) -> str:
       "worktree of the project, so it can edit and test without touching your "
       "main workspace. `/consult <prompt>` opens a read-only one. Both are "
       "multi-turn and end with `/fork close`.")
-  # One PARAGRAPH per block, joined with blank lines: an inline <font> may not
-  # span a blank line (Lark leaks a bare </font> otherwise), and two entries
-  # must never merge into one paragraph — a soft-broken line pair would run
-  # branch 1's link into branch 2's name.
-  blocks = [f"**Open branches ({len(infos)})**"]
-  for n, info in enumerate(infos, 1):
-    name = info.branch or info.fork_id or ("consult" if not info.writable
-                                           else "branch")
-    mode = "writable" if info.writable else "read-only"
-    if info.isolated:
-      mode += ", sandboxed"
-    state = ("closed, awaiting Merge/Discard" if info.closing else "live")
-    link = thread_applink(info.thread_id, info.chat_id)
+  forks = [i for i in infos if i.writable]
+  consults = [i for i in infos if not i.writable]
+  blocks: list[str] = []
+  if forks:
     blocks.append(
-      f"**{n}.** `{name}` — {mode}, "
-      f"<font color='{'orange' if info.closing else 'green'}'>{state}</font>\n\n"
-      f"[▶ Open its thread]({link})")
-    detail = []
-    when = _opened_at(info.fork_id)
-    if when:
-      detail.append(f"opened {when}")
-    if info.base:
-      detail.append(f"base {info.base[:7]}")
-    # The worktree only for a CLOSED branch: a live one is entered through its
-    # thread, while a closed one is a directory the user may want to inspect
-    # before answering its card — and it is the only place that work exists.
-    if info.worktree and info.closing:
-      detail.append(info.worktree)
-    if detail:
-      blocks.append("<font color='grey'>" + " · ".join(detail) + "</font>")
-    prompt = " ".join(info.prompt0.split())
-    if len(prompt) > _LISTING_PROMPT_CHARS:
-      prompt = prompt[:_LISTING_PROMPT_CHARS].rstrip() + "…"
-    if prompt:
-      # The branch's opening prompt is what tells two same-shaped branches
-      # apart at a glance.
-      blocks.append(f"<font color='grey'>{prompt}</font>")
+      f"**Forks ({len(forks)})** — writable: each has its own git worktree of "
+      "the project, so its edits and tests never touch your main workspace.")
+    for n, info in enumerate(forks, 1):
+      blocks.extend(_listing_entry(n, info))
+  if consults:
+    blocks.append(
+      f"**Consults ({len(consults)})** — read-only: same context and tools, "
+      "no edits to the project, and no branch to merge.")
+    for n, info in enumerate(consults, 1):
+      blocks.extend(_listing_entry(n, info))
   if any(i.closing for i in infos):
     blocks.append(
       "A closed branch has no model process left: answer its Merge/Discard "

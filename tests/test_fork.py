@@ -2034,6 +2034,53 @@ def test_the_forks_listing_links_every_branch_into_its_thread(tmp_path):
     assert line.count("<font") == line.count("</font>"), line
 
 
+def test_the_listing_separates_forks_from_consults(tmp_path):
+  """The two kinds are SECTIONS: they differ in what they do to the project
+  and how they end, so one interleaved list made a consult look like a fork
+  someone had forgotten to close."""
+  from nemo.fork import fork_listing_markdown
+
+  fork = _listed_session("omt_fork", fork_id="20261220-230622-837b2d",
+                         branch="nemo/fork-20261220-230622-837b2d",
+                         prompt0="refactor the loader")
+  consult = _listed_session("omt_consult", fork_id="20261220-101112-999999",
+                            branch="", writable=False,
+                            prompt0="what does the retry layer do")
+  consult.workspace = None          # a /consult has no worktree at all
+
+  def check(mgr):
+    return fork_listing_markdown(mgr.listing())
+
+  text = _listing_run(tmp_path, [consult, fork], check)
+
+  forks_at, consults_at = text.index("**Forks (1)**"), text.index("**Consults (1)**")
+  assert forks_at < consults_at, "forks lead; a chat's own branches first"
+  # Each section states what the kind MEANS, not just how many.
+  assert "git worktree" in text
+  assert "no branch to merge" in text
+  # A consult has no branch to name it by — its prompt is the identity.
+  assert "what does the retry layer do" in text
+  assert "`20261220-101112-999999`" not in text
+  # Both are still clickable, and each is numbered within its own section.
+  assert "threadId=omt_fork" in text and "threadId=omt_consult" in text
+
+
+def test_a_kind_with_no_branches_gets_no_header(tmp_path):
+  """An empty section is noise: a chat that only ever runs /consult must not
+  be told it has zero forks."""
+  from nemo.fork import fork_listing_markdown
+
+  consult = _listed_session("omt_consult", fork_id="20261220-101112-999999",
+                            branch="", writable=False, prompt0="review this")
+  consult.workspace = None
+
+  text = _listing_run(tmp_path, [consult],
+                      lambda mgr: fork_listing_markdown(mgr.listing()))
+
+  assert "**Consults (1)**" in text
+  assert "Forks" not in text
+
+
 def test_the_listing_shows_a_closing_branch_the_guards_hide(tmp_path):
   """A closed branch is invisible to count()/branch_labels() (the daemon-ending
   guards must not see it) yet still holds a worktree awaiting a decision."""
@@ -2116,4 +2163,4 @@ def test_control_without_the_closing_branch_the_pending_decision_has_no_entry(
 
   text = _listing_run(tmp_path, [done, live], check)
   assert "awaiting Merge/Discard" not in text
-  assert "Open branches (1)" in text
+  assert "**Forks (1)**" in text
