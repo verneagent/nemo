@@ -1343,3 +1343,52 @@ def test_every_session_affecting_main_command_is_refused_in_a_branch():
   for name in ("compact", "undo", "undoclear", "undo-clear"):
     assert fork_thread_command(f"/{name}") == ("refuse", name)
   assert fork_thread_command("/clear") == ("clear", "")
+
+
+# --------------------------------------------------------------------------
+# /forks — list this chat's branches
+# --------------------------------------------------------------------------
+
+def test_forks_lists_the_branches():
+  for text in ("/forks", "/forks ", "  /FORKS"):
+    handled, resp = try_dispatch(text, _ctx())
+    assert handled, text
+    assert resp == "__forks__", f"{text!r} → {resp!r}"
+
+
+def test_forks_is_inline_safe_and_needs_no_sdk():
+  assert is_inline_safe("__forks__")
+
+
+def test_forks_does_not_compete_with_fork():
+  """`/forks` is a DIFFERENT command: `^/fork(?:\\s+(.+))?$` cannot match it,
+  so a plural never opens a branch whose prompt is "s"."""
+  handled, resp = try_dispatch("/fork investigate the auth flow", _ctx())
+  assert handled and resp.endswith(":investigate the auth flow"), resp
+  assert try_dispatch("/forks", _ctx())[1] == "__forks__"
+
+
+def test_the_forks_token_is_not_a_fork_dispatch_token():
+  """`__forks__` must not be swallowed by the `startswith` fork-dispatch branch
+  (its prefixes all end in `:`, which is what keeps it out)."""
+  assert not any("__forks__".startswith(p)
+                 for p in commands.FORK_DISPATCH_PREFIXES)
+
+
+def test_forks_is_refused_inside_a_branch_and_marked_so_in_help():
+  assert fork_thread_command("/forks") == ("refuse", "forks")
+  assert commands.branch_usage("/forks") == "❌"
+  _, help_text = try_dispatch("/help", _ctx())
+  assert "`/forks`" in help_text
+
+
+def test_control_without_the_forks_row_the_help_omits_the_command():
+  """Permanent control: the /help table is the only discoverable list of
+  commands, so a /forks missing from it is undiscoverable by construction."""
+  real = commands._MAIN_ONLY_COMMANDS
+  with patch.object(commands, "_MAIN_ONLY_COMMANDS",
+                    frozenset(real - {"forks"})):
+    _, help_text = try_dispatch("/help", _ctx())
+    assert commands.branch_usage("/forks") == "✅"   # would render as prompt
+  _, real_text = try_dispatch("/help", _ctx())
+  assert "`/forks`" in real_text

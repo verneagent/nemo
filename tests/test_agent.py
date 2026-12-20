@@ -592,12 +592,17 @@ class _ForkManagerStub:
   fake channel that only ever returns None would wait forever.
   """
 
-  def __init__(self, branches):
+  def __init__(self, branches, infos=None):
     self._branches = list(branches)
+    self._infos = list(infos or [])
     self._reported = False
 
   def get(self, _thread_id):
     return None
+
+  def listing(self):
+    """What `/forks` reads — see ForkManager.listing (live AND closing)."""
+    return list(self._infos)
 
   def branch_labels(self):
     if self._branches and not self._reported:
@@ -645,7 +650,7 @@ class _RecordingForkManager:
     pass
 
 
-def _run_with_forks(channel, branches, project_dir):
+def _run_with_forks(channel, branches, project_dir, infos=None):
   """Drive one main_loop with `branches` live forks; returns (result, send)."""
   send_response = mock.AsyncMock()
   with mock.patch("nemo.agent.load_credentials", return_value={
@@ -659,7 +664,7 @@ def _run_with_forks(channel, branches, project_dir):
        mock.patch("nemo.agent._send_response", new=send_response), \
        mock.patch(
          "nemo.agent.ForkManager",
-         return_value=_ForkManagerStub(branches)), \
+         return_value=_ForkManagerStub(branches, infos)), \
        mock.patch("nemo.group_config.load_config", return_value={}), \
        mock.patch("nemo.config.load_relay_config", return_value=("", "")), \
        mock.patch("signal.signal"):
@@ -7876,3 +7881,54 @@ def test_a_card_action_closes_an_open_answer_stream_first(tmp_path):
   assert channel.events[0] == "stop-stream"
 
 
+
+
+def _fork_info(thread_id="omt_live", *, fork_id="20261220-230622-837b2d",
+               closing=False):
+  from nemo.fork import ForkInfo
+
+  return ForkInfo(
+    fork_id=fork_id, thread_id=thread_id, root_msg_id="om_root",
+    chat_id="oc_test", branch=f"nemo/fork-{fork_id}",
+    worktree=f"/forks/{fork_id}", project="/proj", base="e84add2aacf0",
+    writable=True, isolated=False, closing=closing,
+    prompt0="review the auth flow")
+
+
+def test_forks_lists_the_branches_with_a_link_into_each(tmp_path):
+  """/forks answers in the main chat with one clickable entry per branch."""
+  channel = _QueuedChannel(
+    "oc_test",
+    [_command_message("/forks"), _command_message("/exit", "om_end")])
+  result, send = _run_with_forks(
+    channel, [], tmp_path,
+    infos=[_fork_info(), _fork_info("omt_done", closing=True)])
+
+  assert result == 0
+  listing_call = send.await_args_list[0]
+  text = listing_call.args[2]
+  assert "client/thread/open?threadId=omt_live" in text
+  assert "client/thread/open?threadId=omt_done" in text
+  assert "nemo/fork-20261220-230622-837b2d" in text
+  assert "awaiting Merge/Discard" in text
+
+
+def test_control_without_the_forks_handler_the_token_is_posted_verbatim(
+  tmp_path,
+):
+  """Permanent control: `/forks` needs its own dispatch branch. Without one the
+  token falls through to the dispatcher's text fallback and the user is shown
+  `__forks__` instead of the listing — so the assertion is that the builder is
+  what produced the reply, not that some text arrived."""
+  from nemo import agent as agent_mod
+
+  channel = _QueuedChannel(
+    "oc_test", [_command_message("/forks"), _command_message("/exit", "om_end")])
+  with mock.patch.object(agent_mod, "fork_listing_markdown",
+                         return_value="SENTINEL-LISTING"):
+    result, send = _run_with_forks(channel, [], tmp_path, infos=[_fork_info()])
+
+  assert result == 0
+  posted = [c.args[2] for c in send.await_args_list]
+  assert "SENTINEL-LISTING" in posted, posted
+  assert not any(p.strip() == "__forks__" for p in posted), posted

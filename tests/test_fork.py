@@ -1966,3 +1966,154 @@ def test_a_deferred_card_with_an_unreadable_diff_still_explains_the_worktree(
                                          [], "", True)
     assert "until you merge or discard" not in plain
   asyncio.run(_run())
+
+
+# --------------------------------------------------------------------------
+# /forks — the listing
+# --------------------------------------------------------------------------
+
+def _listed_session(thread_id: str, *, fork_id: str, branch: str,
+                    closing: bool = False, writable: bool = True,
+                    isolated: bool = False, prompt0: str = "go"):
+  """A registered session with a real workspace shape (no subprocess)."""
+  from nemo.fork import ForkSession
+  from nemo.fork_workspace import ForkWorkspace
+
+  ws = ForkWorkspace(
+    path=f"/forks/{fork_id}", project="/proj", branch=branch,
+    worktree_top=f"/forks/{fork_id}", base="e84add2aacf065396e",
+    meta_path=f"/forks/{fork_id}.json")
+  return ForkSession(
+    agent=mock.Mock(), root_msg_id="om_root", thread_id=thread_id,
+    chat_id="oc_test", prompt0=prompt0, fork_id=fork_id, workspace=ws,
+    writable=writable, isolated=isolated, closing=closing)
+
+
+def _listing_run(tmp_path, sessions, fn):
+  """`fn(mgr)` against a manager holding `sessions` (it needs a live loop)."""
+  async def _run():
+    mgr = _mgr(_ThreadChannel(), [], tmp_path)
+    for sess in sessions:
+      mgr._forks[sess.thread_id] = sess
+    return fn(mgr)
+  return asyncio.run(_run())
+
+
+def test_the_forks_listing_links_every_branch_into_its_thread(tmp_path):
+  """/forks must be CLICKABLE: one link into each branch's own thread.
+
+  A branch is only reachable from inside its thread — its commands, its cards
+  and its follow-ups all live there — so a listing that only names branches
+  sends the user back to scrolling the group.
+  """
+  from nemo.fork import fork_listing_markdown
+
+  live = _listed_session(
+    "omt_live", fork_id="20261220-230622-837b2d",
+    branch="nemo/fork-20261220-230622-837b2d",
+    prompt0="review\n  the   auth flow")
+  done = _listed_session(
+    "omt_done", fork_id="20261219-091500-abcdef",
+    branch="nemo/fork-20261219-091500-abcdef", closing=True)
+
+  def check(mgr):
+    return fork_listing_markdown(mgr.listing())
+
+  text = _listing_run(tmp_path, [live, done], check)
+
+  assert "client/thread/open?threadId=omt_live" in text
+  assert "client/thread/open?threadId=omt_done" in text
+  assert "nemo/fork-20261220-230622-837b2d" in text
+  # The state the rest of the chat cannot see at all.
+  assert "closed, awaiting Merge/Discard" in text
+  # The fork id IS the creation timestamp — the only clock a session has.
+  assert "opened 12-20 23:06" in text
+  # A multi-line prompt collapses to one line; the grey note stays single.
+  assert "review the auth flow" in text
+  for line in text.splitlines():
+    assert line.count("<font") == line.count("</font>"), line
+
+
+def test_the_listing_shows_a_closing_branch_the_guards_hide(tmp_path):
+  """A closed branch is invisible to count()/branch_labels() (the daemon-ending
+  guards must not see it) yet still holds a worktree awaiting a decision."""
+  from nemo.fork import fork_listing_markdown
+
+  done = _listed_session("omt_done", fork_id="20261219-091500-abcdef",
+                         branch="nemo/fork-20261219-091500-abcdef",
+                         closing=True)
+
+  def check(mgr):
+    assert mgr.count() == 0
+    assert mgr.branch_labels() == []
+    assert len(mgr.listing()) == 1
+    return fork_listing_markdown(mgr.listing())
+
+  assert "awaiting Merge/Discard" in _listing_run(tmp_path, [done], check)
+
+
+def test_an_empty_listing_says_how_to_open_one(tmp_path):
+  from nemo.fork import fork_listing_markdown
+
+  text = _listing_run(
+    tmp_path, [], lambda mgr: fork_listing_markdown(mgr.listing()))
+
+  assert "No open branches" in text
+  assert "/fork <prompt>" in text and "/consult <prompt>" in text
+
+
+def test_a_thread_link_is_escaped_and_degrades_to_the_chat_page():
+  from nemo import fork
+
+  assert fork.thread_applink("omt a/b") == (
+    "https://applink.feishu.cn/client/thread/open?threadId=omt%20a%2Fb")
+  # No thread id yet (the root card has not come back) → the chat page.
+  assert fork.thread_applink("", "oc_x") == (
+    "https://applink.feishu.cn/client/chat/open?openChatId=oc_x")
+
+
+def test_control_without_the_thread_link_the_card_names_threads_it_cannot_open(
+  tmp_path,
+):
+  """Permanent control: the chat page is clickable too, so only a per-thread
+  link makes the listing an entry INTO each branch."""
+  from nemo import fork
+  from nemo.fork import fork_listing_markdown
+
+  live = _listed_session("omt_live", fork_id="20261220-230622-837b2d",
+                         branch="nemo/fork-20261220-230622-837b2d")
+
+  def check(mgr):
+    with mock.patch.object(
+      fork, "thread_applink",
+      lambda thread_id, chat_id="": fork.CHAT_APPLINK + "?openChatId=oc_test"):
+      return fork_listing_markdown(mgr.listing())
+
+  text = _listing_run(tmp_path, [live], check)
+  assert "threadId=" not in text
+
+
+def test_control_without_the_closing_branch_the_pending_decision_has_no_entry(
+  tmp_path,
+):
+  """Permanent control: filtering closing branches out of the listing (what
+  count() does) hides the one state whose worktree nothing else reports."""
+  from nemo.fork import ForkManager, fork_listing_markdown
+
+  real_listing = ForkManager.listing
+  done = _listed_session("omt_done", fork_id="20261219-091500-abcdef",
+                         branch="nemo/fork-20261219-091500-abcdef",
+                         closing=True)
+  live = _listed_session("omt_live", fork_id="20261220-230622-837b2d",
+                         branch="nemo/fork-20261220-230622-837b2d")
+
+  def live_only(self):
+    return [i for i in real_listing(self) if not i.closing]
+
+  def check(mgr):
+    with mock.patch.object(ForkManager, "listing", live_only):
+      return fork_listing_markdown(mgr.listing())
+
+  text = _listing_run(tmp_path, [done, live], check)
+  assert "awaiting Merge/Discard" not in text
+  assert "Open branches (1)" in text

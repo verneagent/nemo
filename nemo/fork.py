@@ -32,6 +32,7 @@ import time
 import uuid
 from dataclasses import dataclass, field, replace
 from typing import Awaitable, Callable
+from urllib.parse import quote
 
 from . import cards, fork_workspace, turn_cards
 from .channel import CardRef, Channel
@@ -69,6 +70,25 @@ def _default_fork_root(chat_id: str) -> str:
 
 def _new_fork_id() -> str:
   return f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+
+
+# The Lark applink that opens one of a chat's threads, so a listing can be
+# clicked INTO instead of read. Verified against the applink landing page
+# 2026-12-20, which is the only server-side signal available (the client
+# renders the target, so nothing here can prove a click): `client/thread/open`
+# is a REGISTERED path — it renders "Opening Feishu" — while an unregistered
+# one (`client/message/open`) renders "This page is unavailable", and
+# `client/chat/open?openChatId=…` renders "Opening chat in Feishu". The
+# chat-level form is the fallback when a thread id is missing.
+THREAD_APPLINK = "https://applink.feishu.cn/client/thread/open"
+CHAT_APPLINK = "https://applink.feishu.cn/client/chat/open"
+
+
+def thread_applink(thread_id: str, chat_id: str = "") -> str:
+  """The link that opens one branch's Lark thread (chat page without one)."""
+  if not thread_id:
+    return f"{CHAT_APPLINK}?openChatId={quote(chat_id, safe='')}"
+  return f"{THREAD_APPLINK}?threadId={quote(thread_id, safe='')}"
 
 
 # Close-card buttons fire a card action whose ONLY surviving field on the way
@@ -182,6 +202,103 @@ class ForkSession:
   # instead of killing the follow-up turn.
   turn_seq: int = 0
   active_seq: int = 0
+
+
+@dataclass(frozen=True)
+class ForkInfo:
+  """One `/forks` row — everything the listing shows about a branch.
+
+  A frozen snapshot on purpose: the listing is rendered while branch turns run
+  concurrently, and a live ``ForkSession`` mutates under it (``closing`` flips,
+  the agent is stopped, the workspace is reclaimed). The card must describe ONE
+  state, so the read happens here and the rendering happens after.
+  """
+
+  fork_id: str
+  thread_id: str
+  root_msg_id: str
+  chat_id: str
+  branch: str            # "" for a branch with no worktree
+  worktree: str          # "" once the workspace is gone
+  project: str
+  base: str
+  writable: bool
+  isolated: bool
+  closing: bool
+  prompt0: str
+
+
+_LISTING_PROMPT_CHARS = 70
+
+
+def _opened_at(fork_id: str) -> str:
+  """`20261220-230622-837b2d` → `12-20 23:06`.
+
+  The id IS the creation timestamp (``_new_fork_id``), which is the only time
+  the session records — ``ForkSession`` keeps no clock, and reading it back out
+  of the workspace meta would miss every branch whose worktree is already gone.
+  """
+  m = re.match(r"^\d{4}(\d{2})(\d{2})-(\d{2})(\d{2})", fork_id)
+  return f"{m.group(1)}-{m.group(2)} {m.group(3)}:{m.group(4)}" if m else ""
+
+
+def fork_listing_markdown(infos: list[ForkInfo]) -> str:
+  """The `/forks` card body: one clickable block per branch.
+
+  Every entry carries a link into its own Lark thread, because a branch is
+  only reachable from inside that thread — the branch's commands, its cards
+  and its follow-ups all live there, and before this the only way to find one
+  was to scroll the group or run a daemon-ending command and read its refusal.
+  """
+  if not infos:
+    return (
+      "**No open branches** in this chat.\n\n"
+      "`/fork <prompt>` opens a writable one in a sub-thread — its own git "
+      "worktree of the project, so it can edit and test without touching your "
+      "main workspace. `/consult <prompt>` opens a read-only one. Both are "
+      "multi-turn and end with `/fork close`.")
+  # One PARAGRAPH per block, joined with blank lines: an inline <font> may not
+  # span a blank line (Lark leaks a bare </font> otherwise), and two entries
+  # must never merge into one paragraph — a soft-broken line pair would run
+  # branch 1's link into branch 2's name.
+  blocks = [f"**Open branches ({len(infos)})**"]
+  for n, info in enumerate(infos, 1):
+    name = info.branch or info.fork_id or ("consult" if not info.writable
+                                           else "branch")
+    mode = "writable" if info.writable else "read-only"
+    if info.isolated:
+      mode += ", sandboxed"
+    state = ("closed, awaiting Merge/Discard" if info.closing else "live")
+    link = thread_applink(info.thread_id, info.chat_id)
+    blocks.append(
+      f"**{n}.** `{name}` — {mode}, "
+      f"<font color='{'orange' if info.closing else 'green'}'>{state}</font>\n\n"
+      f"[▶ Open its thread]({link})")
+    detail = []
+    when = _opened_at(info.fork_id)
+    if when:
+      detail.append(f"opened {when}")
+    if info.base:
+      detail.append(f"base {info.base[:7]}")
+    # The worktree only for a CLOSED branch: a live one is entered through its
+    # thread, while a closed one is a directory the user may want to inspect
+    # before answering its card — and it is the only place that work exists.
+    if info.worktree and info.closing:
+      detail.append(info.worktree)
+    if detail:
+      blocks.append("<font color='grey'>" + " · ".join(detail) + "</font>")
+    prompt = " ".join(info.prompt0.split())
+    if len(prompt) > _LISTING_PROMPT_CHARS:
+      prompt = prompt[:_LISTING_PROMPT_CHARS].rstrip() + "…"
+    if prompt:
+      # The branch's opening prompt is what tells two same-shaped branches
+      # apart at a glance.
+      blocks.append(f"<font color='grey'>{prompt}</font>")
+  if any(i.closing for i in infos):
+    blocks.append(
+      "A closed branch has no model process left: answer its Merge/Discard "
+      "card, or send `/fork close` in its thread to have the card re-posted.")
+  return "\n\n".join(blocks) + "\n"
 
 
 class _ForkRenderer:
@@ -525,6 +642,38 @@ class ForkManager:
   def count(self) -> int:
     """Number of branches that still hold a model process (see `_live_sessions`)."""
     return len(self._live_sessions())
+
+  def listing(self) -> list[ForkInfo]:
+    """Every branch this chat has — LIVE and closing, oldest first.
+
+    Closing branches are included on purpose, which is exactly what
+    ``_live_sessions`` / ``count`` / ``branch_labels`` exclude: their agent is
+    stopped, so the daemon-ending guards must not see them, yet they still
+    hold a worktree on disk waiting for a Merge/Discard click. That is the one
+    state with no other entry point — nothing else in the chat lists it.
+
+    Order is registration order (a dict preserves insertion, and ``close``
+    pops), i.e. oldest first. Sorting on ``fork_id`` would be equivalent but
+    would put a timestamp ahead of a branch opened by an older build.
+    """
+    out: list[ForkInfo] = []
+    for sess in self._forks.values():
+      ws = sess.workspace
+      out.append(ForkInfo(
+        fork_id=sess.fork_id,
+        thread_id=sess.thread_id,
+        root_msg_id=sess.root_msg_id,
+        chat_id=sess.chat_id,
+        branch=ws.branch if ws is not None else "",
+        worktree=ws.path if ws is not None else "",
+        project=ws.project if ws is not None else sess.project_dir,
+        base=ws.base if ws is not None else "",
+        writable=sess.writable,
+        isolated=sess.isolated,
+        closing=sess.closing,
+        prompt0=sess.prompt0,
+      ))
+    return out
 
   def branch_labels(self) -> list[str]:
     """Human-facing label per live branch, for guard / refusal messages.

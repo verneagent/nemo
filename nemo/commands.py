@@ -418,6 +418,12 @@ def try_dispatch(
       )
     return True, f"{fork_kind(writable=True, fresh=fresh, isolated=isolated)}:{arg}"
 
+  # /forks — list this chat's branches. Note the plural is a DIFFERENT command:
+  # `^/fork(?:\s+(.+))?$` cannot match "/forks" (the "s" is neither whitespace
+  # nor the end), so the two never compete for one input.
+  if re.match(r"^/forks$", text.strip(), re.IGNORECASE):
+    return True, "__forks__"
+
   # /consult <prompt> — the read-only branch: same context, same tools, but
   # it can only READ the project (no edits, sandboxed). Useful for reviewing,
   # debugging, or a second opinion without giving it write access.
@@ -589,6 +595,9 @@ def try_dispatch(
        "`/fork --isolated` puts it in the OS sandbox instead. "
        "`/fork --fresh <prompt>` starts it with a clean context. Multi-turn; "
        "`/fork close` to end (Claude/Codex)"),
+      ("/forks",
+       "List this chat's branches — live and closed-awaiting-a-decision — "
+       "each with a link into its own thread"),
       ("/consult <prompt>",
        "Open a **read-only** branch in a sub-thread: shares context and tools "
        "but cannot modify project files. `/consult --fresh <prompt>` starts "
@@ -896,6 +905,9 @@ _MAIN_ONLY_COMMANDS = frozenset({
   "autoapprove", "autoesc",
   # A branch cannot open another branch.
   "fork", "consult",
+  # The listing describes the MAIN chat's branches; a branch thread has one
+  # thread and nothing to list.
+  "forks",
 })
 
 # Commands a branch thread accepts (everything else in _MAIN_ONLY_COMMANDS is
