@@ -778,3 +778,51 @@ def test_load_presets_merges_synced_presets_static_wins(tmp_path):
   assert synced.openai_url == "https://opencode.ai/zen/go/v1"
   # …and the hand-written same-name entry survives the sync (static wins).
   assert out["oc-deepseek-v4-pro"].anthropic_remote == "deepseek-v4-pro[1m]"
+
+
+def test_sync_failure_is_short_cached_and_isolated_per_provider(tmp_path, caplog):
+  from nemo import presets as presets_mod
+  import logging
+  user = tmp_path / "models.json"
+  user.write_text(json.dumps({"providers": {
+    "omlx": {
+      "openai": {"baseURL": "http://127.0.0.1:8000/v1", "apiKey": "k"},
+      "anthropic": {"baseURL": "http://127.0.0.1:8000", "apiKey": "k"},
+      "sync": True,
+    },
+    "opencode-go": {
+      "openai": {"baseURL": "https://opencode.ai/v1", "apiKey": "k2"},
+      "sync": "oc-",
+    },
+  }}))
+  calls = {"omlx": 0, "opencode-go": 0}
+
+  def fake_fetch(base_url: str, api_key: str, timeout_s: float) -> list[str]:
+    if "127.0.0.1:8000" in base_url:
+      calls["omlx"] += 1
+      if calls["omlx"] == 1:
+        raise OSError("connection refused")
+      return ["Qwen4"]
+    calls["opencode-go"] += 1
+    return ["gemini-4-neon"]
+
+  clock = {"now": 1000.0}
+
+  def fake_monotonic() -> float:
+    return clock["now"]
+
+  with mock.patch.object(presets_mod, "_fetch_openai_models", fake_fetch), \
+       mock.patch.object(presets_mod.time, "monotonic", fake_monotonic):
+    presets_mod._SYNC_CACHE.clear()
+    with caplog.at_level(logging.WARNING, logger="nemo.presets"):
+      out1 = load_presets(builtin_path="/nonexistent", user_path=str(user))
+    # omlx's failed fetch must not hide another provider's models.
+    assert "Qwen4" not in out1
+    assert "oc-gemini-4-neon" in out1
+    # A failed sync is retried after the SHORT failure TTL, not 5 minutes.
+    clock["now"] += presets_mod._SYNC_FAIL_TTL_S + 0.1
+    out2 = load_presets(builtin_path="/nonexistent", user_path=str(user))
+    assert "Qwen4" in out2
+    assert calls["omlx"] == 2
+    # A successful provider stays cached across the failure retry.
+    assert calls["opencode-go"] == 1

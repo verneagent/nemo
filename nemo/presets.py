@@ -534,70 +534,103 @@ def _synthesize_synced_presets(
   for provider_name, pdata in providers.items():
     if not isinstance(pdata, dict):
       continue
-    prefix = _parse_sync(pdata.get("sync"))
-    if prefix is None:
-      continue
-    openai_url, key_env, key_lit, _ = _protocol_block(pdata, "openai")
-    if not openai_url:
-      log.warning(
-        "provider %r: sync needs an openai block with a baseURL — skipping",
-        provider_name)
-      continue
-    api_key = key_lit or (os.environ.get(key_env, "") if key_env else "")
-    if not api_key:
-      log.warning(
-        "provider %r: sync skipped — ${%s} not in the environment",
-        provider_name, key_env)
-      continue
-    try:
-      ids = fetch(openai_url.rstrip("/") + "/models", api_key, timeout_s)
-    except Exception as exc:  # noqa: BLE001 — sync must never break startup
-      log.warning("provider %r: model sync failed: %s", provider_name, exc)
-      continue
-    anthropic_url, ant_key_env, ant_key_lit, ant_auth = _protocol_block(
-      pdata, "anthropic")
-    ant_disable_caching = _protocol_flag(
-      pdata, "anthropic", "disablePromptCaching")
-    prov_agents = _parse_agents(pdata.get("agents"), ())
-    for mid in ids:
-      out.setdefault(prefix + mid, Preset(
-        name=prefix + mid,
-        api_key_env=key_env or ant_key_env,
-        api_key_literal=key_lit or ant_key_lit,
-        anthropic_url=anthropic_url,
-        anthropic_remote=mid,
-        anthropic_auth=ant_auth or "bearer",
-        disable_prompt_caching=ant_disable_caching,
-        openai_url=openai_url,
-        openai_remote=mid,
-        agents=prov_agents,
-      ))
+    part = _synced_presets_for_provider(
+      provider_name, pdata, fetch, timeout_s)
+    if part:
+      for name, preset in part.items():
+        out.setdefault(name, preset)
+  return out
+
+
+def _synced_presets_for_provider(
+  provider_name: str,
+  pdata: dict,
+  fetch: Callable[[str, str, float], list[str]],
+  timeout_s: float,
+) -> dict[str, Preset] | None:
+  """Synced presets for ONE provider; ``None`` means the fetch failed."""
+  prefix = _parse_sync(pdata.get("sync"))
+  if prefix is None:
+    return {}
+  openai_url, key_env, key_lit, _ = _protocol_block(pdata, "openai")
+  if not openai_url:
+    log.warning(
+      "provider %r: sync needs an openai block with a baseURL — skipping",
+      provider_name)
+    return {}
+  api_key = key_lit or (os.environ.get(key_env, "") if key_env else "")
+  if not api_key:
+    log.warning(
+      "provider %r: sync skipped — ${%s} not in the environment",
+      provider_name, key_env)
+    return {}
+  try:
+    ids = fetch(openai_url.rstrip("/") + "/models", api_key, timeout_s)
+  except Exception as exc:  # noqa: BLE001 — sync must never break startup
+    log.warning("provider %r: model sync failed: %s", provider_name, exc)
+    return None
+  anthropic_url, ant_key_env, ant_key_lit, ant_auth = _protocol_block(
+    pdata, "anthropic")
+  ant_disable_caching = _protocol_flag(
+    pdata, "anthropic", "disablePromptCaching")
+  prov_agents = _parse_agents(pdata.get("agents"), ())
+  out: dict[str, Preset] = {}
+  for mid in ids:
+    out[prefix + mid] = Preset(
+      name=prefix + mid,
+      api_key_env=key_env or ant_key_env,
+      api_key_literal=key_lit or ant_key_lit,
+      anthropic_url=anthropic_url,
+      anthropic_remote=mid,
+      anthropic_auth=ant_auth or "bearer",
+      disable_prompt_caching=ant_disable_caching,
+      openai_url=openai_url,
+      openai_remote=mid,
+      agents=prov_agents,
+    )
   return out
 
 
 _SYNC_TTL_S = 300.0
+_SYNC_FAIL_TTL_S = 15.0
 _SYNC_TIMEOUT_S = 5.0
-_SYNC_CACHE: dict[tuple[str, str], tuple[float, dict[str, Preset]]] = {}
+# (builtin_path, user_path, provider_name) → (expires_at, presets)
+_SYNC_CACHE: dict[tuple[str, str, str], tuple[float, dict[str, Preset]]] = {}
 
 
 def _cached_synced_presets(
   providers: dict,
   cache_key: tuple[str, str],
 ) -> dict[str, Preset]:
-  """Dynamic presets for ``providers``, cached for ``_SYNC_TTL_S`` seconds.
+  """Dynamic presets for ``providers``, cached per provider.
 
-  Keyed by (builtin_path, user_path) so tests passing distinct temp files
-  don't bleed into each other, and so a long-lived daemon re-syncs every few
-  minutes to pick up newly-added upstream models.
+  A successful sync is cached for ``_SYNC_TTL_S`` seconds; a FAILED sync is
+  cached for only ``_SYNC_FAIL_TTL_S`` so one transient upstream blip (or
+  the local oMLX server restarting) hides a provider's models for seconds,
+  not five minutes, and never poisons another provider's list. Keyed by
+  (builtin_path, user_path, provider) so tests with distinct temp files
+  don't bleed into each other.
   """
   now = time.monotonic()
-  entry = _SYNC_CACHE.get(cache_key)
-  if entry is not None and now - entry[0] < _SYNC_TTL_S:
-    return entry[1]
-  synced = _synthesize_synced_presets(
-    providers, _fetch_openai_models, _SYNC_TIMEOUT_S)
-  _SYNC_CACHE[cache_key] = (now, synced)
-  return synced
+  out: dict[str, Preset] = {}
+  for provider_name, pdata in providers.items():
+    if not isinstance(pdata, dict):
+      continue
+    if _parse_sync(pdata.get("sync")) is None:
+      continue
+    key = (cache_key[0], cache_key[1], str(provider_name))
+    entry = _SYNC_CACHE.get(key)
+    if entry is not None and now < entry[0]:
+      part = entry[1]
+    else:
+      fetched = _synced_presets_for_provider(
+        provider_name, pdata, _fetch_openai_models, _SYNC_TIMEOUT_S)
+      part = fetched if fetched is not None else {}
+      ttl = _SYNC_TTL_S if fetched is not None else _SYNC_FAIL_TTL_S
+      _SYNC_CACHE[key] = (now + ttl, part)
+    for name, preset in part.items():
+      out.setdefault(name, preset)
+  return out
 
 
 def _read_json(path: str | os.PathLike) -> dict:
