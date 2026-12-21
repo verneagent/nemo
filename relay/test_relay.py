@@ -953,6 +953,30 @@ class RelayTestCase(unittest.TestCase):
     self.assertNotIn("card", result)
     self.assertNotIn(token, str(result))
 
+  def test_button_action_fork_open_does_not_echo_its_token(self):
+    """A /forks "▶ n" button lands ``fork_open:<token>``; the daemon posts
+    into that branch's thread instead of replacing the listing. Same two
+    rules as the close card's buttons: no "Confirmed" card over the top, and
+    no base64 branch name in the toast."""
+    token = "fork_open:bmVtby9mb3JrLTIwMjYxMjIw"
+    result = self._webhook({
+      "header": {"token": "tok1", "event_type": "card.action.trigger"},
+      "event": {
+        "action": {
+          "value": {"action": token, "chat_id": "oc_fork_a"},
+          "tag": "button",
+        },
+        "operator": {"open_id": "ou_op"},
+        "context": {
+          "open_chat_id": "oc_fork_a",
+          "open_message_id": "om_forks_listing",
+        },
+      },
+    })
+    self.assertNotIn("card", result)
+    self.assertNotIn(token, str(result))
+    self.assertIn("toast", result)
+
   def test_button_action_session_recall_routes_with_card_id(self):
     """Each /session recall picker row is a PLAIN button (not a form): the
     click carries ``action.value`` with the ``session_recall:<uuid>``

@@ -28,7 +28,7 @@ from . import cards, commands, messages, monitor, shell_command, turn_cards
 from .agent_factory import AGENT_KINDS, AgentKind, build_coding_agent, is_model_compatible
 from .coding_agent import CodingAgent, EndpointConfig
 from .channel import CardRef, Channel, IncomingMessage, TurnCardCtx
-from .fork import ForkManager, fork_listing_markdown
+from .fork import FORK_OPEN_PREFIX, ForkManager, build_listing_card, fork_listing_markdown
 from .config import load_credentials
 from .db import Database, is_truncated_text
 from .lark_channel import LarkChannel
@@ -380,6 +380,32 @@ async def _send_response(
   except Exception as e:
     log.error("Send error: %s", e)
     return None
+
+
+async def _send_forks_listing(
+  channel: LarkChannel, chat_id: str, fork_mgr: ForkManager, db: Database,
+) -> str | None:
+  """`/forks` — the branch listing as a card, WITH one button per entry.
+
+  A separate path from :func:`_send_response` because that one builds a
+  button-less markdown card, and the buttons are the way IN: a chat applink is
+  a silent no-op from the chat that renders it, so a listing of links is
+  readable but untappable. The DB records the BODY, not the card — quoting the
+  card must not replay the buttons.
+  """
+  infos = fork_mgr.listing()
+  card = build_listing_card(infos, chat_id=chat_id)
+  text = fork_listing_markdown(infos)
+  try:
+    msg_id = await channel.send_card(chat_id, card)
+  except Exception as e:
+    log.error("Send error: %s", e)
+    return None
+  log.info("Response sent transport=forks-card chat=%s msg=%s entries=%d",
+           chat_id, msg_id, len(infos))
+  db.record_sent(msg_id, text=text, chat_id=chat_id)
+  _register_msg(msg_id, chat_id)
+  return msg_id
 
 
 def _register_msg(msg_id: str, chat_id: str) -> None:
@@ -3120,6 +3146,17 @@ async def main_loop(
             continue
           _spawn_fork(fork_mgr.branch_action(action_str, reply.message_id))
           continue
+        if action_str.startswith(FORK_OPEN_PREFIX):
+          # A `/forks` "▶ n" button: post into that branch's thread so the
+          # thread becomes a tap target in the group.
+          from .guests import is_authorized_sender
+          if operator_open_id and not is_authorized_sender(
+              reply.operator_id, operator_open_id, _member_roles):
+            log.info("Ignoring unauthorized fork open by %s",
+                     reply.operator_id)
+            continue
+          _spawn_fork(fork_mgr.thread_action(action_str, reply.message_id))
+          continue
         log.info("Ignoring card action outside turn: %s", reply.action_value)
         continue
 
@@ -3873,9 +3910,7 @@ async def main_loop(
             channel, chat_id,
             commands.close_outside_branch_text(reply.thread_id), db)
         elif response == "__forks__":
-          await _send_response(
-            channel, chat_id, fork_listing_markdown(fork_mgr.listing()),
-            db)
+          await _send_forks_listing(channel, chat_id, fork_mgr, db)
         elif response == "__session_list__":
           await _handle_session_list(
             channel, chat_id, project_dir, db, _sdk_session_id)
@@ -4768,9 +4803,7 @@ async def main_loop(
               commands.close_outside_branch_text(msg.thread_id),
               db)
           elif response == "__forks__":
-            await _send_response(
-              channel, chat_id, fork_listing_markdown(fork_mgr.listing()),
-              db)
+            await _send_forks_listing(channel, chat_id, fork_mgr, db)
           elif response and response.startswith("__effort__:"):
             new_effort = response.split(":", 1)[1]
             ctx.effort = new_effort
@@ -4975,6 +5008,17 @@ async def main_loop(
                          "by %s", msg.operator_id)
                 continue
               _spawn_fork(fork_mgr.branch_action(action, msg.message_id))
+              continue
+            if action.startswith(FORK_OPEN_PREFIX):
+              # A `/forks` "▶ n" button clicked mid-turn. Bumping a branch
+              # thread is independent of this turn, so it is never signalled.
+              from .guests import is_authorized_sender
+              if operator_open_id and not is_authorized_sender(
+                  msg.operator_id, operator_open_id, _member_roles):
+                log.info("Ignoring unauthorized in-turn fork open by %s",
+                         msg.operator_id)
+                continue
+              _spawn_fork(fork_mgr.thread_action(action, msg.message_id))
               continue
             if action == "model_picker_submit":
               # Empty Submit click mid-turn — tell the user to pick a

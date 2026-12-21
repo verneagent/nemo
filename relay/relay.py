@@ -615,9 +615,13 @@ async def _handle_card_action(event: dict) -> tuple[int, dict]:
     # not replace it with a "Confirmed" card. Their action value is a base64
     # token carrying the project path and branch, so it is also never echoed
     # into the toast.
+    # ``fork_open:`` is a /forks "▶ n" button: it posts a line into that
+    # branch's thread instead of replacing the listing, and its token carries a
+    # base64 branch name, so neither the "Confirmed" card nor the toast may
+    # echo it.
     BOT_OWNED_CARD_PREFIXES = (
       "askq:", "model_switch:", "model_picker_submit",
-      "session_recall:", "fork_merge:", "fork_drop:",
+      "session_recall:", "fork_merge:", "fork_drop:", "fork_open:",
     )
     if action_text.startswith(BOT_OWNED_CARD_PREFIXES):
         content = f"{toast_verb}: {action_text}"
@@ -625,6 +629,8 @@ async def _handle_card_action(event: dict) -> tuple[int, dict]:
             content = "正在合并分支…"
         elif action_text.startswith("fork_drop:"):
             content = "正在删除分支…"
+        elif action_text.startswith("fork_open:"):
+            content = "正在打开分支话题…"
         return 200, {
             "toast": {"type": toast_type, "content": content},
         }

@@ -164,6 +164,55 @@ def decode_branch_action(action: str) -> tuple[str, str, str, str] | None:
   return kind, parts[0], parts[1], parts[2]
 
 
+# A `/forks` entry also carries a BUTTON, because the applink above is a no-op
+# from inside the chat that posts it (measured 2026-12-21) — so a link alone
+# cannot be the way IN. Tapping the button makes the daemon post a line into
+# that branch's thread, which bumps the thread's reply count in the group: the
+# cue is native, and the second tap is a real one.
+#
+# Same transport as the close-card buttons for the same reasons — the click
+# arrives with ONLY its `action` string (the relay forwards `value["action"]`
+# as the message text) and long after the card was posted, so the token
+# carries the branch's identity.
+FORK_OPEN_PREFIX = "fork_open:"
+
+# How much of an entry's NAME a button caption may show. The full name is in
+# the body directly above the button, keyed by the same number (a Lark button
+# caption is one clipped line — see cards._ASKQ_BUTTON_LABEL_COLUMNS).
+_BUTTON_NAME_COLUMNS = 18
+
+
+def encode_thread_action(label: str, root_msg_id: str, thread_id: str) -> str:
+  """``fork_open:<token>`` — the `/forks` "enter this branch" button."""
+  raw = "\n".join([label, root_msg_id, thread_id]).encode("utf-8")
+  token = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+  return FORK_OPEN_PREFIX + token
+
+
+def decode_thread_action(action: str) -> tuple[str, str, str] | None:
+  """Inverse of ``encode_thread_action``; None for anything else.
+
+  Exactly three lines, all required: the label is what the nudge names, the
+  root message is what the reply is anchored to, and the thread id is the
+  routing key (kept so a log line or a later link can tell two branches
+  apart without resolving either message).
+  """
+  kind, _, token = action.partition(":")
+  if kind != "fork_open" or not token:
+    return None
+  try:
+    padded = token + "=" * (-len(token) % 4)
+    raw = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
+  except (ValueError, UnicodeDecodeError) as e:
+    log.warning("fork: undecodable open action %r: %s", action[:80], e)
+    return None
+  parts = raw.split("\n")
+  if len(parts) != 3 or not parts[1] or not parts[2]:
+    log.warning("fork: malformed open action %r", action[:80])
+    return None
+  return parts[0], parts[1], parts[2]
+
+
 def merge_button_label(target: str) -> str:
   """``合并到 <branch>`` — the NAME, never the ambiguous "当前分支".
 
@@ -267,6 +316,99 @@ def _opened_at(fork_id: str) -> str:
   return f"{m.group(1)}-{m.group(2)} {m.group(3)}:{m.group(4)}" if m else ""
 
 
+def _entry_name(info: ForkInfo) -> str:
+  """How one branch is NAMED on its own row — and on its button.
+
+  A writable branch is named by its git branch, the artifact the user reviews
+  and merges (``fork_id`` when its workspace is already gone). A consult has
+  no branch and no worktree, so its opening prompt is the only identity it
+  has — the same text its row shows.
+  """
+  if info.writable:
+    return info.branch or info.fork_id
+  return " ".join(info.prompt0.split()) or "consult"
+
+
+def _grouped(infos: list[ForkInfo]) -> tuple[list[ForkInfo], list[ForkInfo]]:
+  """``(forks, consults)`` in listing order — the ONE place the split lives.
+
+  Both the markdown body and the button row derive their numbering from here,
+  so a button can never point at a number the body does not show.
+  """
+  return [i for i in infos if i.writable], [i for i in infos if not i.writable]
+
+
+def _numbered(infos: list[ForkInfo]) -> list[tuple[int, ForkInfo]]:
+  """``(number, info)`` for every entry, numbered GLOBALLY across sections.
+
+  Per-section numbering (1..n, then 1..m) read fine in the body but made the
+  buttons ambiguous: two rows labelled ``1.`` in one card, one button each.
+  One numbering scheme the body and the buttons share is worth a consult
+  being called ``4.`` instead of ``1.``.
+  """
+  forks, consults = _grouped(infos)
+  return list(enumerate([*forks, *consults], 1))
+
+
+def _button_name(info: ForkInfo) -> str:
+  """The SHORT identity a `/forks` button caption shows — not ``_entry_name``.
+
+  Every writable branch is named ``nemo/fork-<fork_id>``, so clipping the full
+  name to one line kept the shared prefix and threw away the only part that
+  differs: two branches both read ``nemo/fork-2026…``. The fork id's date-time
+  head is that part, and it is the SAME string the body's "opened …" cue shows
+  — so the button and the row it belongs to agree by construction.
+  """
+  when = _opened_at(info.fork_id)
+  return when or _entry_name(info)
+
+
+def _listing_button(n: int, info: ForkInfo) -> tuple[str, str, str]:
+  """One entry's button: ``(caption, action, style)``.
+
+  The caption is a MARKER plus a clipped short name, never the entry's text:
+  Lark renders a button on one clipped line, so the number is what ties it
+  back to its numbered row (the split AskUserQuestion already uses — full text
+  in the body, short marker on the button). The TOKEN keeps the full name: the
+  nudge it posts must be able to say which branch it landed in.
+  """
+  name = _entry_name(info)
+  return (
+    f"▶ {n} · {cards.clip_display(_button_name(info), _BUTTON_NAME_COLUMNS)}",
+    encode_thread_action(name, info.root_msg_id or info.anchor_msg_id,
+                         info.thread_id),
+    "default",
+  )
+
+
+def build_listing_card(infos: list[ForkInfo], chat_id: str = "") -> JsonObject:
+  """The `/forks` card: the listing, plus one button per entry.
+
+  The link in each row cannot be the way IN — a chat applink is a silent no-op
+  when the target chat is the chat you are already reading, which is every
+  `/forks` card (measured 2026-12-21). The button is: it makes the daemon post
+  into that branch's thread, and the thread's reply count in the group is a
+  native tap target.
+  """
+  buttons = [_listing_button(n, info) for n, info in _numbered(infos)]
+  return cards.build_card(
+    "🍴 Branches in this chat", body=fork_listing_markdown(infos),
+    color="blue", buttons=buttons, chat_id=chat_id)
+
+
+def _thread_nudge(label: str) -> str:
+  """The single line a `/forks` button posts into a branch's thread.
+
+  Its job is to make the thread recent, so the text is written for someone
+  reading it AFTER they arrived — not as an instruction to the person still
+  in the group.
+  """
+  return (
+    f"📍 {label}\n\n"
+    "You tapped this from `/forks`. The thread is bumped now — find it in the "
+    "group by its reply count.")
+
+
 def _listing_entry(n: int, info: ForkInfo) -> list[str]:
   """One branch as a list of PARAGRAPHS.
 
@@ -280,14 +422,10 @@ def _listing_entry(n: int, info: ForkInfo) -> list[str]:
   link = thread_applink(
     info.thread_id, info.chat_id, info.anchor_msg_id, info.root_msg_id)
   if info.writable:
-    # A writable branch is named by its git branch — the artifact the user
-    # reviews and merges. `fork_id` is the fallback for a branch whose
-    # workspace is already gone.
-    name = info.branch or info.fork_id
     # Not "writable" — the section header already says it, and repeating it on
     # every row buried the one qualifier that IS per-branch.
     qualifier = "sandboxed, " if info.isolated else ""
-    head = f"**{n}.** `{name}` — {qualifier}{tag}"
+    head = f"**{n}.** `{_entry_name(info)}` — {qualifier}{tag}"
   else:
     # A consult has no branch and no worktree, so there is nothing to name it
     # by; its opening prompt (below) is the identity.
@@ -344,21 +482,21 @@ def fork_listing_markdown(infos: list[ForkInfo]) -> str:
       "worktree of the project, so it can edit and test without touching your "
       "main workspace. `/consult <prompt>` opens a read-only one. Both are "
       "multi-turn and end with `/fork close`.")
-  forks = [i for i in infos if i.writable]
-  consults = [i for i in infos if not i.writable]
+  forks, consults = _grouped(infos)
+  numbers = {info: n for n, info in _numbered(infos)}
   blocks: list[str] = []
   if forks:
     blocks.append(
       f"**Forks ({len(forks)})** — writable: each has its own git worktree of "
       "the project, so its edits and tests never touch your main workspace.")
-    for n, info in enumerate(forks, 1):
-      blocks.extend(_listing_entry(n, info))
+    for info in forks:
+      blocks.extend(_listing_entry(numbers[info], info))
   if consults:
     blocks.append(
       f"**Consults ({len(consults)})** — read-only: same context and tools, "
       "no edits to the project, and no branch to merge.")
-    for n, info in enumerate(consults, 1):
-      blocks.extend(_listing_entry(n, info))
+    for info in consults:
+      blocks.extend(_listing_entry(numbers[info], info))
   if any(i.closing for i in infos):
     blocks.append(
       "A closed branch has no model process left: answer its Merge/Discard "
@@ -1517,6 +1655,57 @@ class ForkManager:
       except Exception as e:
         log.warning("fork: branch action card failed: %s", e)
     return True
+
+  async def thread_action(self, action: str, card_msg_id: str = "") -> bool:
+    """Act on a `/forks` ``▶ n`` button: bump that branch's thread.
+
+    Returns False when the action is not one of ours.
+
+    Stateless for the same reason as :meth:`branch_action` — the relay forwards
+    ONLY the button's ``action`` string, and the click can land long after the
+    card (even after a daemon restart), so the branch's identity travels in the
+    token. What the click does is post ONE line into the branch's thread: the
+    thread's reply count in the group becomes a native tap target, which is
+    the entry point no applink can provide from inside the chat that renders
+    it (a chat applink is a silent no-op there — measured 2026-12-21).
+    """
+    decoded = decode_thread_action(action)
+    if decoded is None:
+      if action.startswith(FORK_OPEN_PREFIX):
+        try:
+          await self._ch.send_card_in_thread(
+            card_msg_id,
+            cards.build_card(
+              "⚠️ Fork button expired", color="grey",
+              body=(
+                "This button was posted by an older Nemo version and no "
+                "longer works. Run `/forks` again for a listing this build "
+                "can act on."),
+              chat_id=self._chat_id))
+        except Exception as e:
+          log.warning("fork: expired open-button notice failed: %s", e)
+        return True
+      return False
+    label, root_msg_id, thread_id = decoded
+    log.info("fork open action: thread=%s label=%s", thread_id, label)
+    try:
+      await self._ch.send_text_in_thread(root_msg_id, _thread_nudge(label))
+      return True
+    except Exception as e:
+      log.warning("fork: thread nudge failed (%s): %s", root_msg_id, e)
+      if card_msg_id:
+        try:
+          await self._ch.send_card_in_thread(
+            card_msg_id,
+            cards.build_card(
+              "⚠️ Could not open the thread", color="orange",
+              body=(
+                f"`{label}` 的话题没有被戳到：{e}\n\n"
+                "滚动到它开始的那条消息，点回复数也能进去。"),
+              chat_id=self._chat_id))
+        except Exception as e2:
+          log.warning("fork: open-failure card failed: %s", e2)
+      return True
 
   @staticmethod
   def _finalise_workspace(

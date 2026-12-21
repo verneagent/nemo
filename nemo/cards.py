@@ -1770,8 +1770,13 @@ def _display_width(text: str) -> int:
 _ASKQ_BUTTON_LABEL_COLUMNS = 12
 
 
-def _clip_display(text: str, columns: int) -> str:
-  """Clip ``text`` to at most ``columns`` display columns, ``…``-terminated."""
+def clip_display(text: str, columns: int) -> str:
+  """Clip ``text`` to at most ``columns`` display columns, ``…``-terminated.
+
+  Public because the rule is a cross-module contract: every card builder that
+  puts text on a BUTTON owns the same one-line-clip constraint, and each must
+  clip the same way or the same string renders differently on two cards.
+  """
   if _display_width(text) <= columns:
     return text
   out: list[str] = []
@@ -1867,7 +1872,7 @@ def _pending_question_elements(
       check = "✓ " if label in selected_set else ""
       btn_type = "primary" if label in selected_set else "default"
       button_rows.append((
-        f"{check}{marker} · {_clip_display(label, _ASKQ_BUTTON_LABEL_COLUMNS)}",
+        f"{check}{marker} · {clip_display(label, _ASKQ_BUTTON_LABEL_COLUMNS)}",
         f"askq:{nonce}:{qidx}:{oidx}",
         btn_type,
       ))

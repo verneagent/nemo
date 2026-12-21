@@ -8,6 +8,7 @@ copy of a tiny temp project), because open() builds it. End-to-end behaviour
 
 import asyncio
 import base64
+import inspect
 import os
 import re
 import subprocess
@@ -96,6 +97,7 @@ class _ThreadChannel:
   def __init__(self, threads=True):
     self._threads = threads
     self.thread_cards = []   # (anchor, card)
+    self.thread_texts = []  # (anchor, text) — a /fork's last-resort answer path
     self.updates = []        # (mid, card)
     # One card transport: every turn card is a CardKit entity.
     self.previews = []       # (mid, text)
@@ -138,7 +140,6 @@ class _ThreadChannel:
     return True
 
   async def send_text_in_thread(self, anchor, text):
-    self.thread_texts = getattr(self, "thread_texts", [])
     self.thread_texts.append((anchor, text))
     return "om_text"
 
@@ -2190,3 +2191,235 @@ def test_control_without_the_closing_branch_the_pending_decision_has_no_entry(
   text = _listing_run(tmp_path, [done, live], check)
   assert "awaiting Merge/Discard" not in text
   assert "**Forks (1)**" in text
+
+
+# --------------------------------------------------------------------------
+# /forks — the "▶ n" button (the way IN, since the link is a no-op here)
+# --------------------------------------------------------------------------
+
+def _columns(card) -> list:
+  """Every column_set column in a card body, in order."""
+  out = []
+  for el in card.get("body", {}).get("elements", []):
+    if el.get("tag") == "column_set":
+      out.extend(el.get("columns", []))
+  return out
+
+
+def _with_manager(tmp_path, sessions, fn):
+  """``fn(mgr)`` for a manager holding `sessions` (it needs a live loop)."""
+  async def _run():
+    mgr = _mgr(_ThreadChannel(), [], tmp_path)
+    for sess in sessions:
+      mgr._forks[sess.thread_id] = sess
+    return await fn(mgr) if inspect.iscoroutinefunction(fn) else fn(mgr)
+  return asyncio.run(_run())
+
+
+def _listing_card(tmp_path, sessions, chat_id="oc_test"):
+  """The `/forks` card for `sessions`."""
+  from nemo.fork import build_listing_card
+
+  return _with_manager(
+    tmp_path, sessions,
+    lambda mgr: build_listing_card(mgr.listing(), chat_id=chat_id))
+
+
+def _listed_consult(thread_id: str, *, fork_id: str, prompt0: str):
+  sess = _listed_session(thread_id, fork_id=fork_id, branch="",
+                         writable=False, prompt0=prompt0)
+  sess.workspace = None              # a /consult has no worktree at all
+  return sess
+
+
+def test_a_forks_entry_carries_a_button_that_names_its_own_thread(tmp_path):
+  """The button IS the entry point: the applink cannot navigate from inside the
+  chat that renders it, so a listing of links alone is readable but untappable.
+
+  The caption is a NUMBER plus a clipped name — Lark clips a button to one
+  line, and the number is what ties it back to its row in the body.
+  """
+  from nemo.fork import build_listing_card, decode_thread_action
+
+  live = _listed_session("omt_live", fork_id="20261220-230622-837b2d",
+                         branch="nemo/fork-20261220-230622-837b2d")
+  consult = _listed_consult("omt_consult", fork_id="20261220-101112-999999",
+                            prompt0="what does the retry layer do")
+
+  card = _listing_card(tmp_path, [live, consult])
+
+  buttons = _card_buttons(card)
+  assert len(buttons) == 2, buttons
+  # Forks lead the body, so they lead the buttons too — and the numbering the
+  # body shows is GLOBAL, which is exactly why a consult is "2." here.
+  # The caption is the SAME timestamp the body's "opened …" cue shows: every
+  # writable branch is named ``nemo/fork-<id>``, so clipping the full name kept
+  # the shared prefix and lost the only part that differs.
+  assert buttons[0][0] == "▶ 1 · 12-20 23:06", buttons[0][0]
+  assert buttons[1][0] == "▶ 2 · 12-20 10:11", buttons[1][0]
+  assert all(a.startswith("fork_open:") for _c, a in buttons)
+  # The token carries the branch's identity, because the click arrives with
+  # NOTHING else: the label names it and the root message is where a reply
+  # lands inside its thread.
+  assert decode_thread_action(buttons[0][1]) == (
+    "nemo/fork-20261220-230622-837b2d", "om_root", "omt_live")
+  assert decode_thread_action(buttons[1][1])[2] == "omt_consult"
+  # Every button's chat id rides along, or the relay cannot route the action.
+  for col in _columns(card):
+    for btn in col["elements"]:
+      assert btn["value"]["chat_id"] == "oc_test"
+
+
+def test_the_button_number_is_the_number_the_body_shows(tmp_path):
+  """A button whose number does not appear in the body points at nothing.
+
+  Per-section numbering (1..n forks, then 1..m consults) gave two rows the
+  number ``1.`` in one card; the buttons are numbered from the SAME grouping,
+  so they cannot disagree.
+  """
+  from nemo.fork import fork_listing_markdown
+
+  fork = _listed_session("omt_fork", fork_id="20261220-230622-837b2d",
+                         branch="nemo/fork-20261220-230622-837b2d")
+  consult = _listed_consult("omt_consult", fork_id="20261220-101112-999999",
+                            prompt0="review this")
+
+  card = _listing_card(tmp_path, [consult, fork])
+  body = _with_manager(
+    tmp_path, [consult, fork],
+    lambda mgr: fork_listing_markdown(mgr.listing()))
+  numbers_in_body = re.findall(r"\*\*(\d+)\.\*\*", body)
+  assert numbers_in_body == ["1", "2"], numbers_in_body
+  button_numbers = [
+    caption.split(" · ")[0].removeprefix("▶ ")
+    for caption, _ in _card_buttons(card)]
+  assert button_numbers == numbers_in_body
+  # And the numbering is by KIND, not by registration order: the fork is the
+  # second session registered here and is still row 1.
+  assert "**Forks (1)**" in body
+
+
+def _thread_action_run(tmp_path, action, sessions, card_msg_id="om_listing"):
+  """Tap `action` on a `/forks` card; returns (channel, ok)."""
+  ch = _ThreadChannel()
+
+  async def _run():
+    mgr = _mgr(ch, [], tmp_path)
+    for sess in sessions:
+      mgr._forks[sess.thread_id] = sess
+    return await mgr.thread_action(action, card_msg_id)
+
+  return ch, asyncio.run(_run())
+
+
+def test_a_thread_button_bumps_that_branchs_thread(tmp_path):
+  """The click posts ONE line into the branch's own thread.
+
+  That is the whole mechanism: the thread's reply count in the group is then a
+  native tap target, which is the entry point no applink provides.
+  """
+  from nemo.fork import encode_thread_action
+
+  live = _listed_session("omt_live", fork_id="20261220-230622-837b2d",
+                         branch="nemo/fork-20261220-230622-837b2d")
+  action = _card_buttons(_listing_card(tmp_path, [live]))[0][1]
+  assert action == encode_thread_action(
+    "nemo/fork-20261220-230622-837b2d", "om_root", "omt_live")
+
+  ch, ok = _thread_action_run(tmp_path, action, [live])
+
+  assert ok is True
+  assert len(ch.thread_texts) == 1, ch.thread_texts
+  anchor, text = ch.thread_texts[0]
+  # Anchored at the thread's ROOT card, so the reply lands in that thread and
+  # not at the chat root.
+  assert anchor == "om_root"
+  # The nudge names the branch: read from inside the thread, the user must
+  # still know which one they landed in.
+  assert "nemo/fork-20261220-230622-837b2d" in text
+  # Nothing replaced the listing and no error card was posted.
+  assert ch.updates == []
+  assert ch.thread_cards == []
+
+
+def test_a_button_that_names_an_unknown_thread_still_says_something(tmp_path):
+  """An undecodable token is our button from an older build: the click must
+  not vanish, or the user taps and the card does nothing at all."""
+  from nemo.fork import FORK_OPEN_PREFIX
+
+  ch, ok = _thread_action_run(
+    tmp_path, f"{FORK_OPEN_PREFIX}not-base64!!", [])
+
+  assert ok is True
+  assert ch.thread_texts == []
+  assert len(ch.thread_cards) == 1
+  assert "expired" in str(ch.thread_cards[0][1]).lower()
+
+
+def test_a_thread_action_is_not_ours_when_the_prefix_is_not_ours(tmp_path):
+  """``thread_action`` must decline a merge/discard token rather than swallow
+  it, or the two button families silently shadow each other."""
+  from nemo.fork import encode_branch_action
+
+  action = encode_branch_action("fork_drop", "/proj", "nemo/fork-x", "")
+  ch, ok = _thread_action_run(tmp_path, action, [])
+
+  assert ok is False
+  assert ch.thread_cards == [] and ch.thread_texts == []
+
+
+def test_control_without_the_button_a_tap_on_the_listing_changes_nothing(tmp_path):
+  """Permanent control: the dispatch branch that answers ``fork_open:``.
+
+  Without it the relay's card action is unhandled, so tapping ``▶ 1`` posts
+  nothing and the thread is never bumped — the listing stays readable and
+  untappable, which is exactly the state before this existed.
+  """
+  live = _listed_session("omt_live", fork_id="20261220-230622-837b2d",
+                         branch="nemo/fork-20261220-230622-837b2d")
+  action = _card_buttons(_listing_card(tmp_path, [live]))[0][1]
+
+  async def _run():
+    ch = _ThreadChannel()
+    mgr = _mgr(ch, [], tmp_path)
+    mgr._forks[live.thread_id] = live
+    with mock.patch.object(ForkManager, "thread_action",
+                           lambda self, a, mid="": asyncio.sleep(
+                             0, result=False)):
+      assert await mgr.thread_action(action, "om_listing") is False
+    return ch
+
+  ch = asyncio.run(_run())
+  assert ch.thread_texts == [], "no bump, so no cue in the group"
+
+
+def test_control_per_section_numbering_puts_two_rows_on_one_number(tmp_path):
+  """Permanent control: numbering each section from 1 (what the body used to
+  do) hands two different buttons the same caption prefix, so the number —
+  the ONLY thing tying a clipped button to its row — stops identifying."""
+  from nemo import fork as fork_mod
+
+  fork = _listed_session("omt_fork", fork_id="20261220-230622-837b2d",
+                         branch="nemo/fork-20261220-230622-837b2d")
+  consult = _listed_consult("omt_consult", fork_id="20261220-101112-999999",
+                            prompt0="review this")
+
+  def per_section(infos):
+    forks, consults = fork_mod._grouped(infos)
+    return ([(n, i) for n, i in enumerate(forks, 1)]
+            + [(n, i) for n, i in enumerate(consults, 1)])
+
+  async def _run():
+    mgr = _mgr(_ThreadChannel(), [], tmp_path)
+    for sess in (fork, consult):
+      mgr._forks[sess.thread_id] = sess
+    with mock.patch.object(fork_mod, "_numbered", per_section):
+      card = fork_mod.build_listing_card(mgr.listing(), chat_id="oc_test")
+      body = fork_mod.fork_listing_markdown(mgr.listing())
+    return card, body
+
+  card, body = asyncio.run(_run())
+  captions = [c for c, _ in _card_buttons(card)]
+  assert captions[0].startswith("▶ 1 · ") and captions[1].startswith("▶ 1 · "), \
+    captions
+  assert re.findall(r"\*\*(\d+)\.\*\*", body) == ["1", "1"]

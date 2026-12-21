@@ -104,6 +104,9 @@ class _FakeChannel:
     self.token = "tok"
     self._count = 0
     self._permission_active = False
+    # Every card sent to the chat, in order — the only way to inspect a card
+    # whose CONTENT is the assertion (a `/forks` listing's links and buttons).
+    self.cards = []
 
   async def start(self):
     pass
@@ -124,6 +127,7 @@ class _FakeChannel:
     return []
 
   async def send_card(self, _chat_id, _card):
+    self.cards.append(_card)
     return "om_reply"
 
   # The Channel ABC's default implementation delegates to update_card; this
@@ -7896,6 +7900,36 @@ def _fork_info(thread_id="omt_live", *, fork_id="20261220-230622-837b2d",
     prompt0="review the auth flow")
 
 
+def _card_markdown(card) -> str:
+  """Every markdown string in a built card, joined — the card's readable body."""
+  out: list[str] = []
+
+  def walk(node):
+    if isinstance(node, dict):
+      if node.get("tag") == "markdown":
+        out.append(str(node.get("content", "")))
+      for value in node.values():
+        walk(value)
+    elif isinstance(node, list):
+      for value in node:
+        walk(value)
+
+  walk(card)
+  return "\n\n".join(out)
+
+
+def _card_buttons(card) -> list[tuple[str, str]]:
+  """(caption, action) for every button in a card, in order."""
+  out = []
+  for el in card.get("body", {}).get("elements", []):
+    if el.get("tag") != "column_set":
+      continue
+    for col in el.get("columns", []):
+      for btn in col.get("elements", []):
+        out.append((btn["text"]["content"], btn["value"]["action"]))
+  return out
+
+
 def test_forks_lists_the_branches_with_a_link_into_each(tmp_path):
   """/forks answers in the main chat with one clickable entry per branch."""
   channel = _QueuedChannel(
@@ -7906,14 +7940,23 @@ def test_forks_lists_the_branches_with_a_link_into_each(tmp_path):
     infos=[_fork_info(), _fork_info("omt_done", closing=True)])
 
   assert result == 0
-  listing_call = send.await_args_list[0]
-  text = listing_call.args[2]
+  del send
+  # The startup card is also in `channel.cards`; the listing is the one that
+  # carries the branch rows.
+  listing = [c for c in channel.cards if "Open its thread" in _card_markdown(c)]
+  assert listing, f"/forks must post a listing card, got {channel.cards}"
+  text = _card_markdown(listing[0])
   # chat + the thread's opening message — the form Lark was measured to open
   # (client/thread/open is registered on the landing page, dead in the client).
   assert "client/chat/open?openChatId=oc_test&messageId=om_anchor" in text
   assert "client/thread/open" not in text
   assert "nemo/fork-20261220-230622-837b2d" in text
   assert "awaiting Merge/Discard" in text
+  # The link is a no-op from inside this chat, so the BUTTON is the way in:
+  # one per entry, numbered to match the rows above it.
+  buttons = _card_buttons(listing[0])
+  assert [caption.split(" · ")[0] for caption, _ in buttons] == ["▶ 1", "▶ 2"]
+  assert all(action.startswith("fork_open:") for _, action in buttons)
 
 
 def test_control_without_the_forks_handler_the_token_is_posted_verbatim(
@@ -7923,15 +7966,16 @@ def test_control_without_the_forks_handler_the_token_is_posted_verbatim(
   token falls through to the dispatcher's text fallback and the user is shown
   `__forks__` instead of the listing — so the assertion is that the builder is
   what produced the reply, not that some text arrived."""
-  from nemo import agent as agent_mod
+  import nemo.fork as fork_mod
 
   channel = _QueuedChannel(
     "oc_test", [_command_message("/forks"), _command_message("/exit", "om_end")])
-  with mock.patch.object(agent_mod, "fork_listing_markdown",
+  with mock.patch.object(fork_mod, "fork_listing_markdown",
                          return_value="SENTINEL-LISTING"):
     result, send = _run_with_forks(channel, [], tmp_path, infos=[_fork_info()])
 
   assert result == 0
   posted = [c.args[2] for c in send.await_args_list]
+  posted += [_card_markdown(card) for card in channel.cards]
   assert "SENTINEL-LISTING" in posted, posted
   assert not any(p.strip() == "__forks__" for p in posted), posted
