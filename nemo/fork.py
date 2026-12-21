@@ -473,8 +473,9 @@ def _button_name(info: ForkInfo) -> str:
   return when or _entry_name(info)
 
 
-def _listing_button(n: int, info: ForkInfo) -> tuple[str, str, str]:
-  """One entry's button: ``(caption, action, style)``.
+def _listing_button(n: int, info: ForkInfo) -> tuple[str, str, str] | None:
+  """One entry's button: ``(caption, action, style)``, or None when the entry
+  has no thread to jump to (a branch adopted from git carries no thread id).
 
   The caption is a MARKER plus a clipped short name, never the entry's text:
   Lark renders a button on one clipped line, so the number is what ties it
@@ -482,11 +483,13 @@ def _listing_button(n: int, info: ForkInfo) -> tuple[str, str, str]:
   in the body, short marker on the button). The TOKEN keeps the full name: the
   nudge it posts must be able to say which branch it landed in.
   """
+  root = info.root_msg_id or info.anchor_msg_id
+  if not root or not info.thread_id:
+    return None
   name = _entry_name(info)
   return (
     f"▶ {n} · {cards.clip_display(_button_name(info), _BUTTON_NAME_COLUMNS)}",
-    encode_thread_action(name, info.root_msg_id or info.anchor_msg_id,
-                         info.thread_id),
+    encode_thread_action(name, root, info.thread_id),
     "default",
   )
 
@@ -499,7 +502,10 @@ def build_listing_card(infos: list[ForkInfo], chat_id: str = "") -> JsonObject:
   where the branch came from — project, base commit, open time — because a
   chat can fork from more than one project.
   """
-  buttons = [_listing_button(n, info) for n, info in _numbered(infos)]
+  buttons = [
+    button for n, info in _numbered(infos)
+    if (button := _listing_button(n, info)) is not None
+  ]
   return cards.build_card(
     "🍴 Branches in this chat", body=fork_listing_markdown(infos),
     color="blue", buttons=buttons, chat_id=chat_id)
@@ -605,7 +611,7 @@ def fork_listing_markdown(infos: list[ForkInfo]) -> str:
     blocks.append(
       "A branch whose session ended with a daemon restart still holds its "
       "committed work: merge or delete it with git and `/forks` stops "
-      "listing it. The `▶` button still jumps to its thread.")
+      "listing it.")
   return "\n\n".join(blocks) + "\n"
 
 
@@ -907,12 +913,16 @@ class ForkManager:
     *,
     max_forks: int = _MAX_FORKS,
     fork_root: str = "",
+    project_dir: str = "",
   ):
     self._ch = channel
     self._chat_id = chat_id
     self._notify = notify  # async: post a status line to the MAIN chat
     self._max = max_forks
     self._fork_root = fork_root or _default_fork_root(chat_id)
+    # This chat's project — scanned for fork branches git still holds but the
+    # registry never recorded (branches made before the registry existed).
+    self._project_dir = project_dir
     self._loop = asyncio.get_running_loop()
     self._forks: dict[str, ForkSession] = {}  # thread_id -> session
     self._tasks: set[asyncio.Task[None]] = set()
@@ -1022,6 +1032,24 @@ class ForkManager:
       out.append(info)
     if len(keep) != len(rows):
       _save_registry(self._fork_root, keep)
+    # Adopt the branches git still holds that the registry never saw — a
+    # branch opened by a build before this registry existed would otherwise
+    # stay invisible forever, which is the very bug this listing fixes.
+    project = self._project_dir
+    if project:
+      known = {_row_str(row, "branch") for row in keep} | skip
+      for branch in fork_workspace.list_fork_branches(project):
+        if branch in known:
+          continue
+        if fork_workspace.branch_merged(project, branch):
+          log.info("fork listing: ignoring merged branch %s", branch)
+          continue
+        out.append(ForkInfo(
+          fork_id=branch[len(fork_workspace.FORK_BRANCH_PREFIX):],
+          thread_id="", root_msg_id="", anchor_msg_id="",
+          chat_id=self._chat_id, branch=branch, worktree="", project=project,
+          base="", writable=True, isolated=False, closing=False, prompt0="",
+          dormant=True))
     return out
 
   def dormant_branch(self, thread_id: str) -> ForkInfo | None:

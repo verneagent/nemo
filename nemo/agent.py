@@ -2801,7 +2801,8 @@ async def main_loop(
   async def _fork_notify(text: str) -> None:
     await _send_response(channel, chat_id, text, db)
 
-  fork_mgr = ForkManager(channel, chat_id, _fork_notify)
+  fork_mgr = ForkManager(channel, chat_id, _fork_notify,
+                         project_dir=project_dir)
 
   def _spawn_fork(coro: Awaitable[None]) -> None:
     t = asyncio.create_task(coro)

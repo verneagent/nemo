@@ -238,6 +238,22 @@ def branch_exists(project: str, branch: str) -> bool:
     project, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}").strip())
 
 
+def list_fork_branches(project: str) -> list[str]:
+  """Every fork branch that still exists in the project's repo, sorted.
+
+  Lets `/forks` adopt a branch that predates the persisted-branch registry (or
+  whose record was lost) straight from git instead of hiding its work.
+  """
+  top = _git_out(project, "rev-parse", "--show-toplevel").strip()
+  if not top:
+    return []
+  out = _git_out(top, "for-each-ref", "--format=%(refname:short)",
+                 f"refs/heads/{FORK_BRANCH_PREFIX}*")
+  return sorted(
+    line.strip() for line in out.splitlines()
+    if line.strip().startswith(FORK_BRANCH_PREFIX))
+
+
 def branch_merged(project: str, branch: str) -> bool:
   """True if `branch` is already merged into the project's current HEAD.
 

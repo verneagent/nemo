@@ -2635,3 +2635,52 @@ def test_control_without_the_registry_a_restarted_branch_is_invisible(tmp_path):
       return mgr2.listing()
 
   assert asyncio.run(_run()) == []
+
+
+def test_a_pre_registry_fork_branch_is_adopted_from_git(tmp_path):
+  """A fork branch opened before the persisted registry existed has no record
+  at all. `/forks` adopts it straight from git (and stops listing it once it
+  is merged) — it has no known thread, so no ▶ button is offered for it."""
+  from nemo.fork import build_listing_card, fork_listing_markdown
+
+  project = _proj(tmp_path)
+  base = subprocess.run(
+    ["git", "-C", project, "rev-parse", "--abbrev-ref", "HEAD"],
+    check=True, capture_output=True, text=True).stdout.strip()
+  branch = "nemo/fork-20261220-093000-abc123"
+  subprocess.run(["git", "-C", project, "checkout", "-q", "-b", branch],
+                 check=True, capture_output=True)
+  (tmp_path / "proj" / "old.py").write_text("x = 1\n", encoding="utf-8")
+  subprocess.run(["git", "-C", project, "-c", "user.name=t", "-c",
+                  "user.email=t@t", "add", "-A"], check=True, capture_output=True)
+  subprocess.run(["git", "-C", project, "-c", "user.name=t", "-c",
+                  "user.email=t@t", "commit", "-qm", "old fork work"],
+                 check=True, capture_output=True)
+  subprocess.run(["git", "-C", project, "checkout", "-q", base],
+                 check=True, capture_output=True)
+
+  async def _run():
+    mgr = _mgr(_ThreadChannel(), [], tmp_path, project_dir=project)
+    infos = mgr.listing()
+    return (infos, fork_listing_markdown(infos),
+            build_listing_card(infos, chat_id="oc_test"))
+
+  infos, text, card = asyncio.run(_run())
+  assert len(infos) == 1, infos
+  info = infos[0]
+  assert info.dormant is True
+  assert info.branch == branch
+  assert info.fork_id == "20261220-093000-abc123"
+  assert info.thread_id == "" and info.root_msg_id == ""
+  assert branch in text
+  assert "committed — session ended" in text
+  assert f"git merge --no-ff {branch}" in text
+  assert f"git branch -D {branch}" in text
+  assert "opened 12-20 09:30" in text
+  assert _card_buttons(card) == [], "no thread to jump to"
+
+  subprocess.run(
+    ["git", "-C", project, "-c", "user.name=t", "-c", "user.email=t@t",
+     "merge", "--no-ff", "-q", "-m", "merge", branch],
+    check=True, capture_output=True)
+  assert asyncio.run(_run())[0] == []
