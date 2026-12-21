@@ -185,6 +185,35 @@ def get_chat_info(token: str, chat_id: str) -> JsonObject:
 CARD_MSG_USER_CONTENT = "user_card_content"
 
 
+def get_message_items(token: str, message_id: str, *,
+                      card_msg_content_type: str | None = None
+                      ) -> list[JsonObject]:
+  """Every item Lark returns for one message id, in order.
+
+  One id can answer with MORE than one message: a merged forward
+  (``msg_type == "merge_forward"``) comes back as its container FIRST — whose
+  ``body.content`` is the literal placeholder ``"Merged and Forwarded
+  Message"``, not JSON — followed by every forwarded message, each with its
+  own body, ``chat_id`` and ``thread_id`` (verified live 2026-12-21 on a
+  forwarded fork thread). Callers that need a forward's content must read the
+  tail; :func:`get_message` keeps only the container.
+  """
+  url = f"{BASE_URL}/im/v1/messages/{message_id}"
+  if card_msg_content_type:
+    url += f"?card_msg_content_type={urllib.parse.quote(card_msg_content_type)}"
+  data = _request(url, token)
+  if data.get("code") != 0:
+    # A non-zero code is an API failure, not an empty message. Callers treat
+    # [] as "no text" and degrade silently, so name the failure here — a
+    # rejected card_msg_content_type or a permission error would otherwise
+    # look identical to a deleted message.
+    log.warning("get_message(%s) failed: code=%s msg=%s",
+                message_id, data.get("code"), data.get("msg", ""))
+    return []
+  items = data.get("data", {}).get("items", [])
+  return [item for item in items if isinstance(item, dict)]
+
+
 def get_message(token: str, message_id: str, *,
                 card_msg_content_type: str | None = None) -> JsonObject:
   """Fetch a message by ID. Returns the message item dict.
@@ -194,20 +223,12 @@ def get_message(token: str, message_id: str, *,
   unrecoverable. Passing ``card_msg_content_type="user_card_content"``
   returns the original card JSON instead (1.0 vs 2.0 told apart by the
   ``schema`` field). The parameter only affects card messages.
+
+  A merged forward answers with several items and this returns the container
+  only — use :func:`get_message_items` for the forwarded messages.
   """
-  url = f"{BASE_URL}/im/v1/messages/{message_id}"
-  if card_msg_content_type:
-    url += f"?card_msg_content_type={urllib.parse.quote(card_msg_content_type)}"
-  data = _request(url, token)
-  if data.get("code") != 0:
-    # A non-zero code is an API failure, not an empty message. Callers treat
-    # {} as "no text" and degrade silently, so name the failure here — a
-    # rejected card_msg_content_type or a permission error would otherwise
-    # look identical to a deleted message.
-    log.warning("get_message(%s) failed: code=%s msg=%s",
-                message_id, data.get("code"), data.get("msg", ""))
-    return {}
-  items = data.get("data", {}).get("items", [])
+  items = get_message_items(token, message_id,
+                            card_msg_content_type=card_msg_content_type)
   return items[0] if items else {}
 
 

@@ -294,7 +294,8 @@ def _to_incoming(
   # Enrich: expand merge_forward (folder) messages
   if msg_type == "merge_forward" and event.message_id and token:
     try:
-      text = _expand_merge_forward(token, event.message_id) or text
+      text = _expand_merge_forward(
+        token, event.message_id, chat_id=event.chat_id) or text
     except Exception as e:
       log.warning("Failed to expand merge_forward: %s", e)
 
@@ -446,32 +447,64 @@ def _extract_post_text(content: JsonObject) -> str:
   return text or "[post]"
 
 
-def _expand_merge_forward(token: str, message_id: str) -> str:
-  """Expand a merge_forward (folder) message into readable text."""
-  msg = lark_api.get_message(token, message_id)
-  body = msg.get("body", {})
-  content_str = body.get("content", "{}") if isinstance(body, dict) else "{}"
+def _expand_merge_forward(token: str, message_id: str,
+                          chat_id: str = "") -> str:
+  """Expand a merged-forward (folder) message into readable text.
+
+  Lark answers a forward with one item PER message: the container first —
+  whose ``body.content`` is the literal placeholder ``"Merged and Forwarded
+  Message"``, NOT json — then every forwarded message with its own body,
+  ``chat_id`` and ``thread_id``. Parsing the container is all the old code
+  did, so ``json.loads`` threw on every forward and the model received
+  ``[folder message: could not parse]`` with none of the content (2026-12-21,
+  oc_9db72…: a forwarded fork thread — three messages, one of them a card —
+  arrived as that single line).
+
+  Returns ``""`` when nothing could be expanded, so the caller keeps whatever
+  text the relay extracted instead of replacing it with an empty string.
+  """
+  items = lark_api.get_message_items(
+    token, message_id,
+    card_msg_content_type=lark_api.CARD_MSG_USER_CONTENT)
+  forwarded = items[1:]
+  if not forwarded:
+    return ""
+
+  header = f"[Forwarded collection: {len(forwarded)} messages]"
+  # One forward is normally one thread of one chat; naming the source is what
+  # lets the model tell "context from there" apart from "what I am replying
+  # to here". A mixed forward simply gets no source line.
+  sources = {(str(i.get("chat_id", "")), str(i.get("thread_id", "")))
+             for i in forwarded}
+  if len(sources) == 1:
+    src_chat, src_thread = next(iter(sources))
+    if src_chat and src_chat != chat_id:
+      header += f" from chat {src_chat}"
+    if src_thread:
+      header += f", thread {src_thread}"
+
+  blocks = [header]
+  for index, item in enumerate(forwarded, start=1):
+    # Cards go through the SAME file-backed reference the quoted-card path
+    # uses, so a large forwarded card is read on demand instead of pasted
+    # into every prompt. Each item's own chat namespaces its artifact.
+    body = _message_reference(
+      item,
+      chat_id=str(item.get("chat_id", "")),
+      message_id=str(item.get("message_id", message_id)),
+    ) or "[no readable content]"
+    blocks.append(f"--- {index} ---\n{body}")
+
+  expanded = "\n\n".join(blocks)
   try:
-    content = json.loads(content_str) if isinstance(content_str, str) else {}
-  except (json.JSONDecodeError, TypeError):
-    return "[folder message: could not parse]"
-
-  # merge_forward content has sub messages inline or as IDs
-  # Try to extract text from the content directly
-  if isinstance(content, dict):
-    # Some formats have "title" and "messages" or "message_id_list"
-    title = content.get("title", "")
-    parts: list[str] = []
-    if title:
-      parts.append(f"[folder: {title}]")
-
-    # If content has inline text
-    for key in ("text", "content"):
-      if key in content and isinstance(content[key], str):
-        parts.append(content[key])
-        return "\n".join(parts)
-
-  return f"[folder message]"
+    # The size policy applies exactly ONCE to the collection: cards inside it
+    # are already references, so this only ever materialises the (plain-text)
+    # remainder when a forward is large.
+    return card_doc.text_reference(
+      expanded, chat_id=chat_id, message_id=message_id)
+  except Exception as e:
+    log.warning("Forward collection reference failed (%s): %s", message_id, e)
+    return expanded
 
 
 class LarkChannel(Channel):

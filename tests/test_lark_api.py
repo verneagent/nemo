@@ -841,3 +841,54 @@ def test_download_image(tmp_path):
   assert path.endswith("img_key_123.png")
   import os
   assert os.path.isfile(path)
+
+
+# ---------------------------------------------------------------------------
+# get_message_items — one id can answer with several messages
+# ---------------------------------------------------------------------------
+
+def _forward_response() -> dict:
+  return {"code": 0, "data": {"items": [
+    {"message_id": "om_box", "msg_type": "merge_forward",
+     "body": {"content": "Merged and Forwarded Message"}},
+    {"message_id": "om_a", "msg_type": "text", "chat_id": "oc_there",
+     "thread_id": "omt_1", "body": {"content": "{\"text\":\"第一条\"}"}},
+    {"message_id": "om_b", "msg_type": "text", "chat_id": "oc_there",
+     "thread_id": "omt_1", "body": {"content": "{\"text\":\"第二条\"}"}},
+  ]}}
+
+
+def test_get_message_items_returns_every_item():
+  """A merged forward comes back as its container followed by every forwarded
+  message; a reader that keeps only the first sees none of the thread."""
+  with mock.patch("urllib.request.urlopen",
+                  return_value=_mock_response(_forward_response())):
+    items = api.get_message_items("tok", "om_box")
+  assert [i["message_id"] for i in items] == ["om_box", "om_a", "om_b"]
+  assert items[0]["body"]["content"] == "Merged and Forwarded Message"
+  assert items[1]["thread_id"] == "omt_1"
+
+
+def test_get_message_items_passes_the_card_parameter():
+  with mock.patch("urllib.request.urlopen",
+                  return_value=_mock_response(_forward_response())) as m:
+    api.get_message_items("tok", "om_box",
+                          card_msg_content_type=api.CARD_MSG_USER_CONTENT)
+  assert "card_msg_content_type=user_card_content" in m.call_args[0][0].full_url
+
+
+def test_get_message_items_on_an_error_is_an_empty_list():
+  with mock.patch("urllib.request.urlopen",
+                  return_value=_mock_response({"code": 230001})):
+    assert api.get_message_items("tok", "om_box") == []
+
+
+def test_control_get_message_alone_loses_every_forwarded_message():
+  """The pre-fix call: get_message keeps items[0], which for a forward is
+  the placeholder container — so the forwarded thread was unreachable."""
+  with mock.patch("urllib.request.urlopen",
+                  return_value=_mock_response(_forward_response())):
+    container = api.get_message("tok", "om_box")
+  assert container["message_id"] == "om_box"
+  assert container["body"]["content"] == "Merged and Forwarded Message"
+  assert "thread_id" not in container

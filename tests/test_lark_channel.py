@@ -10,12 +10,14 @@ import pytest
 
 from nemo.agent_factory import MediaVision
 from nemo.channel import IncomingMessage
+from nemo.lark import api as lark_api
 from nemo.lark import card_doc
 from nemo.lark.events import LarkEvent, LarkEventStream
 from nemo.lark_channel import (
   EDGE_403_COOLDOWN,
   LarkChannel,
   _entity_answer_text,
+  _expand_merge_forward,
   _extract_message_text,
   _to_incoming,
 )
@@ -2615,3 +2617,87 @@ def test_control_a_generic_business_error_on_the_done_put_replaces_the_card():
                            chat_id=ch.chat_id), force=True))
 
   assert result == CardRef(message_id="om_new", card_id="card_new")
+
+
+# ---------------------------------------------------------------------------
+# Merged-forward (folder) expansion
+# ---------------------------------------------------------------------------
+
+# What Lark actually puts in a forward's container: a placeholder string, NOT
+# json. Verified live 2026-12-21 on a forwarded fork thread.
+_FORWARD_CONTAINER = {
+  "message_id": "om_box",
+  "msg_type": "merge_forward",
+  "chat_id": "oc_here",
+  "body": {"content": "Merged and Forwarded Message"},
+}
+
+
+def _forwarded(*items) -> list:
+  return [_FORWARD_CONTAINER, *items]
+
+
+def _text_item(message_id: str, text: str, *,
+               chat_id: str = "oc_there", thread_id: str = "omt_1") -> dict:
+  return {
+    "message_id": message_id, "msg_type": "text",
+    "chat_id": chat_id, "thread_id": thread_id,
+    "body": {"content": json.dumps({"text": text})},
+  }
+
+
+@mock.patch("nemo.lark_channel.lark_api.get_message_items")
+def test_a_forwarded_thread_reaches_the_model_with_its_content(mock_items):
+  """A forward answers with the container PLUS every forwarded message. The
+  model must receive the thread, not the container (2026-12-21: a forwarded
+  fork thread arrived as "[folder message: could not parse]")."""
+  mock_items.return_value = _forwarded(
+    _text_item("om_a", "第一条消息"),
+    _text_item("om_b", "第二条消息"),
+  )
+  out = _expand_merge_forward(TOKEN, "om_box", chat_id="oc_here")
+  assert "[Forwarded collection: 2 messages]" in out
+  assert "from chat oc_there, thread omt_1" in out
+  assert "第一条消息" in out and "第二条消息" in out
+  assert "Merged and Forwarded Message" not in out
+  assert "could not parse" not in out
+
+
+@mock.patch("nemo.lark_channel.lark_api.get_message_items")
+def test_a_forward_asks_lark_for_the_original_card_json(mock_items):
+  """Forwarded items include cards, and a card is lossy without
+  card_msg_content_type=user_card_content (a title plus placeholders)."""
+  mock_items.return_value = _forwarded(_text_item("om_a", "x"))
+  _expand_merge_forward(TOKEN, "om_box")
+  assert mock_items.call_args.kwargs["card_msg_content_type"] == (
+    lark_api.CARD_MSG_USER_CONTENT)
+
+
+@mock.patch("nemo.lark_channel.lark_api.get_message_items")
+def test_a_forward_with_nothing_forwarded_keeps_the_relay_text(mock_items):
+  """Container only: nothing was expanded, so return "" and let the caller
+  keep whatever the relay extracted rather than blanking the message."""
+  mock_items.return_value = [_FORWARD_CONTAINER]
+  assert _expand_merge_forward(TOKEN, "om_box", chat_id="oc_here") == ""
+
+
+def test_control_parsing_the_container_is_what_lost_a_forward():
+  """The pre-fix reader parsed the container's body.content. On a real
+  forward that string is the placeholder, so json.loads threw and the
+  model got one unreadable line — the container alone can never yield the
+  thread."""
+  with pytest.raises(json.JSONDecodeError):
+    json.loads(_FORWARD_CONTAINER["body"]["content"])
+
+
+@mock.patch("nemo.lark_channel.lark_api.get_message_items")
+def test_a_forwarded_message_is_enriched_end_to_end(mock_items):
+  """The _to_incoming wiring: a merge_forward event is replaced by the
+  collection, and the source chat is passed so a same-chat forward is not
+  mislabelled as coming from elsewhere."""
+  mock_items.return_value = _forwarded(_text_item("om_a", "话题里的内容"))
+  msg = _to_incoming(
+    _make_event(msg_type="merge_forward", text="[folder message]"),
+    token=TOKEN)
+  assert "话题里的内容" in msg.text
+  assert "oc_there" in msg.text
