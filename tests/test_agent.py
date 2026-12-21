@@ -7889,6 +7889,7 @@ def _fork_info(thread_id="omt_live", *, fork_id="20261220-230622-837b2d",
 
   return ForkInfo(
     fork_id=fork_id, thread_id=thread_id, root_msg_id="om_root",
+    anchor_msg_id="om_anchor",
     chat_id="oc_test", branch=f"nemo/fork-{fork_id}",
     worktree=f"/forks/{fork_id}", project="/proj", base="e84add2aacf0",
     writable=True, isolated=False, closing=closing,
@@ -7907,8 +7908,10 @@ def test_forks_lists_the_branches_with_a_link_into_each(tmp_path):
   assert result == 0
   listing_call = send.await_args_list[0]
   text = listing_call.args[2]
-  assert "client/thread/open?threadId=omt_live" in text
-  assert "client/thread/open?threadId=omt_done" in text
+  # chat + the thread's opening message — the form Lark was measured to open
+  # (client/thread/open is registered on the landing page, dead in the client).
+  assert "client/chat/open?openChatId=oc_test&messageId=om_anchor" in text
+  assert "client/thread/open" not in text
   assert "nemo/fork-20261220-230622-837b2d" in text
   assert "awaiting Merge/Discard" in text
 

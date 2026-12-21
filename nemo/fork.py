@@ -72,22 +72,43 @@ def _new_fork_id() -> str:
   return f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
 
 
-# The Lark applink that opens one of a chat's threads, so a listing can be
-# clicked INTO instead of read. Verified against the applink landing page
-# 2026-12-20, which is the only server-side signal available (the client
-# renders the target, so nothing here can prove a click): `client/thread/open`
-# is a REGISTERED path — it renders "Opening Feishu" — while an unregistered
-# one (`client/message/open`) renders "This page is unavailable", and
-# `client/chat/open?openChatId=…` renders "Opening chat in Feishu". The
-# chat-level form is the fallback when a thread id is missing.
-THREAD_APPLINK = "https://applink.feishu.cn/client/thread/open"
+# The Lark applink a `/forks` entry uses to jump into a branch's thread.
+#
+# Chosen by CLICKING, not by reading the applink landing page: the landing page
+# only proves a path is REGISTERED, and `client/thread/open` renders
+# "Opening Feishu" while the client then does nothing at all. Measured live on
+# Lark (international) on 2026-12-21 across seven diagnostic cards:
+#   - `client/thread/open?threadId=…` — dead in EVERY form: markdown link,
+#     bare URL, V2 button, both applink hosts, with and without openChatId.
+#   - `client/chat/open?openChatId=…` — OPENS, but only when the target chat is
+#     not the chat the card is being read in. From inside the target chat every
+#     form is a silent no-op (a "加载中" toast and nothing else), even with a
+#     `messageId` far above the viewport — so a listing posted in its OWN chat
+#     cannot navigate by link, and an entry must also say WHERE in the group its
+#     thread starts.
+#   - `messageId` adds nothing observable either way (the one cross-chat target
+#     had a single message), so it is carried anyway: it is the documented
+#     locate parameter and costs nothing.
 CHAT_APPLINK = "https://applink.feishu.cn/client/chat/open"
+THREAD_APPLINK = "https://applink.feishu.cn/client/thread/open"
 
 
-def thread_applink(thread_id: str, chat_id: str = "") -> str:
-  """The link that opens one branch's Lark thread (chat page without one)."""
-  if not thread_id:
-    return f"{CHAT_APPLINK}?openChatId={quote(chat_id, safe='')}"
+def thread_applink(thread_id: str, chat_id: str = "",
+                   anchor_msg_id: str = "", root_msg_id: str = "") -> str:
+  """The link that opens one branch's Lark thread.
+
+  Preference follows what the client was measured to honour: chat + message
+  first — the message that STARTED the thread, so landing on it shows the
+  thread's reply count and opens on tap — then the bare chat page, then the
+  thread path (only for a caller with no chat id; it is also the form a Feishu
+  rather than Lark client may implement).
+  """
+  if chat_id:
+    target = anchor_msg_id or root_msg_id
+    url = f"{CHAT_APPLINK}?openChatId={quote(chat_id, safe='')}"
+    if target:
+      url += f"&messageId={quote(target, safe='')}"
+    return url
   return f"{THREAD_APPLINK}?threadId={quote(thread_id, safe='')}"
 
 
@@ -217,6 +238,10 @@ class ForkInfo:
   fork_id: str
   thread_id: str
   root_msg_id: str
+  # The message the thread was opened FROM — the link target, because a thread
+  # has no applink of its own on Lark and landing on its root message is the
+  # closest thing to "open the thread".
+  anchor_msg_id: str
   chat_id: str
   branch: str            # "" for a branch with no worktree
   worktree: str          # "" once the workspace is gone
@@ -252,7 +277,8 @@ def _listing_entry(n: int, info: ForkInfo) -> list[str]:
   """
   state = "closed, awaiting Merge/Discard" if info.closing else "live"
   tag = f"<font color='{'orange' if info.closing else 'green'}'>{state}</font>"
-  link = thread_applink(info.thread_id, info.chat_id)
+  link = thread_applink(
+    info.thread_id, info.chat_id, info.anchor_msg_id, info.root_msg_id)
   if info.writable:
     # A writable branch is named by its git branch — the artifact the user
     # reviews and merges. `fork_id` is the fallback for a branch whose
@@ -270,7 +296,10 @@ def _listing_entry(n: int, info: ForkInfo) -> list[str]:
   detail = []
   when = _opened_at(info.fork_id)
   if when:
-    detail.append(f"opened {when}")
+    # The link is a no-op from inside this chat (measured 2026-12-21), so the
+    # entry must also be findable by eye: a branch's thread STARTS at the
+    # message it was opened from, which is this branch's creation time.
+    detail.append(f"opened {when} — its thread starts at that message")
   if info.base:
     detail.append(f"base {info.base[:7]}")
   # The worktree only for a CLOSED branch: a live one is entered through its
@@ -297,6 +326,10 @@ def fork_listing_markdown(infos: list[ForkInfo]) -> str:
   only reachable from inside that thread — the branch's commands, its cards
   and its follow-ups all live there, and before this the only way to find one
   was to scroll the group or run a daemon-ending command and read its refusal.
+  The link works from any chat EXCEPT this one (a client no-op when the target
+  chat is the chat you are reading), so each entry also states the time its
+  thread starts at — the one cue that works by eye, in the place the listing
+  is actually read.
 
   The two kinds are SECTIONS, not a flag on each row: `/fork` and `/consult`
   differ in what they can do to the project (a worktree you merge, or nothing
@@ -695,6 +728,7 @@ class ForkManager:
         fork_id=sess.fork_id,
         thread_id=sess.thread_id,
         root_msg_id=sess.root_msg_id,
+        anchor_msg_id=sess.anchor_msg_id,
         chat_id=sess.chat_id,
         branch=ws.branch if ws is not None else "",
         worktree=ws.path if ws is not None else "",

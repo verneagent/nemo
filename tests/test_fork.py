@@ -1986,6 +1986,7 @@ def _listed_session(thread_id: str, *, fork_id: str, branch: str,
   return ForkSession(
     agent=mock.Mock(), root_msg_id="om_root", thread_id=thread_id,
     chat_id="oc_test", prompt0=prompt0, fork_id=fork_id, workspace=ws,
+    anchor_msg_id=f"om_anchor_{thread_id}",
     writable=writable, isolated=isolated, closing=closing)
 
 
@@ -2021,13 +2022,21 @@ def test_the_forks_listing_links_every_branch_into_its_thread(tmp_path):
 
   text = _listing_run(tmp_path, [live, done], check)
 
-  assert "client/thread/open?threadId=omt_live" in text
-  assert "client/thread/open?threadId=omt_done" in text
+  # The measured-good form: the chat PLUS the message that started the thread.
+  # `client/thread/open` is registered on the applink landing page and dead in
+  # the client, so the link must not name a thread path at all.
+  assert ("client/chat/open?openChatId=oc_test&messageId=om_anchor_omt_live"
+          in text)
+  assert ("client/chat/open?openChatId=oc_test&messageId=om_anchor_omt_done"
+          in text)
+  assert "client/thread/open" not in text
   assert "nemo/fork-20261220-230622-837b2d" in text
   # The state the rest of the chat cannot see at all.
   assert "closed, awaiting Merge/Discard" in text
-  # The fork id IS the creation timestamp — the only clock a session has.
-  assert "opened 12-20 23:06" in text
+  # The fork id IS the creation timestamp — the only clock a session has — and
+  # the link is a no-op from inside this chat, so the timestamp also has to
+  # tell the reader WHERE in the group the thread starts.
+  assert "opened 12-20 23:06 — its thread starts at that message" in text
   # A multi-line prompt collapses to one line; the grey note stays single.
   assert "review the auth flow" in text
   for line in text.splitlines():
@@ -2062,7 +2071,8 @@ def test_the_listing_separates_forks_from_consults(tmp_path):
   assert "what does the retry layer do" in text
   assert "`20261220-101112-999999`" not in text
   # Both are still clickable, and each is numbered within its own section.
-  assert "threadId=omt_fork" in text and "threadId=omt_consult" in text
+  assert "messageId=om_anchor_omt_fork" in text
+  assert "messageId=om_anchor_omt_consult" in text
 
 
 def test_a_kind_with_no_branches_gets_no_header(tmp_path):
@@ -2112,32 +2122,48 @@ def test_an_empty_listing_says_how_to_open_one(tmp_path):
 def test_a_thread_link_is_escaped_and_degrades_to_the_chat_page():
   from nemo import fork
 
+  # The anchor message id is quoted like every other id: a pathological one
+  # must not escape the query string.
+  assert fork.thread_applink("omt a/b", "oc_x", "om a/b") == (
+    "https://applink.feishu.cn/client/chat/open?openChatId=oc_x"
+    "&messageId=om%20a%2Fb")
+  # A session whose anchor is unknown falls back to the thread's root card as
+  # the locate target.
+  assert fork.thread_applink("omt_a", "oc_x", "", "om_root") == (
+    "https://applink.feishu.cn/client/chat/open?openChatId=oc_x"
+    "&messageId=om_root")
+  # With no chat id the chat page is impossible, so the thread path is the
+  # only link left — and the form a Feishu (rather than Lark) client may
+  # implement.
   assert fork.thread_applink("omt a/b") == (
     "https://applink.feishu.cn/client/thread/open?threadId=omt%20a%2Fb")
-  # No thread id yet (the root card has not come back) → the chat page.
-  assert fork.thread_applink("", "oc_x") == (
-    "https://applink.feishu.cn/client/chat/open?openChatId=oc_x")
 
 
-def test_control_without_the_thread_link_the_card_names_threads_it_cannot_open(
+def test_control_without_the_chat_message_link_the_card_names_a_thread_lark_never_opens(
   tmp_path,
 ):
-  """Permanent control: the chat page is clickable too, so only a per-thread
-  link makes the listing an entry INTO each branch."""
+  """Permanent control: `client/thread/open` is a REGISTERED applink path (its
+  landing page says "Opening Feishu") and the client still does nothing when
+  it is clicked, so a listing built on it links something no tap can reach."""
   from nemo import fork
   from nemo.fork import fork_listing_markdown
+
+  def landing_page_applink(thread_id, chat_id="", anchor_msg_id="",
+                           root_msg_id=""):
+    if not chat_id:
+      return fork.THREAD_APPLINK + f"?threadId={thread_id}"
+    return fork.CHAT_APPLINK + f"?openChatId={chat_id}"
 
   live = _listed_session("omt_live", fork_id="20261220-230622-837b2d",
                          branch="nemo/fork-20261220-230622-837b2d")
 
   def check(mgr):
-    with mock.patch.object(
-      fork, "thread_applink",
-      lambda thread_id, chat_id="": fork.CHAT_APPLINK + "?openChatId=oc_test"):
+    with mock.patch.object(fork, "thread_applink", landing_page_applink):
       return fork_listing_markdown(mgr.listing())
 
   text = _listing_run(tmp_path, [live], check)
-  assert "threadId=" not in text
+  assert "client/chat/open?openChatId=oc_test" in text
+  assert "messageId=" not in text
 
 
 def test_control_without_the_closing_branch_the_pending_decision_has_no_entry(
