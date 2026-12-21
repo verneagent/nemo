@@ -1981,13 +1981,14 @@ def test_a_deferred_card_with_an_unreadable_diff_still_explains_the_worktree(
 
 def _listed_session(thread_id: str, *, fork_id: str, branch: str,
                     closing: bool = False, writable: bool = True,
-                    isolated: bool = False, prompt0: str = "go"):
+                    isolated: bool = False, prompt0: str = "go",
+                    project: str = "/proj"):
   """A registered session with a real workspace shape (no subprocess)."""
   from nemo.fork import ForkSession
   from nemo.fork_workspace import ForkWorkspace
 
   ws = ForkWorkspace(
-    path=f"/forks/{fork_id}", project="/proj", branch=branch,
+    path=f"/forks/{fork_id}", project=project, branch=branch,
     worktree_top=f"/forks/{fork_id}", base="e84add2aacf065396e",
     meta_path=f"/forks/{fork_id}.json")
   return ForkSession(
@@ -2009,7 +2010,8 @@ def _listing_run(tmp_path, sessions, fn):
 
 def test_the_forks_listing_names_each_branch_and_where_it_came_from(tmp_path):
   """/forks rows are compact and high-signal: branch + state, origin
-  (project, base commit, open time), and the prompt that started it.
+  (base commit + open time; project only across projects), and the prompt
+  that started it.
 
   No applink: `client/thread/open` is dead and `client/chat/open` is a silent
   no-op from inside the chat rendering the card (measured 2026-12-21), so a
@@ -2034,14 +2036,40 @@ def test_the_forks_listing_names_each_branch_and_where_it_came_from(tmp_path):
   assert "nemo/fork-20261220-230622-837b2d" in text
   # The state the rest of the chat cannot see at all.
   assert "closed, awaiting Merge/Discard" in text
-  # Where the branch came from: project, base commit, open time — the one
-  # thing that tells branches from different projects apart.
-  assert "from `/proj` @ e84add2 · opened 12-20 23:06" in text
-  assert "from `/proj` @ e84add2 · opened 12-19 09:15" in text
+  # Origin on a SINGLE-project chat: base commit + open time, and NO project
+  # path — both rows share the chat's one project, so repeating it on every
+  # line is noise.
+  assert "base e84add2 · opened 12-20 23:06" in text
+  assert "base e84add2 · opened 12-19 09:15" in text
+  assert "from `/proj`" not in text
   # A multi-line prompt collapses to one line; the grey note stays single.
   assert "review the auth flow" in text
   for line in text.splitlines():
     assert line.count("<font") == line.count("</font>"), line
+
+
+def test_the_listing_shows_from_only_when_branches_span_projects(tmp_path):
+  """`from` is the one thing that tells rows from DIFFERENT projects apart.
+
+  A chat can `/cd` and fork from another project, and dormant branches keep
+  their own project across restarts — so a listing that spans several
+  projects names each row's project; a single-project listing drops it.
+  """
+  from nemo.fork import fork_listing_markdown
+
+  a = _listed_session(
+    "omt_a", fork_id="20261220-230622-837b2d",
+    branch="nemo/fork-20261220-230622-837b2d", project="/proj-a")
+  b = _listed_session(
+    "omt_b", fork_id="20261219-091500-abcdef",
+    branch="nemo/fork-20261219-091500-abcdef", project="/proj-b")
+
+  def check(mgr):
+    return fork_listing_markdown(mgr.listing())
+
+  text = _listing_run(tmp_path, [a, b], check)
+  assert "from `/proj-a` @ e84add2 · opened 12-20 23:06" in text
+  assert "from `/proj-b` @ e84add2 · opened 12-19 09:15" in text
 
 
 def test_the_listing_collapses_the_home_directory_in_origin(tmp_path):
@@ -2080,9 +2108,9 @@ def test_the_listing_separates_forks_from_consults(tmp_path):
   # A consult has no branch to name it by — its prompt is the identity.
   assert "what does the retry layer do" in text
   assert "`20261220-101112-999999`" not in text
-  # The fork carries its origin (project + base + open time); a consult has no
-  # workspace, so its origin is the open time alone.
-  assert "from `/proj` @ e84add2 · opened 12-20 23:06" in text
+  # The fork carries its origin (base + open time on a one-project chat); a
+  # consult has no workspace, so its origin is the open time alone.
+  assert "base e84add2 · opened 12-20 23:06" in text
   assert "opened 12-20 10:11" in text
 
 

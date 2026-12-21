@@ -512,8 +512,9 @@ def build_listing_card(infos: list[ForkInfo], chat_id: str = "") -> JsonObject:
 
   The button is the way into a branch's thread (see the note above: no
   applink can navigate inside the chat that renders the card). Every row says
-  where the branch came from — project, base commit, open time — because a
-  chat can fork from more than one project.
+  where the branch came from — base commit, open time, and the project ONLY
+  when the listing spans more than one project (a chat can `/cd` and fork from
+  several, but repeating the one path on every row is noise).
   """
   buttons = [
     button for n, info in _numbered(infos)
@@ -534,12 +535,18 @@ def _thread_nudge(label: str, mention_open_id: str = "") -> str:
   return f"{_mention_at(mention_open_id)}📍 `{label}` — bumped from `/forks`."
 
 
-def _listing_entry(n: int, info: ForkInfo) -> list[str]:
+def _listing_entry(
+  n: int, info: ForkInfo, *, show_project: bool = True,
+) -> list[str]:
   """One branch as a list of PARAGRAPHS — name/state, origin, prompt.
 
   Separate paragraphs, joined with blank lines by the caller: an inline
   ``<font>`` may not span a blank line (Lark leaks a bare ``</font>``), and two
   entries must never merge into one paragraph.
+
+  ``show_project`` is False when every row comes from the same project: the
+  path then repeats the chat's own context on every line and is dropped, while
+  the base commit and open time stay.
   """
   if info.dormant:
     state, color = "committed — session ended", "grey"
@@ -559,10 +566,12 @@ def _listing_entry(n: int, info: ForkInfo) -> list[str]:
     head = f"**{n}.** {tag}"
   blocks = [head]
   origin = ""
-  if info.project:
+  if show_project and info.project:
     origin = f"from `{_short_path(info.project)}`"
     if info.base:
       origin += f" @ {info.base[:7]}"
+  elif info.base:
+    origin = f"base {info.base[:7]}"
   when = _opened_at(info.fork_id)
   if when:
     origin = f"{origin} · opened {when}" if origin else f"opened {when}"
@@ -596,9 +605,10 @@ def fork_listing_markdown(infos: list[ForkInfo]) -> str:
   differ in what they can do to the project (a worktree you merge, or nothing
   to merge) and in how you end them, so one interleaved list made a consult
   look like a fork you had forgotten to close. A kind with no branches gets no
-  header at all — an empty section is noise. Each row carries its origin
-  (project + base + open time), the one thing that tells branches from
-  different projects apart.
+  header at all — an empty section is noise. Each row carries its origin:
+  base commit + open time, plus the project ONLY when the listing spans more
+  than one project (that is when ``from`` actually disambiguates rows; on a
+  single-project chat it just repeated the current directory on every line).
   """
   if not infos:
     return (
@@ -607,15 +617,18 @@ def fork_listing_markdown(infos: list[ForkInfo]) -> str:
       "`/consult <prompt>` — read-only. Both are multi-turn; `/fork close` ends one.")
   forks, consults = _grouped(infos)
   numbers = {info: n for n, info in _numbered(infos)}
+  show_project = len({info.project for info in infos if info.project}) > 1
   blocks: list[str] = []
   if forks:
     blocks.append(f"**Forks ({len(forks)})** · writable, own git worktree")
     for info in forks:
-      blocks.extend(_listing_entry(numbers[info], info))
+      blocks.extend(_listing_entry(
+        numbers[info], info, show_project=show_project))
   if consults:
     blocks.append(f"**Consults ({len(consults)})** · read-only, no branch to merge")
     for info in consults:
-      blocks.extend(_listing_entry(numbers[info], info))
+      blocks.extend(_listing_entry(
+        numbers[info], info, show_project=show_project))
   if any(i.closing for i in infos):
     blocks.append(
       "Closed branch: answer its Merge/Discard card, or `/fork close` in its "

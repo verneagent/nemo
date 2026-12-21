@@ -8067,8 +8067,10 @@ def test_forks_lists_the_branches_with_a_button_for_each(tmp_path):
   text = _card_markdown(listing[0])
   assert "nemo/fork-20261220-230622-837b2d" in text
   assert "awaiting Merge/Discard" in text
-  # Where the branch came from: project, base commit, open time.
-  assert "from `/proj` @ e84add2 · opened 12-20 23:06" in text
+  # Where the branch came from: base commit + open time; the single project
+  # path is omitted (one project in this chat).
+  assert "base e84add2 · opened 12-20 23:06" in text
+  assert "from `/proj`" not in text
   # No dead link: the applink is a silent no-op from inside this chat.
   assert "applink" not in text
   # The BUTTON is the way in: one per entry, numbered to match the rows above.
