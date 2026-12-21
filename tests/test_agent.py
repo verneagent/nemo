@@ -8097,3 +8097,149 @@ def test_control_without_the_forks_handler_the_token_is_posted_verbatim(
   posted += [_card_markdown(card) for card in channel.cards]
   assert "SENTINEL-LISTING" in posted, posted
   assert not any(p.strip() == "__forks__" for p in posted), posted
+
+
+def test_the_main_loop_wires_branch_watches_to_the_thread_and_manager(
+    tmp_path,
+):
+  """The main loop owns the single WatchManager and the single ForkManager;
+  the branch-watch feature lives in the seam between them. Pin the seam:
+  ForkManager receives arm_watch + stop_watches, a branch's arm call tags
+  the watch with its thread/anchor/worktree, and a finished branch watch
+  wakes the BRANCH model instead of queueing into the main chat."""
+  from types import SimpleNamespace
+
+  from nemo.watches import Watch
+
+  captured: dict[str, object] = {}
+
+  class _WatchStub:
+    def __init__(self, **kwargs):
+      captured["watch_kwargs"] = kwargs
+      captured["watch"] = self
+      self.armed: list[dict[str, object]] = []
+      self.stopped: list[str] = []
+
+    async def arm(self, **kwargs):
+      self.armed.append(kwargs)
+      return True, "已接管 watch w1"
+
+    async def stop_thread(self, thread_id):
+      self.stopped.append(thread_id)
+      return 0
+
+    def live_ids(self):
+      return []
+
+    async def close(self):
+      pass
+
+  class _ForkStub:
+    def __init__(self, *_a, **_k):
+      captured["fork_kwargs"] = _k
+      captured["fork"] = self
+      self.woken: list[object] = []
+
+    def wake_for_watch(self, watch):
+      self.woken.append(watch)
+
+    def branch_labels(self):
+      return []
+
+    def get(self, _tid):
+      return None
+
+    def dormant_branch(self, _tid):
+      return None
+
+    async def notice_dormant(self, _info):
+      pass
+
+    async def shutdown(self):
+      pass
+
+  class _Channel(_QueuedChannel):
+    def __init__(self):
+      super().__init__("oc_test", [_command_message("/exit")])
+      self.thread_anchors: list[str] = []
+      self.pushed: list[object] = []
+      self.updated: list[tuple[str, object]] = []
+
+    async def send_card_in_thread(self, anchor, _card):
+      self.thread_anchors.append(anchor)
+      return "om_thread", "omt_1"
+
+    async def update_card(self, card_id, card):
+      self.updated.append((card_id, card))
+      return card_id
+
+    def push_back(self, message):
+      self.pushed.append(message)
+
+  channel = _Channel()
+  with mock.patch("nemo.agent.load_credentials", return_value={
+        "app_id": "app_id", "app_secret": "app_secret",
+        "email": "user@example.com",
+      }), \
+       mock.patch("nemo.agent.Database", _FakeDB), \
+       mock.patch("nemo.agent.LarkChannel", return_value=channel), \
+       mock.patch("nemo.agent.build_coding_agent", return_value=_FakeAgent()), \
+       mock.patch("nemo.agent.WatchManager", _WatchStub), \
+       mock.patch("nemo.agent.ForkManager", _ForkStub), \
+       mock.patch("nemo.group_config.load_config", return_value={}), \
+       mock.patch("nemo.config.load_relay_config", return_value=("", "")), \
+       mock.patch("signal.signal"):
+    rc = asyncio.run(
+      main_loop("oc_test", str(tmp_path), "claude-opus-4-6"))
+  assert rc == 0
+
+  fork_kwargs = captured["fork_kwargs"]
+  watch_kwargs = captured["watch_kwargs"]
+  watch_stub = captured["watch"]
+  fork_stub = captured["fork"]
+  arm_watch = fork_kwargs["arm_watch"]
+  stop_watches = fork_kwargs["stop_watches"]
+  assert arm_watch is not None and stop_watches is not None
+  assert stop_watches.__self__ is watch_stub
+
+  # Arming from a branch tags the watch with its thread, card anchor and
+  # worktree (and never the main chat's spawn cwd).
+  sess = SimpleNamespace(
+    thread_id="omt_1", root_msg_id="om_root",
+    workspace=SimpleNamespace(path="/tmp/wt"))
+  ok, _reason = asyncio.run(arm_watch(sess, {
+    "command": "sleep 1", "description": "build", "timeout_ms": 5000}))
+  assert ok is True
+  assert watch_stub.armed[-1] == {
+    "chat_id": "oc_test", "description": "build", "command": "sleep 1",
+    "timeout_ms": 5000, "thread_id": "omt_1", "root_msg_id": "om_root",
+    "cwd": "/tmp/wt",
+  }
+  # A branch without a worktree (read-only) is refused, never armed.
+  bad_ok, bad_reason = asyncio.run(arm_watch(
+    SimpleNamespace(thread_id="omt_2", root_msg_id="om_r2", workspace=None),
+    {"command": "sleep 1"}))
+  assert bad_ok is False and "工作区" in bad_reason
+
+  # The marker card and its reports go into the branch's thread.
+  branch_watch = Watch(
+    watch_id="wb1", description="build", command="echo hi", timeout_ms=0,
+    chat_id="oc_test", started_at=0.0, thread_id="omt_1",
+    root_msg_id="om_root", cwd="/tmp/wt")
+  asyncio.run(watch_kwargs["on_start"](branch_watch))
+  assert channel.thread_anchors == ["om_root"]
+  asyncio.run(watch_kwargs["on_report"](branch_watch, "line one"))
+  assert channel.updated and channel.updated[-1][0] == "om_thread"
+
+  # Ending a branch watch wakes the branch model; the main chat's queue is
+  # untouched. A main-chat watch still queues its done prompt as before.
+  watch_kwargs["on_finished"](branch_watch)
+  assert fork_stub.woken == [branch_watch]
+  assert channel.pushed == []
+  main_watch = Watch(
+    watch_id="wm1", description="main", command="echo hi", timeout_ms=0,
+    chat_id="oc_test", started_at=0.0, status="completed")
+  watch_kwargs["on_finished"](main_watch)
+  assert len(channel.pushed) == 1
+  assert "watch wm1" in channel.pushed[0].text
+  assert fork_stub.woken == [branch_watch]

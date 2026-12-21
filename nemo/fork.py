@@ -42,6 +42,7 @@ from .turn import (
   TurnEvent,
 )
 from .types import JsonObject
+from .watches import MAX_WATCH_WAKE_TURNS, Watch, watch_done_prompt
 
 log = logging.getLogger(__name__)
 
@@ -60,6 +61,14 @@ _CLOSE_CARD_MAX_FILES = 15
 _DEFERRED_CLOSE_NOTE = (
   "The worktree stays at `{path}` until you merge or discard (a daemon "
   "restart reclaims it; the branch survives). A failed merge changes nothing.")
+
+
+# Host-supplied hooks for daemon-owned watches (nemo/watches.py). A DEFAULT
+# (`inherit`) branch may arm watches: `arm_watch(sess, tool_input)` spawns a
+# daemon-owned process scoped to this branch (its thread + worktree), and
+# `stop_watches(thread_id)` kills the branch's live watches when it closes.
+WatchArmer = Callable[
+  ["ForkSession", dict[str, object]], Awaitable[tuple[bool, str]]]
 
 
 def _default_fork_root(chat_id: str) -> str:
@@ -260,6 +269,10 @@ class ForkSession:
   # instead of killing the follow-up turn.
   turn_seq: int = 0
   active_seq: int = 0
+  # Consecutive turns started by a finished watch's wake-up (reset by any
+  # real user message, like the main chat's IdleTurnBudget). An instantly
+  # ending watch must not ping-pong with its own wake-up forever.
+  watch_wake_turns: int = 0
 
 
 @dataclass(frozen=True)
@@ -914,6 +927,8 @@ class ForkManager:
     max_forks: int = _MAX_FORKS,
     fork_root: str = "",
     project_dir: str = "",
+    arm_watch: "WatchArmer | None" = None,
+    stop_watches: "Callable[[str], Awaitable[int]] | None" = None,
   ):
     self._ch = channel
     self._chat_id = chat_id
@@ -926,6 +941,12 @@ class ForkManager:
     self._loop = asyncio.get_running_loop()
     self._forks: dict[str, ForkSession] = {}  # thread_id -> session
     self._tasks: set[asyncio.Task[None]] = set()
+    # Host-supplied watch hooks (see WatchArmer / stop_watches). Without an
+    # armer a fork never gets one installed and its Monitor calls stay
+    # denied; with it, a DEFAULT branch can arm daemon-owned watches scoped to
+    # its own thread + worktree.
+    self._arm_watch = arm_watch
+    self._stop_watches = stop_watches
     # close-card message id -> its note, so a click on that card's Merge /
     # Discard button can PATCH it into a frozen result instead of leaving a
     # live button behind. Memory-only: an old card whose note is gone still
@@ -1275,7 +1296,34 @@ class ForkManager:
     log.info("fork opened: thread=%s root=%s workspace=%s branch=%s mode=%s",
              thread_id, root_id, workspace.path if workspace else "",
              workspace.branch if workspace else "", mode)
+    if self._should_arm_watches(mode):
+      # A DEFAULT branch inherits the main chat's privileges, so it gets the
+      # same daemon-owned watch channel — scoped to THIS branch: the host's
+      # armer tags the watch with this thread (cards land in this thread) and
+      # this worktree (spawn cwd), and close() stops them with the branch.
+      # An isolated / read-only branch never reaches here (its Monitor hook
+      # keeps the plain denial).
+      host_arm = self._arm_watch
+      assert host_arm is not None  # _should_arm_watches checked it
+
+      async def _arm_for_this_branch(
+        tool_input: dict[str, object],
+      ) -> tuple[bool, str]:
+        return await host_arm(sess, tool_input)
+
+      fork_agent.set_watch_armer(_arm_for_this_branch, self._loop)
     self._spawn_turn(sess, prompt)
+
+  def _should_arm_watches(self, mode: str) -> bool:
+    """True when this branch gets the fork-scoped daemon watch armer.
+
+    ONLY a default (``inherit`` / full-access) branch does: an ``--isolated``
+    or read-only branch runs sandboxed, and a daemon-owned watch spawns on
+    the HOST outside that sandbox, so allowing one would be a sandbox escape.
+    Needs a host-supplied armer to install in the first place (tests and
+    embedders may pass none).
+    """
+    return mode == "inherit" and self._arm_watch is not None
 
   @staticmethod
   def _root_card_text(
@@ -1349,8 +1397,49 @@ class ForkManager:
         "again to re-post the card.")
       return True
     log.info("fork route: thread=%s", thread_id)
+    # A real user message resets the watch wake-up budget (mirrors the main
+    # chat's IdleTurnBudget reset on any genuine message).
+    sess.watch_wake_turns = 0
     self._spawn_turn(sess, prompt)
     return True
+
+  def wake_for_watch(self, watch: Watch) -> None:
+    """Wake a branch's model once when a watch owned by that branch ended.
+
+    The fork counterpart of the main loop re-queueing ``_watch_done_message``:
+    the branch's watch has streamed every report to its card in the branch's
+    thread already, so this only gives the branch model the chance to react.
+    Runs on the main loop (called from ``WatchManager.on_finished``).
+    A closing/vanished branch is not woken — its agent is already stopped —
+    and repeated wake-ups are capped like the main chat's idle turns.
+    """
+    if watch.status == "stopped":
+      # Stopped by close()/shutdown()/stop-file: the stop already knows, and
+      # a branch being torn down must not be woken into a new turn.
+      log.info("fork watch %s was stopped (thread=%s) — no wake-up turn",
+               watch.watch_id, watch.thread_id)
+      return
+    sess = self._forks.get(watch.thread_id)
+    if sess is None or sess.closing:
+      log.info(
+        "fork watch %s ended for a closed or unknown branch (thread=%s) — "
+        "no wake-up turn", watch.watch_id, watch.thread_id)
+      return
+    if sess.watch_wake_turns >= MAX_WATCH_WAKE_TURNS:
+      log.info(
+        "fork watch wake-up budget spent (%d) thread=%s watch=%s",
+        MAX_WATCH_WAKE_TURNS, sess.thread_id, watch.watch_id)
+      self._spawn_notice(
+        sess.thread_id,
+        f"👀 后台监控「{watch.description}」已结束，但自动唤醒已达上限"
+        f"（连续 {MAX_WATCH_WAKE_TURNS} 次），不再自动开新一轮。"
+        "回复任意消息即可继续。")
+      return
+    sess.watch_wake_turns += 1
+    log.info("fork watch wake-up turn: thread=%s watch=%s (%d/%d)",
+             sess.thread_id, watch.watch_id, sess.watch_wake_turns,
+             MAX_WATCH_WAKE_TURNS)
+    self._spawn_turn(sess, watch_done_prompt(watch))
 
   def _spawn_notice(self, thread_id: str, text: str) -> None:
     """Post a notice from a SYNC caller (route runs outside the fork's loop
@@ -1442,6 +1531,7 @@ class ForkManager:
         log.warning("fork clear failed: thread=%s: %s", thread_id, e)
         await self.notice(thread_id, f"⚠️ Could not clear this branch: {e}")
         return False
+      sess.watch_wake_turns = 0
     log.info("fork cleared: thread=%s", thread_id)
     await self.notice(
       thread_id,
@@ -1601,6 +1691,15 @@ class ForkManager:
     # (FIFO: that clear may take the lock before this coroutine does) and
     # does not reconnect an agent that is about to be stopped.
     sess.closing = True
+    # Watches this branch armed must not outlive it: the worktree is about to
+    # be committed (and later reclaimed) and a watch writing into it would
+    # corrupt the branch's output. Stop them first and wait (bounded) — status
+    # "stopped" also means no wake-up turn for a branch that is closing.
+    if self._stop_watches is not None:
+      try:
+        await self._stop_watches(thread_id)
+      except Exception as e:
+        log.warning("fork: stopping branch watches failed: %s", e)
     if sess.active_seq:
       # A turn is still running. Interrupt it FIRST so it unwinds now rather
       # than holding the lock through a full model call while close waits.
@@ -2003,6 +2102,11 @@ class ForkManager:
     daemon start (they may still be in use while this runs).
     """
     for sess in list(self._forks.values()):
+      if self._stop_watches is not None:
+        try:
+          await self._stop_watches(sess.thread_id)
+        except Exception as e:
+          log.warning("fork: shutdown watch stop failed: %s", e)
       try:
         await sess.agent.stop()
       except Exception as e:

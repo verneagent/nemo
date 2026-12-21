@@ -212,3 +212,114 @@ def test_an_ended_watch_is_dropped_from_the_live_set(tmp_path):
     return mgr.live_ids()
 
   assert asyncio.run(main()) == []
+
+
+def test_a_branch_watch_runs_in_its_worktree_and_carries_its_thread(tmp_path):
+  """A `/fork` branch's watch is scoped to the branch: its process runs in
+  the branch's worktree (cwd), and its watch record carries the thread id +
+  card anchor so the host can land its cards in that thread."""
+  sub = tmp_path / "worktree" / "proj"
+  sub.mkdir(parents=True)
+  rig = _Rig(tmp_path)
+  mgr = rig.manager()
+
+  async def main() -> None:
+    ok, reason = await mgr.arm(
+      chat_id="oc_test", description="t", command="pwd", timeout_ms=0,
+      thread_id="omt_branch", root_msg_id="om_root_card", cwd=str(sub))
+    assert ok, reason
+    await _wait_for(lambda: len(rig.ended) == 1)
+    await asyncio.wait_for(mgr.close(), 10)
+
+  asyncio.run(main())
+  watch = rig.started[0]
+  assert watch.thread_id == "omt_branch"
+  assert watch.root_msg_id == "om_root_card"
+  assert watch.cwd == str(sub)
+  assert rig.reports == [(watch.watch_id, str(sub.resolve()))]
+
+
+def test_the_watch_cap_is_per_scope(tmp_path):
+  """A branch arming its watches must not consume the main chat's slots
+  (and vice versa): one busy branch cannot starve the conversation."""
+  rig = _Rig(tmp_path, max_live=1)
+  mgr = rig.manager()
+
+  async def main() -> tuple[bool, str, bool]:
+    ok_main, reason = await mgr.arm(
+      chat_id="oc_test", description="main", command="sleep 30",
+      timeout_ms=0)
+    assert ok_main, reason
+    ok_branch, reason_b = await mgr.arm(
+      chat_id="oc_test", description="branch", command="sleep 30",
+      timeout_ms=0, thread_id="omt_a", root_msg_id="om_ra")
+    extra, reason_extra = await mgr.arm(
+      chat_id="oc_test", description="branch2", command="sleep 30",
+      timeout_ms=0, thread_id="omt_a", root_msg_id="om_ra")
+    assert ok_branch, reason_b
+    await asyncio.wait_for(mgr.close(), 10)
+    return extra, reason_extra, ok_main
+
+  extra, reason_extra, _ = asyncio.run(main())
+  assert extra is False
+  assert ".stop" in reason_extra
+  # The main watch is still the only one in its scope.
+  main_ids = [w for w in rig.started if w.thread_id == ""]
+  assert len(main_ids) == 1
+
+
+def test_control_without_per_scope_quota_a_branch_shares_the_chats_cap(tmp_path):
+  """Permanent control: if the cap counts every live watch regardless of
+  scope (the pre-fix behaviour), a branch's arm is refused while the main
+  chat sits at its cap."""
+  from unittest import mock
+
+  rig = _Rig(tmp_path, max_live=1)
+  mgr = rig.manager()
+
+  async def main() -> tuple[bool, str]:
+    ok_main, reason = await mgr.arm(
+      chat_id="oc_test", description="main", command="sleep 30",
+      timeout_ms=0)
+    assert ok_main, reason
+    with mock.patch.object(WatchManager, "_live_in_scope",
+                           lambda self, _tid: self.live_ids()):
+      verdict = await mgr.arm(
+        chat_id="oc_test", description="branch", command="sleep 30",
+        timeout_ms=0, thread_id="omt_a", root_msg_id="om_ra")
+    await asyncio.wait_for(mgr.close(), 10)
+    return verdict
+
+  ok, _reason = asyncio.run(main())
+  assert ok is False
+
+
+def test_stop_thread_stops_only_that_branchs_watches(tmp_path):
+  """Closing a branch must kill the watches that branch armed (their
+  worktree is about to be committed/reclaimed) and leave the main chat's
+  watch alone."""
+  rig = _Rig(tmp_path)
+  mgr = rig.manager()
+
+  async def main() -> tuple[int, list[str], list[tuple[str, str]]]:
+    ok1, r1 = await mgr.arm(
+      chat_id="oc_test", description="main", command="sleep 30",
+      timeout_ms=0)
+    ok2, r2 = await mgr.arm(
+      chat_id="oc_test", description="branch", command="sleep 30",
+      timeout_ms=0, thread_id="omt_b", root_msg_id="om_rb")
+    assert ok1, r1
+    assert ok2, r2
+    stopped = await mgr.stop_thread("omt_b")
+    await _wait_for(lambda: len(rig.ended) == 1)
+    ended = list(rig.ended)
+    live = mgr.live_ids()
+    await asyncio.wait_for(mgr.close(), 10)
+    return stopped, live, ended
+
+  stopped, live, ended = asyncio.run(main())
+  assert stopped == 1
+  branch_watch = next(w for w in rig.started if w.thread_id == "omt_b")
+  assert ended == [(branch_watch.watch_id, "stopped")]
+  assert live == [next(
+    w for w in rig.started if w.thread_id == "").watch_id]

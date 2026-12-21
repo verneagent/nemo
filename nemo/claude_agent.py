@@ -277,8 +277,10 @@ _FORK_DENIED_TOOLS = [
 # capabilities the main turn has come along: skills and MCP servers load from
 # the same settings sources. `Agent` and `AskUserQuestion` stay out even
 # here: a nested agent's lifecycle is the fork's to own and a branch thread
-# cannot render the interactive question UI. `Monitor`/`WebSearch` are denied
-# by PreToolUse hooks instead (see `_on_fork_tool_use`).
+# cannot render the interactive question UI. `Monitor`/`WebSearch` are handled
+# by PreToolUse hooks instead (see `_on_fork_tool_use`): a default branch's
+# Monitor is handed to the daemon's fork-scoped watch manager, an isolated
+# branch's is denied, and WebSearch is denied on non-Anthropic upstreams.
 _FORK_INHERIT_TOOLS = ["Skill", "mcp__*"]
 _FORK_INHERIT_DENIED_TOOLS = ["Agent", "AskUserQuestion"]
 
@@ -1115,6 +1117,33 @@ class ClaudeCodingAgent(CodingAgent):
       "需要读 JS 渲染的具体页面时用 `nemo-browse <url>`（都在本机跑）。"
     )
 
+  async def _hand_off_monitor(
+    self, hook_input: dict[str, object],
+  ) -> dict[str, object] | None:
+    """Deny a ``Monitor`` call and hand its input to the daemon's armer.
+
+    Returns None when this agent has no armer registered (the caller then
+    falls back to its own handling). Shared by the main turn and a default
+    (full-access) fork, which gets a fork-scoped armer: the CLI must never
+    spawn the watch itself, so the call is denied either way and the model
+    reads the daemon's actual outcome as the deny reason.
+    """
+    armer, host_loop = self._watch_armer, self._host_loop
+    if armer is None or host_loop is None:
+      return None
+    tool_input = hook_input.get("tool_input")
+    if not isinstance(tool_input, dict):
+      return _deny_monitor(
+        "Monitor 的输入无法解析（不是对象），没有挂载任何监控。")
+    try:
+      future = asyncio.run_coroutine_threadsafe(armer(tool_input), host_loop)
+      _, reason = await asyncio.wrap_future(future)
+    except Exception as exc:
+      log.warning("Monitor arming through the daemon failed: %s", exc)
+      return _deny_tool(
+        f"监控挂载失败：{exc}。不要原样重试，先告诉用户这次没挂成功。")
+    return _deny_tool(reason)
+
   async def _on_pre_tool_use(
     self,
     hook_input: object,
@@ -1144,20 +1173,9 @@ class ClaudeCodingAgent(CodingAgent):
       # mis-attributed reports and watches killed by their own notification
       # (2026-11-06, oc_9540cd47…). The call is denied and its input is
       # handed to the daemon instead; the model still decides WHAT to watch.
-      armer, host_loop = self._watch_armer, self._host_loop
-      if armer is not None and host_loop is not None:
-        tool_input = hook_input.get("tool_input")
-        if not isinstance(tool_input, dict):
-          return _deny_monitor(
-            "Monitor 的输入无法解析（不是对象），没有挂载任何监控。")
-        try:
-          future = asyncio.run_coroutine_threadsafe(armer(tool_input), host_loop)
-          _, reason = await asyncio.wrap_future(future)
-        except Exception as exc:
-          log.warning("Monitor arming through the daemon failed: %s", exc)
-          return _deny_tool(
-            f"监控挂载失败：{exc}。不要原样重试，先告诉用户这次没挂成功。")
-        return _deny_tool(reason)
+      handed_off = await self._hand_off_monitor(hook_input)
+      if handed_off is not None:
+        return handed_off
 
       live = len(self._live_monitors)
       if live < MAX_LIVE_MONITORS:
@@ -1174,20 +1192,36 @@ class ClaudeCodingAgent(CodingAgent):
       log.warning("PreToolUse Monitor hook error: %s", exc)
       return {}
 
+  def _fork_may_watch(self) -> bool:
+    """True when this branch may arm daemon-owned watches.
+
+    ONLY a default (``full_access``) fork does — it runs with the main chat's
+    privileges and a fork-scoped armer wired by ``ForkManager.open``. An
+    ``--isolated`` / read-only branch must not get a watch: the daemon spawns
+    watch processes on the HOST, outside the fork's OS sandbox, so allowing
+    one would be a sandbox escape (any command the branch cannot run via Bash
+    could be run through Monitor). It keeps the plain denial below.
+    """
+    ws = self._workspace
+    return bool(ws is not None and ws.full_access)
+
   async def _on_fork_tool_use(
     self,
     hook_input: object,
     tool_use_id: object,
     context: object,
   ) -> dict[str, object]:
-    """PreToolUse for a FORK: no daemon-armed Monitor, no gateway WebSearch.
+    """PreToolUse for a FORK: daemon-owned Monitor only when wired, no gateway
+    WebSearch.
 
-    A fork is not wired to the main conversation's watch manager, so allowing
-    ``Monitor`` would let the CLI spawn a watch as its own child — the exact
-    architecture ``nemo/watches.py`` replaced. ``WebSearch`` is Anthropic's
-    server tool; on any other upstream the results are fabricated, so the
-    fork gets the same denial (and the same ``nemo-search`` pointer) as the
-    main turn.
+    A default (full_access) branch has a fork-scoped watch armer (its
+    WatchManager entry carries the branch's thread/cwd, so its cards land in
+    the branch's thread and its process dies with the branch), so ``Monitor``
+    is handed to the daemon exactly like the main turn — the CLI must never
+    spawn the watch itself. An isolated / read-only branch has no such armer
+    and is refused. ``WebSearch`` is Anthropic's server tool; on any other
+    upstream the results are fabricated, so the fork gets the same denial
+    (and the same ``nemo-search`` pointer) as the main turn.
     """
     del tool_use_id, context
     if not isinstance(hook_input, dict):
@@ -1196,10 +1230,15 @@ class ClaudeCodingAgent(CodingAgent):
     if tool_name == "WebSearch":
       return self._on_websearch_call()
     if tool_name == "Monitor":
+      if self._fork_may_watch():
+        handed_off = await self._hand_off_monitor(hook_input)
+        if handed_off is not None:
+          return handed_off
       return _deny_tool(
-        "分支里不能挂后台监控（Monitor）。监控由主对话的 daemon 管理，"
-        "分支没有这个通道。请改用普通的后台命令（`cmd &`），或者在回答里"
-        "说明需要继续观察什么。")
+        "这个分支里不能挂后台监控（Monitor）：隔离/只读分支没有这个通道"
+        "（监控进程由宿主机的 daemon 直接运行，会绕过分支的沙箱）。"
+        "请改用普通的后台命令（`cmd &`），或者在回答里说明需要继续"
+        "观察什么；需要挂监控时用默认的 `/fork`（不带 `--isolated`）。")
     return {}
 
   async def _on_pre_compact(
@@ -2076,10 +2115,11 @@ class ClaudeCodingAgent(CodingAgent):
       cli_path=_resolve_cli_path() or None,
       stderr=_stderr_handler,
       hooks={
-        # A fork has no daemon-owned watch registry (set_watch_armer is only
-        # wired on the MAIN agent) and no client-side search: without these
-        # matchers the CLI would spawn Monitors as its own children and the
-        # gateway would FAKE WebSearch results. Same rules as the main turn.
+        # Every fork needs these matchers: without the WebSearch one the
+        # gateway would FAKE results, and without the Monitor one the CLI
+        # would spawn the watch as its own child instead of the daemon owning
+        # it. A default branch's armer is installed by ForkManager.open; an
+        # isolated / read-only branch has none and is denied there.
         "PreToolUse": [
           HookMatcher(matcher="Monitor", hooks=[self._on_fork_tool_use]),
           HookMatcher(matcher="WebSearch", hooks=[self._on_fork_tool_use]),

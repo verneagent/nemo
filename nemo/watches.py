@@ -55,6 +55,11 @@ from typing import Awaitable, Callable
 log = logging.getLogger(__name__)
 
 MAX_LIVE_WATCHES = 3
+# Ceiling on consecutive turns a finished watch may wake in a /fork branch
+# (the main chat's analogue is agent.MAX_IDLE_AUTO_TURNS): a watch whose
+# command ends instantly would otherwise ping-pong with its own wake-up turn
+# forever. A real user message in the branch resets the count.
+MAX_WATCH_WAKE_TURNS = 3
 STOP_POLL_SECONDS = 1.0
 KILL_GRACE_SECONDS = 3.0
 MAX_QUEUED_REPORTS = 100
@@ -83,6 +88,14 @@ class Watch:
   status: str = ""
   reports: int = 0
   tail: deque[str] = field(default_factory=lambda: deque(maxlen=TAIL_LINES))
+  # Who owns this watch. "" = the main conversation. A /fork branch passes its
+  # Lark thread_id + the anchor a card replies into, and the worktree its
+  # command runs in — so a branch watch's cards land in ITS thread (never the
+  # main chat), its quota is its own (a branch cannot starve the chat), and
+  # its process dies with the branch instead of outliving the worktree.
+  thread_id: str = ""
+  root_msg_id: str = ""
+  cwd: str = ""
 
   @property
   def live(self) -> bool:
@@ -127,19 +140,33 @@ class WatchManager:
   def get(self, watch_id: str) -> Watch | None:
     return self._watches.get(watch_id)
 
+  def _live_in_scope(self, thread_id: str) -> list[str]:
+    """Live watch ids owned by one scope ("" = main chat, else a fork thread).
+
+    The cap is PER SCOPE on purpose: a branch arming its own watches must not
+    consume the main chat's slots (and vice versa), so one busy branch cannot
+    starve the conversation the user is actually looking at.
+    """
+    return [
+      w.watch_id for w in self._watches.values()
+      if w.live and w.thread_id == thread_id]
+
   async def arm(
     self, *, chat_id: str, description: str, command: str, timeout_ms: int,
+    thread_id: str = "", root_msg_id: str = "", cwd: str = "",
   ) -> tuple[bool, str]:
     """Spawn a watch. Returns ``(ok, text-for-the-model)``.
 
     The text is the deny reason the model reads, so it must say what actually
     happened — a silent success would leave the model believing it still owns
-    the CLI task it was about to start.
+    the CLI task it was about to start. ``thread_id``/``root_msg_id``/``cwd``
+    route a /fork branch's watch to that branch: cards in its thread against
+    that anchor, process started in its worktree.
     """
     command = command.strip()
     if not command:
       return False, "Monitor 的 command 是空的，没有可执行的内容。"
-    live = self.live_ids()
+    live = self._live_in_scope(thread_id)
     if len(live) >= self.max_live:
       return False, (
         f"同时最多 {self.max_live} 个后台监控，现在已经有 {len(live)} 个在跑"
@@ -156,6 +183,9 @@ class WatchManager:
       chat_id=chat_id,
       started_at=time.time(),
       stop_file=self.stop_dir / f"{watch_id}.stop",
+      thread_id=thread_id,
+      root_msg_id=root_msg_id,
+      cwd=cwd,
     )
     self._watches[watch.watch_id] = watch
     try:
@@ -188,6 +218,35 @@ class WatchManager:
     self._terminate(watch)
     return True
 
+  async def stop_thread(
+    self, thread_id: str, timeout: float = KILL_GRACE_SECONDS + 2,
+  ) -> int:
+    """Stop every live watch belonging to one scope and wait for them to end.
+
+    Used when the branch that armed them closes or the daemon shuts down: the
+    worktree they run in is about to be committed/reclaimed, so a watch must
+    not keep writing into it. Waits (bounded) so the caller can commit
+    afterwards; a stop sets status "stopped", so no wake-up turn is spawned.
+    """
+    if not thread_id:
+      return 0
+    stopped = [
+      w for w in self._watches.values()
+      if w.live and w.thread_id == thread_id]
+    for watch in stopped:
+      watch.status = "stopped"
+      log.info("Watch %s stopped with its branch (thread=%s)",
+               watch.watch_id, thread_id)
+      self._terminate(watch)
+    tasks = [w.task for w in stopped if w.task is not None]
+    if tasks:
+      _, pending = await asyncio.wait(tasks, timeout=timeout)
+      for task in pending:
+        task.cancel()
+      if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+    return len(stopped)
+
   async def close(self) -> None:
     """Terminate everything (daemon shutdown). Watches do not outlive us.
 
@@ -215,7 +274,7 @@ class WatchManager:
     try:
       watch.proc = await asyncio.create_subprocess_shell(
         watch.command,
-        cwd=self.spawn_cwd,
+        cwd=watch.cwd or self.spawn_cwd,
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
@@ -373,3 +432,30 @@ class WatchManager:
     ended.sort(key=lambda w: w.started_at)
     for watch in ended[:excess]:
       self._watches.pop(watch.watch_id, None)
+
+
+def watch_done_prompt(watch: Watch) -> str:
+  """The prompt for the ONE wake-up turn a finished watch gets.
+
+  Shared by the main chat (queued as an internal message) and a /fork branch
+  (run as its next turn in the branch's thread), so the two never tell the
+  model different things about a watch that just ended.
+  """
+  tail = "\n".join(watch.tail) if watch.tail else "（没有输出）"
+  # A fenced block would end early on a line that itself contains ```.
+  tail = tail.replace("```", "'''")
+  lines = [
+    f"[后台任务通知] 后台监控 `{watch.description}` "
+    f"（watch {watch.watch_id}）已结束，状态：{watch.status or 'unknown'}。",
+    "",
+    "最近输出：",
+    "```",
+    tail,
+    "```",
+    "",
+    "这是 Nemo 直接执行的监控（不依赖 CLI）。请自行判断是否需要跟进——",
+    "- 有结果要汇报、或有后续动作要做，就直接做，然后给用户一段简短的更新；",
+    "- 如果无事可做（例如已经汇报过），只回一句极简说明，不要重复已经做过的工作。",
+    "不要复述这条通知本身。",
+  ]
+  return "\n".join(lines)

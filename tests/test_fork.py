@@ -46,6 +46,12 @@ class _FakeForkAgent:
     self.stopped = False
     self.reply_anchor = None
     self.resets = []
+    self.watch_armer = None
+    self.watch_host_loop = None
+
+  def set_watch_armer(self, armer, host_loop):
+    self.watch_armer = armer
+    self.watch_host_loop = host_loop
 
   async def bind_reply_anchor(self, anchor_msg_id):
     self.reply_anchor = anchor_msg_id
@@ -2684,3 +2690,248 @@ def test_a_pre_registry_fork_branch_is_adopted_from_git(tmp_path):
      "merge", "--no-ff", "-q", "-m", "merge", branch],
     check=True, capture_output=True)
   assert asyncio.run(_run())[0] == []
+
+
+def _watch(thread_id="omt_1", *, status="completed", watch_id="w1",
+           tail=("line one",)):
+  from collections import deque
+
+  from nemo.watches import Watch
+
+  return Watch(
+    watch_id=watch_id, description="build progress", command="echo hi",
+    timeout_ms=0, chat_id="oc_test", started_at=0.0, status=status,
+    tail=deque(tail), thread_id=thread_id, root_msg_id="om_t1",
+    cwd="/tmp")
+
+
+def test_a_default_fork_gets_a_scoped_watch_armer(tmp_path):
+  """A default (full-access) branch inherits the main chat's Monitor channel:
+  ForkManager.open installs an armer that pins each watch to THIS branch's
+  thread, card anchor and worktree."""
+  async def _run():
+    ch = _ThreadChannel()
+    main = _FakeMainAgent()
+    armed: list[tuple[str, dict[str, object]]] = []
+
+    async def host_arm(sess, tool_input):
+      armed.append((sess.thread_id, tool_input))
+      return True, "已接管 watch w1"
+
+    mgr = _mgr(ch, [], tmp_path, arm_watch=host_arm)
+    await mgr.open(isolated=False, main_agent=main,
+                   anchor_msg_id="om_fork", parent_sid="psid",
+                   project_dir=_proj(tmp_path), model="m", prompt="first")
+    await asyncio.gather(*list(mgr._tasks))
+    agent = main.fork_agents[0]
+    assert agent.watch_armer is not None
+    assert agent.watch_host_loop is mgr._loop
+    payload = {"command": "sleep 1", "description": "d", "timeout_ms": 0}
+    ok, reason = await agent.watch_armer(payload)
+    return ok, reason, armed, mgr
+
+  ok, reason, armed, _mgr_inst = asyncio.run(_run())
+  assert ok is True and "w1" in reason
+  assert armed == [("omt_1",
+                    {"command": "sleep 1", "description": "d",
+                     "timeout_ms": 0})]
+
+
+def test_an_isolated_fork_does_not_get_a_watch_armer(tmp_path):
+  """A watch process is spawned on the HOST outside the branch's OS sandbox,
+  so an isolated branch must never receive an armer."""
+  async def _run():
+    ch = _ThreadChannel()
+    main = _FakeMainAgent()
+
+    async def host_arm(_sess, _tool_input):
+      raise AssertionError("an isolated branch must never arm a watch")
+
+    mgr = _mgr(ch, [], tmp_path, arm_watch=host_arm)
+    await mgr.open(isolated=True, main_agent=main,
+                   anchor_msg_id="om_fork", parent_sid="psid",
+                   project_dir=_proj(tmp_path), model="m", prompt="first")
+    await asyncio.gather(*list(mgr._tasks))
+    return main.fork_agents[0].watch_armer, mgr
+
+  armer, _mgr_inst = asyncio.run(_run())
+  assert armer is None
+
+
+def test_control_without_the_mode_gate_an_isolated_fork_reaches_the_armer(
+    tmp_path,
+):
+  """Permanent control: with the mode gate bypassed, the isolated branch DOES
+  get the armer — proving `_should_arm_watches` is what withholds it."""
+  async def _run():
+    ch = _ThreadChannel()
+    main = _FakeMainAgent()
+
+    async def host_arm(_sess, _tool_input):
+      return True, "ok"
+
+    mgr = _mgr(ch, [], tmp_path, arm_watch=host_arm)
+    with mock.patch.object(ForkManager, "_should_arm_watches",
+                           return_value=True):
+      await mgr.open(isolated=True, main_agent=main,
+                     anchor_msg_id="om_fork", parent_sid="psid",
+                     project_dir=_proj(tmp_path), model="m", prompt="first")
+      await asyncio.gather(*list(mgr._tasks))
+    return main.fork_agents[0].watch_armer, mgr
+
+  armer, _mgr_inst = asyncio.run(_run())
+  assert armer is not None
+
+
+def test_closing_a_fork_stops_its_watches(tmp_path):
+  """The branch's worktree is about to be committed/reclaimed, so a watch
+  writing into it must die with the branch — close() awaits stop_thread."""
+  async def _run():
+    ch = _ThreadChannel()
+    main = _FakeMainAgent()
+    stopped: list[str] = []
+
+    async def stop_watches(thread_id):
+      stopped.append(thread_id)
+      return 1
+
+    mgr = _mgr(ch, [], tmp_path, stop_watches=stop_watches)
+    await mgr.open(isolated=False, main_agent=main,
+                   anchor_msg_id="om_fork", parent_sid="psid",
+                   project_dir=_proj(tmp_path), model="m", prompt="first")
+    await asyncio.gather(*list(mgr._tasks))
+    await mgr.close("omt_1")
+    return stopped
+
+  assert asyncio.run(_run()) == ["omt_1"]
+
+
+def test_a_daemon_shutdown_stops_a_branchs_watches(tmp_path):
+  async def _run():
+    ch = _ThreadChannel()
+    main = _FakeMainAgent()
+    stopped: list[str] = []
+
+    async def stop_watches(thread_id):
+      stopped.append(thread_id)
+      return 1
+
+    mgr = _mgr(ch, [], tmp_path, stop_watches=stop_watches)
+    await mgr.open(isolated=False, main_agent=main,
+                   anchor_msg_id="om_fork", parent_sid="psid",
+                   project_dir=_proj(tmp_path), model="m", prompt="first")
+    await asyncio.gather(*list(mgr._tasks))
+    await mgr.shutdown()
+    return stopped
+
+  assert asyncio.run(_run()) == ["omt_1"]
+
+
+def test_a_finished_branch_watch_wakes_its_branch_model(tmp_path):
+  """A branch's watch ends → the BRANCH model gets the done prompt (tail
+  included) as its next turn; the main chat's queue is untouched."""
+  async def _run():
+    ch = _ThreadChannel()
+    main = _FakeMainAgent()
+    mgr = _mgr(ch, [], tmp_path)
+    await mgr.open(isolated=False, main_agent=main,
+                   anchor_msg_id="om_fork", parent_sid="psid",
+                   project_dir=_proj(tmp_path), model="m", prompt="first")
+    await asyncio.gather(*list(mgr._tasks))
+    pushed: list[object] = []
+    ch.push_back = pushed.append  # type: ignore[method-assign]
+    mgr.wake_for_watch(_watch("omt_1", tail=("build ok",)))
+    await asyncio.gather(*list(mgr._tasks))
+    return main.fork_agents[0].turns, pushed
+
+  turns, pushed = asyncio.run(_run())
+  assert turns[0] == "first"
+  assert len(turns) == 2
+  assert "build progress" in turns[1] and "build ok" in turns[1]
+  assert pushed == [], "the main chat must not be involved"
+
+
+def test_a_stopped_or_closing_or_unknown_branch_watch_never_wakes(tmp_path):
+  async def _run():
+    ch = _ThreadChannel()
+    main = _FakeMainAgent()
+    mgr = _mgr(ch, [], tmp_path)
+    await mgr.open(isolated=False, main_agent=main,
+                   anchor_msg_id="om_fork", parent_sid="psid",
+                   project_dir=_proj(tmp_path), model="m", prompt="first")
+    await asyncio.gather(*list(mgr._tasks))
+    sess = mgr.get("omt_1")
+    assert sess is not None
+    mgr.wake_for_watch(_watch("omt_1", status="stopped"))
+    mgr.wake_for_watch(_watch("omt_nope"))
+    sess.closing = True
+    mgr.wake_for_watch(_watch("omt_1"))
+    await asyncio.gather(*list(mgr._tasks))
+    return main.fork_agents[0].turns
+
+  assert asyncio.run(_run()) == ["first"]
+
+
+def test_a_branch_watch_wakeup_is_capped_and_a_user_message_resets_it(
+    tmp_path,
+):
+  """An instantly-ending watch must not ping-pong with its own wake-up turn
+  forever; a real user message re-arms the budget."""
+  from nemo.watches import MAX_WATCH_WAKE_TURNS
+
+  async def _run():
+    ch = _ThreadChannel()
+    main = _FakeMainAgent()
+    mgr = _mgr(ch, [], tmp_path)
+    await mgr.open(isolated=False, main_agent=main,
+                   anchor_msg_id="om_fork", parent_sid="psid",
+                   project_dir=_proj(tmp_path), model="m", prompt="first")
+    await asyncio.gather(*list(mgr._tasks))
+    for _ in range(MAX_WATCH_WAKE_TURNS):
+      mgr.wake_for_watch(_watch("omt_1"))
+    mgr.wake_for_watch(_watch("omt_1"))  # over budget → notice, no turn
+    await asyncio.gather(*list(mgr._tasks))
+    turns_at_cap = list(main.fork_agents[0].turns)
+    notices = [str(card) for _, card in ch.thread_cards]
+    assert any("自动唤醒已达上限" in n for n in notices)
+    assert mgr.route("omt_1", "keep going") is True
+    await asyncio.gather(*list(mgr._tasks))
+    mgr.wake_for_watch(_watch("omt_1"))
+    await asyncio.gather(*list(mgr._tasks))
+    return turns_at_cap, main.fork_agents[0].turns
+
+  turns_at_cap, turns_after = asyncio.run(_run())
+  assert len(turns_at_cap) == 1 + MAX_WATCH_WAKE_TURNS
+  assert "keep going" in turns_after[-2]
+  assert "build progress" in turns_after[-1]
+  assert len(turns_after) == len(turns_at_cap) + 2
+
+
+def test_a_branch_watch_routes_reports_and_cards_to_its_own_thread(tmp_path):
+  """The watch manager callbacks the main loop wires use `watch.root_msg_id`
+  as the thread anchor, so a branch watch's marker/reports never land in the
+  main chat."""
+  from nemo.agent import _post_monitor_marker
+  from nemo.agent import MonitorCards
+
+  async def _run():
+    ch = _ThreadChannel()
+    sent_anchor: list[str] = []
+
+    async def send_in_thread(anchor, card):
+      sent_anchor.append(anchor)
+      return "om_t9", "omt_1"
+
+    ch.send_card_in_thread = send_in_thread  # type: ignore[method-assign]
+    monitors = MonitorCards()
+    watch = _watch("omt_1")
+    watch.root_msg_id = "om_root"
+    await _post_monitor_marker(
+      ch, "oc_test", monitors, label="watch", item_id=watch.watch_id,
+      description=watch.description, command=watch.command,
+      timeout_ms=watch.timeout_ms,
+      record_sent=lambda _mid, _text: None,
+      thread_anchor=watch.root_msg_id)
+    return sent_anchor
+
+  assert asyncio.run(_run()) == ["om_root"]

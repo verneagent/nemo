@@ -28,7 +28,7 @@ from . import cards, commands, messages, monitor, shell_command, turn_cards
 from .agent_factory import AGENT_KINDS, AgentKind, build_coding_agent, is_model_compatible
 from .coding_agent import CodingAgent, EndpointConfig
 from .channel import CardRef, Channel, IncomingMessage, TurnCardCtx
-from .fork import FORK_OPEN_PREFIX, ForkManager, build_listing_card, fork_listing_markdown
+from .fork import FORK_OPEN_PREFIX, ForkManager, ForkSession, build_listing_card, fork_listing_markdown
 from .config import load_credentials
 from .db import Database, is_truncated_text
 from .lark_channel import LarkChannel
@@ -39,7 +39,7 @@ from .turn import (
   ProgressEvent, RateLimitNoticeEvent, StaleLeakNoticeEvent, TaskDoneEvent,
   TaskStartedEvent,
 )
-from .watches import Watch, WatchManager
+from .watches import Watch, WatchManager, watch_done_prompt
 
 log = logging.getLogger(__name__)
 
@@ -704,30 +704,13 @@ def _watch_done_message(chat_id: str, watch: Watch) -> IncomingMessage:
   what made their identity depend on CLI bookkeeping).
   """
   now = time.time()
-  tail = "\n".join(watch.tail) if watch.tail else "（没有输出）"
-  # A fenced block would end early on a line that itself contains ```.
-  tail = tail.replace("```", "'''")
-  lines = [
-    f"{_IDLE_PROMPT_PREFIX} 后台监控 `{watch.description}` "
-    f"（watch {watch.watch_id}）已结束，状态：{watch.status or 'unknown'}。",
-    "",
-    "最近输出：",
-    "```",
-    tail,
-    "```",
-    "",
-    "这是 Nemo 直接执行的监控（不依赖 CLI）。请自行判断是否需要跟进——",
-    "- 有结果要汇报、或有后续动作要做，就直接做，然后给用户一段简短的更新；",
-    "- 如果无事可做（例如已经汇报过），只回一句极简说明，不要重复已经做过的工作。",
-    "不要复述这条通知本身。",
-  ]
   return IncomingMessage(
     event_type="im.message.receive_v1",
     chat_id=chat_id,
     sender_id="",  # synthetic — not from a real user
     message_id=f"watch_{watch.watch_id}_{int(now)}",
     msg_type="text",
-    text="\n".join(lines),
+    text=watch_done_prompt(watch),
     create_time=str(int(now * 1000)),
     is_internal=True,
   )
@@ -761,23 +744,29 @@ _IDLE_ERROR_TITLE = "❌ 后台报告无法归属"
 
 async def _send_idle_error_card(
   channel: LarkChannel, chat_id: str, headline: str, detail: str,
+  *, thread_anchor: str = "",
 ) -> None:
   """Surface an undeliverable idle report as a RED card.
 
   A ``log.error`` alone is invisible to the chat, and the chat is where
   someone actually sees the problem. This card reports a FAULT — it is not a
   home for the report and it never registers as a Monitor: the report itself
-  is still dropped.
+  is still dropped. ``thread_anchor`` posts it into a /fork branch's thread
+  instead of the main chat, like every other card of that watch.
   """
   card = cards.build_card(
     _IDLE_ERROR_TITLE, body=f"**{headline}**\n\n{detail}", color="red")
   try:
-    msg_id = await channel.send_card(chat_id, card)
+    if thread_anchor:
+      msg_id, _ = await channel.send_card_in_thread(thread_anchor, card)
+    else:
+      msg_id = await channel.send_card(chat_id, card)
   except Exception as exc:
     log.error("Idle error card send FAILED too: %s", exc)
     return
   _register_msg(msg_id, chat_id)
-  log.info("Idle error card sent chat=%s msg=%s", chat_id, msg_id)
+  log.info("Idle error card sent chat=%s msg=%s thread_anchor=%s",
+           chat_id, msg_id, thread_anchor or "-")
 
 
 async def _announce_monitor_started(
@@ -842,13 +831,16 @@ async def _post_monitor_marker(
   channel: LarkChannel, chat_id: str, monitors: MonitorCards, *,
   label: str, item_id: str, description: str, command: str,
   timeout_ms: int, record_sent: Callable[[str, str], None],
+  thread_anchor: str = "",
 ) -> None:
   """Send the 👀 card a watch's reports append to, and register it.
 
   This marker IS the watch's card: every report appends to it, so the chat
   keeps one live card per watch instead of a stream of cards. ``label`` is
   the id's kind in the grey header — "watch" for a daemon-owned process,
-  "task" for the legacy CLI-owned path.
+  "task" for the legacy CLI-owned path. A /fork branch's watch passes its
+  thread's root msg id as ``thread_anchor`` so the card lands in the branch's
+  thread, never the main chat.
   """
   body = description.strip() or "后台监控"
   # Say how often it actually looks. The Monitor tool has no interval field,
@@ -862,16 +854,20 @@ async def _post_monitor_marker(
   first = f"<font color='grey'>{label} {item_id}</font>"
   card = cards.build_sections_card(
     [first], title=card_title, color="blue", note=note)
-  msg_id = await channel.send_card(chat_id, card)
+  if thread_anchor:
+    msg_id, _ = await channel.send_card_in_thread(thread_anchor, card)
+  else:
+    msg_id = await channel.send_card(chat_id, card)
   _register_msg(msg_id, chat_id)
   record_sent(msg_id, card_title)
   monitors.register(item_id, msg_id, card_title, note, [first])
-  log.info("Monitor marker card sent: %s (%s=%s)", msg_id, label, item_id)
+  log.info("Monitor marker card sent: %s (%s=%s) thread_anchor=%s",
+           msg_id, label, item_id, thread_anchor or "-")
 
 
 async def _deliver_idle_card(
   channel: LarkChannel, chat_id: str, monitors: MonitorCards,
-  task_id: str, text: str,
+  task_id: str, text: str, *, thread_anchor: str = "",
 ) -> None:
   """Append ``text`` to the card its Monitor owns.
 
@@ -882,6 +878,10 @@ async def _deliver_idle_card(
   came from was mis-attributed to a dead task (2026-10-29, oc_956058b1…).
   Such a report is dropped and surfaced as a RED error card, because a fault
   has to be visible in the chat, not only in the log.
+
+  ``thread_anchor`` is set for a /fork branch's watch: updates PATCH the same
+  message id (threaded replies are ordinary messages), and any new card a
+  rollover / error opens is posted back into the branch's thread.
   """
   if not task_id:
     # No task identity on the event: attribute it to the only live watch, if
@@ -909,7 +909,8 @@ async def _deliver_idle_card(
         f"监控 `{label}` 的报告找不到对应的卡片，已丢弃。",
         "这通常意味着卡片注册失败，或卡片登记在监控仍在运行时被清掉了。"
         "\n\n报告内容：\n\n"
-        f"{_truncate_for_preview(text, 600)}")
+        f"{_truncate_for_preview(text, 600)}",
+        thread_anchor=thread_anchor)
     return
 
   # Mutate only after the PATCH succeeds, so a failed edit never desyncs
@@ -927,7 +928,8 @@ async def _deliver_idle_card(
         channel, chat_id,
         f"监控 `{task_id[:12]}` 的报告写入卡片失败，已丢弃。",
         f"卡片 `{entry.message_id}` 更新失败：{exc}\n\n报告内容：\n\n"
-        f"{_truncate_for_preview(text, 600)}")
+        f"{_truncate_for_preview(text, 600)}",
+        thread_anchor=thread_anchor)
       return
     entry.adopt(staged)
     log.info(
@@ -946,17 +948,23 @@ async def _deliver_idle_card(
     await _send_idle_error_card(
       channel, chat_id,
       f"监控 `{task_id[:12]}` 的卡片封存失败。",
-      f"卡片 `{entry.message_id}` 更新失败：{exc}")
+      f"卡片 `{entry.message_id}` 更新失败：{exc}",
+      thread_anchor=thread_anchor)
   staged = entry.continued(text)
   try:
-    msg_id = await channel.send_card(chat_id, _monitor_card(staged))
+    if thread_anchor:
+      msg_id, _ = await channel.send_card_in_thread(
+        thread_anchor, _monitor_card(staged))
+    else:
+      msg_id = await channel.send_card(chat_id, _monitor_card(staged))
   except Exception as exc:
     log.error("Monitor card rollover send FAILED (task=%s): %s",
               task_id[:12], exc)
     await _send_idle_error_card(
       channel, chat_id,
       f"监控 `{task_id[:12]}` 的续卡发送失败，报告已丢弃。",
-      f"{exc}\n\n报告内容：\n\n{_truncate_for_preview(text, 600)}")
+      f"{exc}\n\n报告内容：\n\n{_truncate_for_preview(text, 600)}",
+      thread_anchor=thread_anchor)
     return
   _register_msg(msg_id, chat_id)
   staged.message_id = msg_id
@@ -2700,7 +2708,8 @@ async def main_loop(
   _watch_manager = WatchManager(
     on_start=lambda w: _start_watch_card(w),
     on_report=lambda w, text: _deliver_idle_card(
-      channel, chat_id, _monitor_cards, w.watch_id, text),
+      channel, chat_id, _monitor_cards, w.watch_id, text,
+      thread_anchor=w.root_msg_id),
     on_end=lambda w: _close_monitor_card(
       channel, _monitor_cards, w.watch_id, w.status),
     on_finished=lambda w: _finish_watch(w),
@@ -2714,7 +2723,8 @@ async def main_loop(
       item_id=watch.watch_id, description=watch.description,
       command=watch.command, timeout_ms=watch.timeout_ms,
       record_sent=lambda mid, text: db.record_sent(
-        mid, text=text, chat_id=chat_id))
+        mid, text=text, chat_id=chat_id),
+      thread_anchor=watch.root_msg_id)
     try:
       db.record_monitor(chat_id, watch.watch_id, watch.description)
     except Exception as e:
@@ -2722,14 +2732,27 @@ async def main_loop(
 
   def _finish_watch(watch: Watch) -> None:
     db.clear_monitor(watch.watch_id)
+    if watch.thread_id:
+      # A branch's watch wakes the BRANCH's model (or is skipped when the
+      # branch is closing/gone). Never the main chat's queue.
+      fork_mgr.wake_for_watch(watch)
+      return
     if watch.status == "stopped":
       # Whoever stopped it already knows — waking the model would only add
       # an "已停止" turn nobody asked for.
       return
     channel.push_back(_watch_done_message(chat_id, watch))
 
-  async def _arm_watch(tool_input: dict[str, object]) -> tuple[bool, str]:
-    """Host side of the Monitor hook — runs on the main loop."""
+  async def _arm_watch_scoped(
+    tool_input: dict[str, object], *, thread_id: str = "",
+    root_msg_id: str = "", cwd: str = "",
+  ) -> tuple[bool, str]:
+    """Shared body of the main armer and the /fork branch armer.
+
+    ``thread_id == ""`` is the main chat; a fork passes its own thread id,
+    its root message (card anchor), and its worktree (spawn cwd) so the watch
+    is scoped to that branch.
+    """
     command = tool_input.get("command")
     if not isinstance(command, str):
       return False, "Monitor 的 command 缺失或不是字符串，没有挂载任何监控。"
@@ -2743,7 +2766,31 @@ async def main_loop(
       description=description if isinstance(description, str) else "",
       command=command,
       timeout_ms=timeout_ms,
+      thread_id=thread_id,
+      root_msg_id=root_msg_id,
+      cwd=cwd,
     )
+
+  async def _arm_watch(tool_input: dict[str, object]) -> tuple[bool, str]:
+    """Host side of the Monitor hook — runs on the main loop."""
+    return await _arm_watch_scoped(tool_input)
+
+  async def _arm_fork_watch(
+    sess: ForkSession, tool_input: dict[str, object],
+  ) -> tuple[bool, str]:
+    """Monitor hook for a default (/fork full-access) branch.
+
+    The watch's process runs in the branch's worktree, its cards land in the
+    branch's thread, and its quota is the branch's own. ForkManager.open
+    installs this only on a default branch; close()/shutdown stop its watches
+    through ``_watch_manager.stop_thread``.
+    """
+    ws = sess.workspace
+    if ws is None:
+      return False, "这个分支没有工作区（只读分支不挂监控），没有挂载任何监控。"
+    return await _arm_watch_scoped(
+      tool_input, thread_id=sess.thread_id,
+      root_msg_id=sess.root_msg_id, cwd=ws.path)
 
   coding_agent.set_watch_armer(_arm_watch, main_loop_ref)
 
@@ -2801,8 +2848,11 @@ async def main_loop(
   async def _fork_notify(text: str) -> None:
     await _send_response(channel, chat_id, text, db)
 
-  fork_mgr = ForkManager(channel, chat_id, _fork_notify,
-                         project_dir=project_dir)
+  fork_mgr = ForkManager(
+    channel, chat_id, _fork_notify,
+    project_dir=project_dir,
+    arm_watch=_arm_fork_watch,
+    stop_watches=_watch_manager.stop_thread)
 
   def _spawn_fork(coro: Awaitable[None]) -> None:
     t = asyncio.create_task(coro)

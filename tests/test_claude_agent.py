@@ -2170,3 +2170,102 @@ def test_options_register_the_monitor_hook():
     options = ClaudeCodingAgent._build_options(agent, "/proj", "m")
   matchers = options.hooks["PreToolUse"]
   assert any(m.matcher == "Monitor" for m in matchers)
+
+
+def _fork_hook_agent(*, full_access: bool, armer=None):
+  """A fork ClaudeCodingAgent (via __new__) with just the hook state set."""
+  from nemo.claude_agent import ClaudeCodingAgent
+  from nemo.coding_agent import ForkWorkspaceSpec
+
+  agent = ClaudeCodingAgent.__new__(ClaudeCodingAgent)
+  agent._live_monitors = set()
+  agent._workspace = ForkWorkspaceSpec(path="/tmp/wt", full_access=full_access)
+  agent._watch_armer = None
+  agent._host_loop = None
+  if armer is not None:
+    agent.set_watch_armer(armer, asyncio.get_running_loop())
+  return agent
+
+
+def test_a_full_access_fork_hands_monitor_to_its_scoped_armer():
+  """A default (/fork full-access) branch has a fork-scoped daemon armer:
+  Monitor is denied as a CLI tool and handed to it, exactly like the main
+  turn — its cards land in the branch thread and its process dies with the
+  branch."""
+  async def main() -> tuple[dict[str, object], list[dict[str, object]]]:
+    seen: list[dict[str, object]] = []
+
+    async def armer(payload: dict[str, object]) -> tuple[bool, str]:
+      seen.append(payload)
+      return True, "已由 Nemo 直接接管执行：watch wfork1"
+
+    agent = _fork_hook_agent(full_access=True, armer=armer)
+    tool_input = {"command": "sleep 1", "description": "d", "timeout_ms": 0}
+    out = await agent._on_fork_tool_use(
+      {"tool_name": "Monitor", "tool_input": tool_input}, "tu", None)
+    return out, seen
+
+  out, seen = asyncio.run(main())
+  hook = out["hookSpecificOutput"]
+  assert hook["permissionDecision"] == "deny"
+  assert "watch wfork1" in hook["permissionDecisionReason"]
+  assert seen == [{"command": "sleep 1", "description": "d",
+                   "timeout_ms": 0}]
+
+
+def test_an_isolated_fork_monitor_is_denied_and_never_reaches_an_armer():
+  """`/fork --isolated` runs sandboxed; a daemon-owned watch spawns on the
+  HOST outside that sandbox, so the branch keeps the plain denial."""
+  async def main() -> tuple[dict[str, object], list[dict[str, object]]]:
+    seen: list[dict[str, object]] = []
+
+    async def armer(payload: dict[str, object]) -> tuple[bool, str]:
+      seen.append(payload)
+      return True, "ok"
+
+    agent = _fork_hook_agent(full_access=False, armer=armer)
+    out = await agent._on_fork_tool_use(
+      {"tool_name": "Monitor", "tool_input": {"command": "sleep 1"}},
+      "tu", None)
+    return out, seen
+
+  out, seen = asyncio.run(main())
+  hook = out["hookSpecificOutput"]
+  assert hook["permissionDecision"] == "deny"
+  assert seen == []
+  assert "隔离" in hook["permissionDecisionReason"]
+
+
+def test_control_without_the_full_access_gate_an_isolated_fork_arms_a_watch():
+  """Permanent control: bypass `_fork_may_watch` on the SAME isolated agent
+  and the armer IS reached — so it is the gate, not a missing armer, that
+  protects the sandbox."""
+  async def main() -> list[dict[str, object]]:
+    seen: list[dict[str, object]] = []
+
+    async def armer(payload: dict[str, object]) -> tuple[bool, str]:
+      seen.append(payload)
+      return True, "ARRMER-OK"
+
+    agent = _fork_hook_agent(full_access=False, armer=armer)
+    with mock.patch.object(type(agent), "_fork_may_watch", return_value=True):
+      out = await agent._on_fork_tool_use(
+        {"tool_name": "Monitor", "tool_input": {"command": "sleep 1"}},
+        "tu", None)
+    assert "ARRMER-OK" in out["hookSpecificOutput"][
+      "permissionDecisionReason"]
+    return seen
+
+  assert len(asyncio.run(main())) == 1
+
+
+def test_a_full_access_fork_without_an_armer_is_still_denied():
+  """Fail closed: no armer means the CLI must NOT spawn the watch itself."""
+  async def main() -> dict[str, object]:
+    agent = _fork_hook_agent(full_access=True)
+    return await agent._on_fork_tool_use(
+      {"tool_name": "Monitor", "tool_input": {"command": "sleep 1"}},
+      "tu", None)
+
+  out = asyncio.run(main())
+  assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
