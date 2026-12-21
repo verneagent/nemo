@@ -2974,6 +2974,7 @@ def run_fork_tests(chat_id: str, result: "E2EResult", agent: str = "claude",
     tm = re.search(r"fork opened: thread=(\S+) root=(\S+) workspace=(\S+) "
                    r"branch=(\S+)", opened)
     thread_id = tm.group(1) if tm else ""
+    root_id = tm.group(2) if tm else ""
     fork_ws = tm.group(3) if tm else ""
     fork_branch = tm.group(4) if tm else ""
     if fork_ws in ("", "None"):
@@ -3104,6 +3105,130 @@ def run_fork_tests(chat_id: str, result: "E2EResult", agent: str = "claude",
                   "no 'fork interrupt' — stop button not routed")
       log.dump_tail(30, "T105")
 
+    # T111: a DEFAULT (full-access) branch arms a DAEMON-OWNED watch — the
+    # branch-scoped watch channel the default /fork inherits (an isolated /
+    # read-only branch never gets it). The card must be a threaded reply into
+    # the branch's thread (anchor = the branch root, never the main chat), its
+    # process must run in the branch's WORKTREE (not the project), and its
+    # reports append to that one card.
+    watch_id = ""
+    watch_msg = ""
+    if agent != "claude":
+      # The daemon-owned watch armer is wired only into the Claude adapter.
+      result.skip("T111 branch watch",
+                  f"watch arming is Claude-adapter only (agent={agent})")
+    else:
+      print("  [T111] default branch arms a daemon-owned watch...")
+      marker_w = f"BW_E2E_{int(time.time())}"
+      watch_title = f"BW 分支监控 {marker_w}"
+      watch_file = "e2e_branch_watch_cwd.txt"
+      m_w = log.mark()
+      ts_w = str(int(time.time() * 1000))
+      _inject_local_webhook(relay_url, vtok, {
+        "chat_id": chat_id, "message_type": "text",
+        "content": json.dumps({
+          "text": "用 Monitor 工具挂一个后台监控，参数如下：\n"
+                  f"- description: `{watch_title}`（原样，不要改动）\n"
+                  "- command: `pwd -P > " + watch_file + "; "
+                  f"for i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo {marker_w}_BW_$i; "
+                  "sleep 10; done`\n"
+                  "- persistent: true\n"
+                  "挂上之后立刻结束本轮：不要自己 sleep 等待、不要轮询、不要做别的事。"
+                  "只回一句「已挂上」。"}),
+        "create_time": ts_w, "message_id": f"fork_watch_{ts_w}",
+        "thread_id": thread_id})
+      deadline = time.time() + 120
+      armed_line = ""
+      while time.time() < deadline and not armed_line:
+        for line in log.read_since(m_w).splitlines():
+          if "Watch armed id=" in line:
+            armed_line = line
+            break
+        if not armed_line:
+          time.sleep(2)
+      if armed_line:
+        watch_id = _log_token(armed_line, "id")
+        result.ok("T111 branch arms a daemon watch", f"watch={watch_id}")
+      else:
+        result.fail("T111 branch arms a daemon watch",
+                    "no 'Watch armed id=' line — Monitor not handed to the "
+                    "branch's scoped armer")
+        log.dump_tail(50, "T111")
+
+      if watch_id:
+        marker_line = ""
+        deadline = time.time() + 30
+        while time.time() < deadline and not marker_line:
+          for line in log.read_since(m_w).splitlines():
+            if "Monitor marker card sent:" in line and f"watch={watch_id}" in line:
+              marker_line = line
+              break
+          if not marker_line:
+            time.sleep(2)
+        if marker_line:
+          watch_msg = marker_line.split(
+            "Monitor marker card sent:")[1].strip().split()[0]
+          anchor = _log_token(marker_line, "thread_anchor")
+          if anchor == root_id:
+            result.ok("T111b watch card lands in the branch thread",
+                      f"msg={watch_msg} anchor={anchor}")
+          else:
+            result.fail("T111b watch card lands in the branch thread",
+                        f"thread_anchor={anchor!r}, expected branch root "
+                        f"{root_id!r}")
+        else:
+          result.fail("T111b watch card lands in the branch thread",
+                      "no 'Monitor marker card sent' line for the watch")
+          log.dump_tail(40, "T111b")
+
+        # T111c — reports append to THAT card (same msg id, growing count).
+        appended_w: list[str] = []
+        deadline = time.time() + 120
+        while time.time() < deadline:
+          appended_w = _watch_appends(
+            log.read_since(m_w), watch_msg or watch_id)
+          if len(appended_w) >= 2:
+            break
+          time.sleep(3)
+        if len(appended_w) >= 2:
+          counts_w = [
+            int(match.group(1))
+            for match in (re.search(r"\((\d+) reports", line)
+                          for line in appended_w)
+            if match
+          ]
+          if (counts_w and counts_w == sorted(counts_w)
+              and len(set(counts_w)) == len(counts_w)):
+            result.ok("T111c branch watch reports append to one card",
+                      f"{len(appended_w)} appends, counts {counts_w}")
+          else:
+            result.fail("T111c branch watch reports append to one card",
+                        f"report counts not strictly growing: {counts_w}")
+        else:
+          result.fail("T111c branch watch reports append to one card",
+                      f"only {len(appended_w)} append(s) for {watch_msg or watch_id}")
+          log.dump_tail(50, "T111c")
+
+        # T111d — the watch process ran in the BRANCH WORKTREE: the command
+        # wrote a file relative to its cwd, and `pwd -P` in it is fork_ws.
+        wprobe = os.path.join(fork_ws, watch_file)
+        deadline = time.time() + 30
+        while time.time() < deadline and not os.path.exists(wprobe):
+          time.sleep(1)
+        if os.path.exists(wprobe):
+          with open(wprobe, encoding="utf-8") as f:
+            got_cwd = f.read().strip()
+          leaked = os.path.exists(os.path.join(fork_proj, watch_file))
+          if os.path.realpath(got_cwd) == os.path.realpath(fork_ws) and not leaked:
+            result.ok("T111d branch watch runs in the branch worktree", got_cwd)
+          else:
+            result.fail("T111d branch watch runs in the branch worktree",
+                        f"cwd={got_cwd!r} fork_ws={fork_ws!r} leaked={leaked}")
+        else:
+          result.fail("T111d branch watch runs in the branch worktree",
+                      f"{wprobe} never appeared")
+          log.dump_tail(40, "T111d")
+
     # T104: /fork close (inside the thread) tears it down.
     print("  [T104] /fork close...")
     m3 = log.mark()
@@ -3123,6 +3248,33 @@ def run_fork_tests(chat_id: str, result: "E2EResult", agent: str = "claude",
     cm = re.search(r"fork closed: thread=\S+ branch=(\S*) card=(\S+)", closed)
     close_branch = cm.group(1) if cm else ""
     close_card = cm.group(2) if cm else ""
+
+    if watch_id:
+      # T112 — closing the branch STOPS the watch it armed: the worktree is
+      # about to be committed, so the process must die first, its card must
+      # close as stopped, and no wake-up turn may be spawned for a closing
+      # branch (the branch's agent is being stopped).
+      stop_line = (f"Watch {watch_id} stopped with its branch "
+                   f"(thread={thread_id})")
+      ended_line = f"Watch ended id={watch_id} status=stopped"
+      no_wake = (f"fork watch {watch_id} was stopped (thread={thread_id}) "
+                 f"— no wake-up turn")
+      closed_line = (f"Monitor card closed msg={watch_msg} "
+                     f"task={watch_id} status=stopped")
+      missing = [
+        label for label, needle in (
+          ("stop", stop_line), ("ended", ended_line),
+          ("no-wake", no_wake), ("card-closed", closed_line))
+        if needle not in closed
+      ]
+      woke = f"fork watch wake-up turn: thread={thread_id}" in closed
+      if missing or woke:
+        result.fail("T112 close stops the branch watch without a wake turn",
+                    f"missing={missing} woke={woke}")
+        log.dump_tail(50, "T112")
+      else:
+        result.ok("T112 close stops the branch watch without a wake turn",
+                  f"watch={watch_id} killed + card stopped, no wake turn")
 
     # T110: `/fork --isolated` still drives the OS-sandboxed branch. The
     # default `/fork` above is UNSANDBOXED (it inherits the session), so
