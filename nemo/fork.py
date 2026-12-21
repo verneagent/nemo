@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import logging
 import os
 import re
@@ -287,9 +288,131 @@ class ForkInfo:
   isolated: bool
   closing: bool
   prompt0: str
+  # A branch a PREVIOUS daemon left behind: its commits are on the branch, the
+  # worktree was reclaimed on startup, and the Lark thread has no live model
+  # session. Listed (and pointed at git) instead of vanishing from `/forks`.
+  dormant: bool = False
 
 
 _LISTING_PROMPT_CHARS = 70
+
+# -- persisted branch records ------------------------------------------------
+#
+# The branch is the durable artifact of a `/fork` (its commits survive any
+# daemon restart) while the `ForkSession` — the agent subprocess, the Lark
+# thread route — lives only in memory. Recording each writable branch under
+# the fork root lets `/forks` name the branches a previous daemon left behind
+# instead of reporting "No open branches" while their work sits on git. Rows
+# are validated against git on read (a branch deleted or merged by hand is
+# pruned), so the file can never list a branch that does not exist.
+
+_REGISTRY_NAME = "branches.json"
+
+
+def _registry_path(root: str) -> str:
+  return os.path.join(root, _REGISTRY_NAME)
+
+
+def _row_str(row: JsonObject, key: str) -> str:
+  value = row.get(key)
+  return value if isinstance(value, str) else ""
+
+
+def _load_registry(root: str) -> list[JsonObject]:
+  path = _registry_path(root)
+  try:
+    with open(path, encoding="utf-8") as f:
+      data = json.load(f)
+  except FileNotFoundError:
+    return []
+  except (OSError, ValueError) as e:
+    log.warning("fork registry: cannot read %s: %s", path, e)
+    return []
+  rows = data.get("branches") if isinstance(data, dict) else None
+  if not isinstance(rows, list):
+    log.warning("fork registry: %s has no branches list", path)
+    return []
+  return [row for row in rows if isinstance(row, dict)]
+
+
+def _save_registry(root: str, rows: list[JsonObject]) -> None:
+  """Write the registry atomically (tmp + replace): a half-written file would
+  read as "no branches" and hide every persisted branch."""
+  path = _registry_path(root)
+  tmp = f"{path}.tmp.{os.getpid()}"
+  try:
+    os.makedirs(root, exist_ok=True)
+    with open(tmp, "w", encoding="utf-8") as f:
+      json.dump({"branches": rows}, f, ensure_ascii=False)
+    os.replace(tmp, path)
+  except OSError as e:
+    log.warning("fork registry: cannot write %s: %s", path, e)
+    try:
+      os.remove(tmp)
+    except FileNotFoundError:
+      pass
+    except OSError as e2:
+      log.warning("fork registry: could not remove %s: %s", tmp, e2)
+
+
+def _info_from_session(sess: ForkSession) -> ForkInfo:
+  """The listing snapshot of one live session."""
+  ws = sess.workspace
+  return ForkInfo(
+    fork_id=sess.fork_id,
+    thread_id=sess.thread_id,
+    root_msg_id=sess.root_msg_id,
+    anchor_msg_id=sess.anchor_msg_id,
+    chat_id=sess.chat_id,
+    branch=ws.branch if ws is not None else "",
+    worktree=ws.path if ws is not None else "",
+    project=ws.project if ws is not None else sess.project_dir,
+    base=ws.base if ws is not None else "",
+    writable=sess.writable,
+    isolated=sess.isolated,
+    closing=sess.closing,
+    prompt0=sess.prompt0,
+  )
+
+
+def _registry_row(info: ForkInfo) -> JsonObject:
+  return {
+    "fork_id": info.fork_id,
+    "thread_id": info.thread_id,
+    "root_msg_id": info.root_msg_id,
+    "anchor_msg_id": info.anchor_msg_id,
+    "chat_id": info.chat_id,
+    "branch": info.branch,
+    "project": info.project,
+    "base": info.base,
+    "isolated": info.isolated,
+    "prompt0": info.prompt0,
+  }
+
+
+def _info_from_row(row: JsonObject) -> ForkInfo | None:
+  branch = _row_str(row, "branch")
+  project = _row_str(row, "project")
+  thread_id = _row_str(row, "thread_id")
+  if not branch or not project or not thread_id:
+    return None
+  isolated = row.get("isolated")
+  return ForkInfo(
+    fork_id=_row_str(row, "fork_id"),
+    thread_id=thread_id,
+    root_msg_id=_row_str(row, "root_msg_id"),
+    anchor_msg_id=_row_str(row, "anchor_msg_id"),
+    chat_id=_row_str(row, "chat_id"),
+    branch=branch,
+    worktree="",
+    project=project,
+    base=_row_str(row, "base"),
+    writable=True,
+    isolated=isolated if isinstance(isolated, bool) else False,
+    closing=False,
+    prompt0=_row_str(row, "prompt0"),
+    dormant=True,
+  )
 
 
 def _opened_at(fork_id: str) -> str:
@@ -399,8 +522,13 @@ def _listing_entry(n: int, info: ForkInfo) -> list[str]:
   ``<font>`` may not span a blank line (Lark leaks a bare ``</font>``), and two
   entries must never merge into one paragraph.
   """
-  state = "closed, awaiting Merge/Discard" if info.closing else "live"
-  tag = f"<font color='{'orange' if info.closing else 'green'}'>{state}</font>"
+  if info.dormant:
+    state, color = "committed — session ended", "grey"
+  elif info.closing:
+    state, color = "closed, awaiting Merge/Discard", "orange"
+  else:
+    state, color = "live", "green"
+  tag = f"<font color='{color}'>{state}</font>"
   if info.writable:
     # Not "writable" — the section header already says it, and repeating it on
     # every row buried the one qualifier that IS per-branch.
@@ -426,6 +554,12 @@ def _listing_entry(n: int, info: ForkInfo) -> list[str]:
   # before answering its card — and it is the only place that work exists.
   if info.worktree and info.closing:
     blocks.append(f"<font color='grey'>worktree `{info.worktree}`</font>")
+  # A dormant branch has no card to click and no live thread to answer in, so
+  # its row names the two git commands that finish it.
+  if info.dormant and info.branch:
+    blocks.append(
+      f"<font color='grey'>merge: `git merge --no-ff {info.branch}` · "
+      f"drop: `git branch -D {info.branch}`</font>")
   prompt = " ".join(info.prompt0.split())
   if len(prompt) > _LISTING_PROMPT_CHARS:
     prompt = prompt[:_LISTING_PROMPT_CHARS].rstrip() + "…"
@@ -467,6 +601,11 @@ def fork_listing_markdown(infos: list[ForkInfo]) -> str:
     blocks.append(
       "Closed branch: answer its Merge/Discard card, or `/fork close` in its "
       "thread to re-post it.")
+  if any(i.dormant for i in infos):
+    blocks.append(
+      "A branch whose session ended with a daemon restart still holds its "
+      "committed work: merge or delete it with git and `/forks` stops "
+      "listing it. The `▶` button still jumps to its thread.")
   return "\n\n".join(blocks) + "\n"
 
 
@@ -825,25 +964,95 @@ class ForkManager:
     pops), i.e. oldest first. Sorting on ``fork_id`` would be equivalent but
     would put a timestamp ahead of a branch opened by an older build.
     """
-    out: list[ForkInfo] = []
-    for sess in self._forks.values():
-      ws = sess.workspace
-      out.append(ForkInfo(
-        fork_id=sess.fork_id,
-        thread_id=sess.thread_id,
-        root_msg_id=sess.root_msg_id,
-        anchor_msg_id=sess.anchor_msg_id,
-        chat_id=sess.chat_id,
-        branch=ws.branch if ws is not None else "",
-        worktree=ws.path if ws is not None else "",
-        project=ws.project if ws is not None else sess.project_dir,
-        base=ws.base if ws is not None else "",
-        writable=sess.writable,
-        isolated=sess.isolated,
-        closing=sess.closing,
-        prompt0=sess.prompt0,
-      ))
+    out: list[ForkInfo] = [
+      _info_from_session(sess) for sess in self._forks.values()]
+    live_branches = {info.branch for info in out if info.branch}
+    for info in self._dormant_infos(skip=live_branches):
+      out.append(info)
     return out
+
+  def _record_branch(self, sess: ForkSession) -> None:
+    """Persist a writable branch under the fork root (idempotent per branch)."""
+    info = _info_from_session(sess)
+    if not info.writable or not info.branch:
+      return
+    rows = [r for r in _load_registry(self._fork_root)
+            if _row_str(r, "branch") != info.branch]
+    rows.append(_registry_row(info))
+    _save_registry(self._fork_root, rows)
+
+  def _forget_branch(self, branch: str) -> None:
+    """Drop a branch's persisted row once it is merged or deleted."""
+    if not branch:
+      return
+    rows = _load_registry(self._fork_root)
+    kept = [r for r in rows if _row_str(r, "branch") != branch]
+    if len(kept) != len(rows):
+      _save_registry(self._fork_root, kept)
+
+  def _dormant_infos(self, skip: set[str] | None = None) -> list[ForkInfo]:
+    """Persisted branches whose branch still holds unmerged work.
+
+    Every row is validated against git: a branch deleted or merged by hand is
+    pruned from the registry, so a stale row never shows up (or offers a merge
+    that can only fail). ``skip`` is the set of branches a live session owns in
+    this process — those are already listed from memory and must not pay (or
+    risk) a git check against their own appends.
+    """
+    skip = skip or set()
+    rows = _load_registry(self._fork_root)
+    out: list[ForkInfo] = []
+    keep: list[JsonObject] = []
+    for row in rows:
+      info = _info_from_row(row)
+      if info is None:
+        log.warning("fork registry: dropping malformed row %s", row)
+        continue
+      if info.branch in skip:
+        keep.append(row)
+        continue
+      if not fork_workspace.branch_exists(info.project, info.branch):
+        log.info("fork registry: pruning %s — branch no longer exists",
+                 info.branch)
+        continue
+      if fork_workspace.branch_merged(info.project, info.branch):
+        log.info("fork registry: pruning %s — already merged", info.branch)
+        continue
+      keep.append(row)
+      out.append(info)
+    if len(keep) != len(rows):
+      _save_registry(self._fork_root, keep)
+    return out
+
+  def dormant_branch(self, thread_id: str) -> ForkInfo | None:
+    """A persisted branch whose thread has no live session in this process."""
+    if not thread_id:
+      return None
+    for info in self._dormant_infos():
+      if info.thread_id == thread_id:
+        return info
+    return None
+
+  async def notice_dormant(self, info: ForkInfo) -> None:
+    """Answer a message in a persisted branch's thread.
+
+    The thread's Lark history is still readable, but its model process died
+    with the daemon that ran it — falling through to the MAIN chat would
+    answer it out of context. Say what happened and how to land the work.
+    """
+    text = (
+      "🍴 This branch's session ended when the daemon restarted; its work is "
+      f"committed on `{info.branch}`.\n\n"
+      f"Merge by hand in `{_short_path(info.project)}`: "
+      f"`git merge --no-ff {info.branch}` · drop it: "
+      f"`git branch -D {info.branch}`. `/forks` lists it until then; "
+      "`/fork <prompt>` in the main chat starts a new branch.")
+    try:
+      await self._ch.send_card_in_thread(
+        info.root_msg_id,
+        cards.build_markdown_card(text, title="🍴 Branch", color="grey"))
+    except Exception as e:
+      log.warning("fork: dormant notice failed: %s", e)
 
   def branch_labels(self) -> list[str]:
     """Human-facing label per live branch, for guard / refusal messages.
@@ -1023,6 +1232,16 @@ class ForkManager:
       workspace=workspace, writable=writable, isolated=(mode == "isolated"),
       project_dir=project_dir, model=model)
     self._forks[thread_id] = sess
+    # Persist the branch immediately: the commit lives in git, and a restart
+    # before `/fork close` must still find the branch through `/forks`.
+    if writable and workspace is not None and workspace.branch:
+      try:
+        await asyncio.to_thread(self._record_branch, sess)
+      except Exception as e:
+        # Never lose the live branch over bookkeeping; /forks still lists it
+        # from memory, and close/merge try to forget it later.
+        log.warning("fork: could not record branch %s: %s",
+                    workspace.branch, e)
     # Full ids (not truncated): correlating the Lark-assigned thread_id across
     # the open → follow-up → close round-trip needs the exact value.
     log.info("fork opened: thread=%s root=%s workspace=%s branch=%s mode=%s",
@@ -1373,6 +1592,7 @@ class ForkManager:
     commit_failed = False
     kept = ""
     ws = sess.workspace
+    branch_key = ws.branch if ws is not None else ""
     # Only a real branch can be deferred: a /consult branch has no work to
     # land, so it closes exactly as before (agent stopped, checkout removed).
     deferred = ws is not None and bool(ws.branch) and sess.writable
@@ -1448,6 +1668,10 @@ class ForkManager:
           sess.lock.release()
     if not deferred:
       self._forks.pop(thread_id, None)
+    if branch_key and (ws is None or not ws.branch):
+      # cleanup() deleted the branch (nothing was written), so there is
+      # nothing left for `/forks` to offer either.
+      await asyncio.to_thread(self._forget_branch, branch_key)
     card_id = ""
     try:
       title = "🍴 Fork closed" if sess.writable else "🔎 Consult closed"
@@ -1561,6 +1785,9 @@ class ForkManager:
         log.info("fork dropped: branch=%s", branch)
         title, color = "🍴 Fork discarded", "grey"
         text = f"Deleted branch `{branch}`. That work is gone."
+      # A landed or deleted branch is a finished decision: drop its persisted
+      # row so `/forks` stops listing it even if the branch ref survives.
+      await asyncio.to_thread(self._forget_branch, branch)
     except Exception as e:
       ok = False
       log.warning("fork: branch action %s failed: %s", kind, e)

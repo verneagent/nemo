@@ -2430,3 +2430,208 @@ def test_control_per_section_numbering_puts_two_rows_on_one_number(tmp_path):
   assert captions[0].startswith("▶ 1 · ") and captions[1].startswith("▶ 1 · "), \
     captions
   assert re.findall(r"\*\*(\d+)\.\*\*", body) == ["1", "1"]
+
+
+async def _open_worked_fork(ch, tmp_path, *, prompt="add the retry",
+                            anchor="om_f"):
+  """Open one real `/fork`, give its worktree a file, and return
+  ``(manager, project, session)`` — the commit happens later (close/shutdown)."""
+  mgr = _mgr(ch, [], tmp_path)
+  proj = _proj(tmp_path)
+  await mgr.open(isolated=False, main_agent=_FakeMainAgent(),
+                 anchor_msg_id=anchor, parent_sid="p",
+                 project_dir=proj, model="m", prompt=prompt)
+  await asyncio.gather(*list(mgr._tasks))
+  sess = mgr.get("omt_1")
+  assert sess is not None, mgr._forks
+  with open(os.path.join(sess.workspace.path, "retry.py"), "w",
+            encoding="utf-8") as f:
+    f.write("RETRIES = 3\n")
+  return mgr, proj, sess
+
+
+def _restarted_manager(tmp_path):
+  """A fresh manager over the SAME fork root, as a new daemon process sees it.
+
+  `fork_workspace.sweep` runs once per process, so the root is un-marked first
+  — otherwise the restart's startup sweep (which reclaims the old worktree)
+  would be skipped and the test would not exercise the real restart path.
+  """
+  fork_workspace._swept_roots.discard(str(tmp_path / "forks"))
+  ch = _ThreadChannel()
+  return _mgr(ch, [], tmp_path), ch
+
+
+def test_a_branch_outlives_a_daemon_restart_in_the_forks_listing(tmp_path):
+  """A `/fork` left open when the daemon restarted vanished from `/forks`
+  even though its work had been committed to its git branch (the startup
+  sweep reclaims the worktree; the branch survives). The listing now names
+  that branch — dormant, with the git commands that finish it — and its
+  `▶` button still jumps to the old thread.
+  """
+  from nemo.fork import (
+    build_listing_card, decode_thread_action, fork_listing_markdown,
+  )
+
+  async def _run():
+    mgr, project, sess = await _open_worked_fork(_ThreadChannel(), tmp_path)
+    branch, root_id = sess.workspace.branch, sess.root_msg_id
+    worktree = sess.workspace.path
+    await mgr.shutdown()            # commits the branch, like a restart does
+    mgr2, _ch2 = _restarted_manager(tmp_path)
+    infos = mgr2.listing()
+    return (infos, fork_listing_markdown(infos),
+            build_listing_card(infos, chat_id="oc_test"),
+            branch, root_id, worktree, project)
+
+  infos, text, card, branch, root_id, worktree, project = asyncio.run(_run())
+
+  assert len(infos) == 1, infos
+  info = infos[0]
+  assert info.dormant is True
+  assert info.branch == branch
+  assert info.thread_id == "omt_1"
+  assert info.root_msg_id == root_id
+  assert info.project == project
+  assert info.worktree == ""
+  assert not os.path.exists(worktree), \
+    "the restart's startup sweep must reclaim the old worktree"
+  assert branch in text
+  assert "committed — session ended" in text
+  assert f"git merge --no-ff {branch}" in text
+  assert f"git branch -D {branch}" in text
+  assert "daemon restart" in text
+  for line in text.splitlines():
+    assert line.count("<font") == line.count("</font>"), line
+  buttons = _card_buttons(card)
+  assert len(buttons) == 1 and buttons[0][0].startswith("▶ 1 · "), buttons
+  assert decode_thread_action(buttons[0][1]) == (branch, root_id, "omt_1")
+
+
+def test_a_restarted_branchs_thread_gets_a_notice_instead_of_silence(tmp_path):
+  """A message in a restarted branch's Lark thread must stay in that thread:
+  its model session is gone, and letting it fall through to the MAIN chat
+  would answer it with no context from the branch."""
+  async def _run():
+    mgr, _project, sess = await _open_worked_fork(_ThreadChannel(), tmp_path)
+    branch = sess.workspace.branch
+    await mgr.shutdown()
+    mgr2, ch2 = _restarted_manager(tmp_path)
+    info = mgr2.dormant_branch("omt_1")
+    assert mgr2.dormant_branch("omt_other") is None
+    assert info is not None
+    await mgr2.notice_dormant(info)
+    return info, branch, ch2.thread_cards
+
+  info, branch, sent = asyncio.run(_run())
+  assert info.branch == branch
+  assert len(sent) == 1, sent
+  anchor, card = sent[0]
+  assert anchor == info.root_msg_id
+  body = str(card)
+  assert branch in body
+  assert "git merge --no-ff" in body and "git branch -D" in body
+  assert "restarted" in body
+
+
+def test_a_merged_branch_leaves_the_restarted_listing(tmp_path):
+  """A click on the Merge button of a branch whose daemon is gone lands the
+  work AND forgets the branch, so `/forks` stops offering it (git keeps the
+  ref — the card says how to delete it)."""
+  from nemo import fork as fork_mod
+  from nemo.fork import encode_branch_action
+
+  async def _run():
+    mgr, project, sess = await _open_worked_fork(_ThreadChannel(), tmp_path)
+    branch = sess.workspace.branch
+    await mgr.shutdown()
+    mgr2, _ch2 = _restarted_manager(tmp_path)
+    assert len(mgr2.listing()) == 1
+    target = fork_workspace.head_target(project)
+    action = encode_branch_action("fork_merge", project, branch, target)
+    ok = await mgr2.branch_action(action, "")
+    return (ok, mgr2.listing(),
+            fork_mod._load_registry(str(tmp_path / "forks")),
+            project, branch)
+
+  ok, listing, rows, project, branch = asyncio.run(_run())
+  assert ok is True
+  assert listing == []
+  assert rows == []
+  assert fork_workspace.branch_exists(project, branch)
+  with open(os.path.join(project, "retry.py"), encoding="utf-8") as f:
+    assert f.read() == "RETRIES = 3\n"
+
+
+def test_a_dropped_branch_leaves_the_listing_and_its_registry(tmp_path):
+  from nemo import fork as fork_mod
+  from nemo.fork import encode_branch_action
+
+  async def _run():
+    mgr, project, sess = await _open_worked_fork(_ThreadChannel(), tmp_path)
+    branch = sess.workspace.branch
+    await mgr.close("omt_1")          # commits; waits on its decision card
+    assert fork_mod._load_registry(str(tmp_path / "forks")), \
+      "a branch waiting on Merge/Discard is still listed"
+    action = encode_branch_action("fork_drop", project, branch, "")
+    ok = await mgr.branch_action(action, "")
+    return (ok, mgr.listing(),
+            fork_mod._load_registry(str(tmp_path / "forks")),
+            project, branch)
+
+  ok, listing, rows, project, branch = asyncio.run(_run())
+  assert ok is True
+  assert listing == []
+  assert rows == []
+  assert not fork_workspace.branch_exists(project, branch)
+
+
+def test_the_listing_prunes_a_registry_row_whose_branch_is_gone(tmp_path):
+  async def _run():
+    from nemo import fork as fork_mod
+
+    mgr, project, sess = await _open_worked_fork(_ThreadChannel(), tmp_path)
+    branch = sess.workspace.branch
+    await mgr.shutdown()
+    mgr2, _ch2 = _restarted_manager(tmp_path)
+    # The startup sweep reclaimed the worktree, so git can delete the branch.
+    subprocess.run(["git", "-C", project, "branch", "-D", branch], check=True,
+                   capture_output=True)
+    return mgr2.listing(), fork_mod._load_registry(str(tmp_path / "forks"))
+
+  listing, rows = asyncio.run(_run())
+  assert listing == []
+  assert rows == []
+
+
+def test_the_listing_prunes_a_branch_merged_by_hand(tmp_path):
+  """Merging a branch with git leaves the ref behind; the decision is done,
+  so the listing must not keep offering it."""
+  async def _run():
+    mgr, project, sess = await _open_worked_fork(_ThreadChannel(), tmp_path)
+    branch = sess.workspace.branch
+    await mgr.shutdown()
+    mgr2, _ch2 = _restarted_manager(tmp_path)
+    subprocess.run(
+      ["git", "-C", project, "-c", "user.name=t", "-c", "user.email=t@t",
+       "merge", "--no-ff", "-q", "-m", "merge", branch],
+      check=True, capture_output=True)
+    return mgr2.listing(), fork_workspace.branch_exists(project, branch)
+
+  listing, exists = asyncio.run(_run())
+  assert exists is True, "git merge keeps the branch ref"
+  assert listing == []
+
+
+def test_control_without_the_registry_a_restarted_branch_is_invisible(tmp_path):
+  """Permanent control: the pre-fix `/forks` read only in-memory sessions, so
+  a branch a previous daemon left open disappeared from the listing. With the
+  persisted-branch read patched out the restarted listing is empty again."""
+  async def _run():
+    mgr, _project, _sess = await _open_worked_fork(_ThreadChannel(), tmp_path)
+    await mgr.shutdown()
+    mgr2, _ch2 = _restarted_manager(tmp_path)
+    with mock.patch.object(ForkManager, "_dormant_infos", return_value=[]):
+      return mgr2.listing()
+
+  assert asyncio.run(_run()) == []

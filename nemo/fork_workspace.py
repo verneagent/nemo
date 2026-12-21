@@ -225,6 +225,31 @@ def head_target(project: str) -> str:
   return f"{DETACHED_TARGET_PREFIX}{commit}" if commit else ""
 
 
+def branch_exists(project: str, branch: str) -> bool:
+  """True if `branch` is still a branch of the project's repo.
+
+  Only a ``FORK_BRANCH_PREFIX`` branch can be a fork's branch; anything else
+  is refused rather than probed (the registry is read from disk and its rows
+  are validated by this before anything is shown or merged).
+  """
+  if not branch or not branch.startswith(FORK_BRANCH_PREFIX):
+    return False
+  return bool(_git_out(
+    project, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}").strip())
+
+
+def branch_merged(project: str, branch: str) -> bool:
+  """True if `branch` is already merged into the project's current HEAD.
+
+  Used by the `/forks` listing to drop a branch the user landed by hand: the
+  decision is complete, even though `git merge` leaves the branch ref behind.
+  """
+  top = _git_out(project, "rev-parse", "--show-toplevel").strip()
+  if not top or not branch_exists(project, branch):
+    return False
+  return _is_ancestor(top, branch)
+
+
 def merge_branch(project: str, branch: str, expected_target: str) -> str:
   """Merge a fork's branch into the project's current HEAD.
 

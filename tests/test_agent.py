@@ -604,6 +604,12 @@ class _ForkManagerStub:
   def get(self, _thread_id):
     return None
 
+  def dormant_branch(self, _thread_id):
+    return None
+
+  async def notice_dormant(self, _info):
+    pass
+
   def listing(self):
     """What `/forks` reads — see ForkManager.listing (live AND closing)."""
     return list(self._infos)
@@ -633,6 +639,12 @@ class _RecordingForkManager:
 
   def get(self, _thread_id):
     return None  # no live fork → thread routing is a no-op here
+
+  def dormant_branch(self, _thread_id):
+    return None
+
+  async def notice_dormant(self, _info):
+    pass
 
   def count(self):
     return 0
@@ -1954,6 +1966,12 @@ def test_commands_inside_a_branch_thread_act_on_the_branch(tmp_path):
     def get(self, thread_id):
       return object() if thread_id == "omt_live" else None
 
+    def dormant_branch(self, _thread_id):
+      return None
+
+    async def notice_dormant(self, _info):
+      raise AssertionError("no dormant branch in this test")
+
     def count(self):
       return 1
 
@@ -2063,6 +2081,12 @@ def test_close_in_a_dead_branch_thread_says_it_already_ended(tmp_path):
     def get(self, _thread_id):
       return None  # no live branch for any thread
 
+    def dormant_branch(self, _thread_id):
+      return None  # and no persisted branch either
+
+    async def notice_dormant(self, _info):
+      raise AssertionError("must not notice a dormant branch")
+
     def count(self):
       return 0
 
@@ -2131,6 +2155,93 @@ def test_close_in_a_dead_branch_thread_says_it_already_ended(tmp_path):
   assert "already ended" not in body, body
   assert "No branch is open here" in body, body
   assert "git branch" in body, body
+
+
+def test_a_message_in_a_restarted_branchs_thread_goes_to_its_dormant_notice(
+  tmp_path,
+):
+  """A branch's Lark thread outlives the daemon that ran its session. After a
+  restart the thread has no live ForkSession, but the branch's work is still
+  in git — the message is answered in the THREAD (what happened + how to
+  merge), never routed into the main conversation out of context."""
+  from nemo.channel import IncomingMessage
+  from nemo.fork import ForkInfo
+
+  info = ForkInfo(
+    fork_id="20261221-113752-6b75f2", thread_id="omt_old",
+    root_msg_id="om_root", anchor_msg_id="om_anchor", chat_id="oc_test",
+    branch="nemo/fork-20261221-113752-6b75f2", worktree="",
+    project="/proj", base="e84add2aacf0", writable=True, isolated=False,
+    closing=False, prompt0="watch the build", dormant=True)
+
+  class _DormantBranchManager:
+    def __init__(self, *_a, **_k):
+      self.noticed = []
+
+    def get(self, _thread_id):
+      return None
+
+    def dormant_branch(self, thread_id):
+      return info if thread_id == "omt_old" else None
+
+    async def notice_dormant(self, branch_info):
+      self.noticed.append(branch_info)
+
+    def count(self):
+      return 0
+
+    def branch_labels(self):
+      return []
+
+    async def open(self, **_kwargs):
+      raise AssertionError("must not open")
+
+    def route(self, *_a):
+      raise AssertionError("a dormant branch must not route a model turn")
+
+    async def shutdown(self):
+      pass
+
+  spy = _DormantBranchManager()
+
+  messages = [
+    IncomingMessage(event_type="im.message.receive_v1", chat_id="oc_test",
+                    sender_id="ou_user", message_id="om_a",
+                    thread_id="omt_old", msg_type="text",
+                    text="keep going please", create_time="1"),
+    IncomingMessage(event_type="im.message.receive_v1", chat_id="oc_test",
+                    sender_id="ou_user", message_id="om_exit", msg_type="text",
+                    text="/exit", create_time="2"),
+  ]
+
+  sent = []
+
+  class _CaptureChannel(_QueuedChannel):
+    async def send_card(self, _chat_id, card):
+      sent.append(str(card))
+      return "om_card"
+
+    async def update_card(self, card_id, _card):
+      return card_id
+
+  with mock.patch("nemo.agent.load_credentials", return_value={
+    "app_id": "app_id", "app_secret": "app_secret",
+    "email": "user@example.com",
+  }), \
+       mock.patch("nemo.agent.Database", _FakeDB), \
+       mock.patch("nemo.agent.LarkChannel",
+                  return_value=_CaptureChannel("oc_test", messages)), \
+       mock.patch("nemo.agent.build_coding_agent",
+                  return_value=_FakeAgent()), \
+       mock.patch("nemo.agent.ForkManager", return_value=spy), \
+       mock.patch("nemo.group_config.load_config", return_value={}), \
+       mock.patch("nemo.config.load_relay_config", return_value=("", "")), \
+       mock.patch("signal.signal"):
+    assert asyncio.run(
+      main_loop("oc_test", str(tmp_path), "claude-opus-4-6")) == 0
+
+  assert spy.noticed == [info]
+  assert not any("keep going please" in s for s in sent), sent
 
 
 def test_message_during_turn_steers_instead_of_queuing(tmp_path):
@@ -7601,6 +7712,12 @@ class _SpyForkManager:
 
   def get(self, _tid):
     return None
+
+  def dormant_branch(self, _tid):
+    return None
+
+  async def notice_dormant(self, _info):
+    pass
 
   def count(self):
     return 0

@@ -2819,7 +2819,17 @@ async def main_loop(
     thread is intent enough)."""
     sess = fork_mgr.get(msg.thread_id)
     if sess is None:
-      return False
+      # A branch's Lark thread outlives the daemon that ran its model session.
+      # If the thread still owns a branch with unmerged work, answer in the
+      # thread (what happened + how to merge) instead of letting the message
+      # fall into the MAIN conversation, which never saw it.
+      dormant = fork_mgr.dormant_branch(msg.thread_id)
+      if dormant is None:
+        return False
+      log.info("fork route: thread=%s has no live session (branch=%s)",
+               msg.thread_id, dormant.branch)
+      _spawn_fork(fork_mgr.notice_dormant(dormant))
+      return True
     ftext = (msg.text or "").strip()
     if ftext:
       fp = messages.strip_parent_quote(
