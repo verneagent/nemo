@@ -630,7 +630,7 @@ async def _handle_card_action(event: dict) -> tuple[int, dict]:
         elif action_text.startswith("fork_drop:"):
             content = "正在删除分支…"
         elif action_text.startswith("fork_open:"):
-            content = "正在打开分支话题…"
+            content = "已在该话题里定位"
         return 200, {
             "toast": {"type": toast_type, "content": content},
         }

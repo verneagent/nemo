@@ -32,7 +32,6 @@ import time
 import uuid
 from dataclasses import dataclass, field, replace
 from typing import Awaitable, Callable
-from urllib.parse import quote
 
 from . import cards, fork_workspace, turn_cards
 from .channel import CardRef, Channel
@@ -59,8 +58,7 @@ _CLOSE_CARD_MAX_FILES = 15
 # list the files" one — cannot say different things.
 _DEFERRED_CLOSE_NOTE = (
   "The worktree stays at `{path}` until you merge or discard (a daemon "
-  "restart reclaims it — the branch survives). A failed merge changes "
-  "nothing — fix the checkout and click again.")
+  "restart reclaims it; the branch survives). A failed merge changes nothing.")
 
 
 def _default_fork_root(chat_id: str) -> str:
@@ -72,44 +70,33 @@ def _new_fork_id() -> str:
   return f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
 
 
-# The Lark applink a `/forks` entry uses to jump into a branch's thread.
-#
-# Chosen by CLICKING, not by reading the applink landing page: the landing page
-# only proves a path is REGISTERED, and `client/thread/open` renders
-# "Opening Feishu" while the client then does nothing at all. Measured live on
-# Lark (international) on 2026-12-21 across seven diagnostic cards:
-#   - `client/thread/open?threadId=…` — dead in EVERY form: markdown link,
-#     bare URL, V2 button, both applink hosts, with and without openChatId.
-#   - `client/chat/open?openChatId=…` — OPENS, but only when the target chat is
-#     not the chat the card is being read in. From inside the target chat every
-#     form is a silent no-op (a "加载中" toast and nothing else), even with a
-#     `messageId` far above the viewport — so a listing posted in its OWN chat
-#     cannot navigate by link, and an entry must also say WHERE in the group its
-#     thread starts.
-#   - `messageId` adds nothing observable either way (the one cross-chat target
-#     had a single message), so it is carried anyway: it is the documented
-#     locate parameter and costs nothing.
-CHAT_APPLINK = "https://applink.feishu.cn/client/chat/open"
-THREAD_APPLINK = "https://applink.feishu.cn/client/thread/open"
+# There is deliberately NO link into a branch's thread on the listing card.
+# Measured live on Lark (international) on 2026-12-21 across ~8 rounds of
+# diagnostic cards: `client/thread/open` is dead in every form, and
+# `client/chat/open?openChatId=…` is a silent no-op whenever the target chat IS
+# the chat rendering the card — which is every `/forks` card (it only shows a
+# "加载中" toast and does nothing). The `fork_open:` BUTTON is the way in.
 
 
-def thread_applink(thread_id: str, chat_id: str = "",
-                   anchor_msg_id: str = "", root_msg_id: str = "") -> str:
-  """The link that opens one branch's Lark thread.
+def _short_path(path: str) -> str:
+  """A path as the user knows it: `$HOME` collapsed to `~`."""
+  home = os.path.expanduser("~")
+  if path == home:
+    return "~"
+  if path.startswith(home + os.sep):
+    return "~" + path[len(home):]
+  return path
 
-  Preference follows what the client was measured to honour: chat + message
-  first — the message that STARTED the thread, so landing on it shows the
-  thread's reply count and opens on tap — then the bare chat page, then the
-  thread path (only for a caller with no chat id; it is also the form a Feishu
-  rather than Lark client may implement).
+
+def _mention_at(open_id: str) -> str:
+  """`<at user_id="…"></at> ` for a real open_id, "" for anything else.
+
+  The operator id comes off a relay payload, so it is checked against the
+  open_id shape before it is spliced into message markup.
   """
-  if chat_id:
-    target = anchor_msg_id or root_msg_id
-    url = f"{CHAT_APPLINK}?openChatId={quote(chat_id, safe='')}"
-    if target:
-      url += f"&messageId={quote(target, safe='')}"
-    return url
-  return f"{THREAD_APPLINK}?threadId={quote(thread_id, safe='')}"
+  if re.fullmatch(r"ou_[A-Za-z0-9]+", open_id):
+    return f'<at user_id="{open_id}"></at> '
+  return ""
 
 
 # Close-card buttons fire a card action whose ONLY surviving field on the way
@@ -382,13 +369,12 @@ def _listing_button(n: int, info: ForkInfo) -> tuple[str, str, str]:
 
 
 def build_listing_card(infos: list[ForkInfo], chat_id: str = "") -> JsonObject:
-  """The `/forks` card: the listing, plus one button per entry.
+  """The `/forks` card: one compact row per branch, plus its "▶ n" button.
 
-  The link in each row cannot be the way IN — a chat applink is a silent no-op
-  when the target chat is the chat you are already reading, which is every
-  `/forks` card (measured 2026-12-21). The button is: it makes the daemon post
-  into that branch's thread, and the thread's reply count in the group is a
-  native tap target.
+  The button is the way into a branch's thread (see the note above: no
+  applink can navigate inside the chat that renders the card). Every row says
+  where the branch came from — project, base commit, open time — because a
+  chat can fork from more than one project.
   """
   buttons = [_listing_button(n, info) for n, info in _numbered(infos)]
   return cards.build_card(
@@ -396,31 +382,25 @@ def build_listing_card(infos: list[ForkInfo], chat_id: str = "") -> JsonObject:
     color="blue", buttons=buttons, chat_id=chat_id)
 
 
-def _thread_nudge(label: str) -> str:
+def _thread_nudge(label: str, mention_open_id: str = "") -> str:
   """The single line a `/forks` button posts into a branch's thread.
 
-  Its job is to make the thread recent, so the text is written for someone
-  reading it AFTER they arrived — not as an instruction to the person still
-  in the group.
+  Mentions the clicker (when the relay gave us their open_id) so Lark surfaces
+  an unread cue on the thread in the group — the whole job of this message is
+  to make the thread findable from the card it was clicked on.
   """
-  return (
-    f"📍 {label}\n\n"
-    "You tapped this from `/forks`. The thread is bumped now — find it in the "
-    "group by its reply count.")
+  return f"{_mention_at(mention_open_id)}📍 `{label}` — bumped from `/forks`."
 
 
 def _listing_entry(n: int, info: ForkInfo) -> list[str]:
-  """One branch as a list of PARAGRAPHS.
+  """One branch as a list of PARAGRAPHS — name/state, origin, prompt.
 
   Separate paragraphs, joined with blank lines by the caller: an inline
   ``<font>`` may not span a blank line (Lark leaks a bare ``</font>``), and two
-  entries must never merge into one paragraph — a soft-broken line pair would
-  run one branch's link into the next branch's name.
+  entries must never merge into one paragraph.
   """
   state = "closed, awaiting Merge/Discard" if info.closing else "live"
   tag = f"<font color='{'orange' if info.closing else 'green'}'>{state}</font>"
-  link = thread_applink(
-    info.thread_id, info.chat_id, info.anchor_msg_id, info.root_msg_id)
   if info.writable:
     # Not "writable" — the section header already says it, and repeating it on
     # every row buried the one qualifier that IS per-branch.
@@ -430,23 +410,22 @@ def _listing_entry(n: int, info: ForkInfo) -> list[str]:
     # A consult has no branch and no worktree, so there is nothing to name it
     # by; its opening prompt (below) is the identity.
     head = f"**{n}.** {tag}"
-  blocks = [f"{head}\n\n[▶ Open its thread]({link})"]
-  detail = []
+  blocks = [head]
+  origin = ""
+  if info.project:
+    origin = f"from `{_short_path(info.project)}`"
+    if info.base:
+      origin += f" @ {info.base[:7]}"
   when = _opened_at(info.fork_id)
   if when:
-    # The link is a no-op from inside this chat (measured 2026-12-21), so the
-    # entry must also be findable by eye: a branch's thread STARTS at the
-    # message it was opened from, which is this branch's creation time.
-    detail.append(f"opened {when} — its thread starts at that message")
-  if info.base:
-    detail.append(f"base {info.base[:7]}")
+    origin = f"{origin} · opened {when}" if origin else f"opened {when}"
+  if origin:
+    blocks.append(f"<font color='grey'>{origin}</font>")
   # The worktree only for a CLOSED branch: a live one is entered through its
   # thread, while a closed one is a directory the user may want to inspect
   # before answering its card — and it is the only place that work exists.
   if info.worktree and info.closing:
-    detail.append(info.worktree)
-  if detail:
-    blocks.append("<font color='grey'>" + " · ".join(detail) + "</font>")
+    blocks.append(f"<font color='grey'>worktree `{info.worktree}`</font>")
   prompt = " ".join(info.prompt0.split())
   if len(prompt) > _LISTING_PROMPT_CHARS:
     prompt = prompt[:_LISTING_PROMPT_CHARS].rstrip() + "…"
@@ -458,49 +437,36 @@ def _listing_entry(n: int, info: ForkInfo) -> list[str]:
 
 
 def fork_listing_markdown(infos: list[ForkInfo]) -> str:
-  """The `/forks` card body: the two branch kinds, each one clickable entry.
-
-  Every entry carries a link into its own Lark thread, because a branch is
-  only reachable from inside that thread — the branch's commands, its cards
-  and its follow-ups all live there, and before this the only way to find one
-  was to scroll the group or run a daemon-ending command and read its refusal.
-  The link works from any chat EXCEPT this one (a client no-op when the target
-  chat is the chat you are reading), so each entry also states the time its
-  thread starts at — the one cue that works by eye, in the place the listing
-  is actually read.
+  """The `/forks` card body: one short block per branch, grouped by kind.
 
   The two kinds are SECTIONS, not a flag on each row: `/fork` and `/consult`
   differ in what they can do to the project (a worktree you merge, or nothing
   to merge) and in how you end them, so one interleaved list made a consult
   look like a fork you had forgotten to close. A kind with no branches gets no
-  header at all — an empty section is noise.
+  header at all — an empty section is noise. Each row carries its origin
+  (project + base + open time), the one thing that tells branches from
+  different projects apart.
   """
   if not infos:
     return (
-      "**No open branches** in this chat.\n\n"
-      "`/fork <prompt>` opens a writable one in a sub-thread — its own git "
-      "worktree of the project, so it can edit and test without touching your "
-      "main workspace. `/consult <prompt>` opens a read-only one. Both are "
-      "multi-turn and end with `/fork close`.")
+      "**No open branches** here.\n\n"
+      "`/fork <prompt>` — writable, own git worktree. "
+      "`/consult <prompt>` — read-only. Both are multi-turn; `/fork close` ends one.")
   forks, consults = _grouped(infos)
   numbers = {info: n for n, info in _numbered(infos)}
   blocks: list[str] = []
   if forks:
-    blocks.append(
-      f"**Forks ({len(forks)})** — writable: each has its own git worktree of "
-      "the project, so its edits and tests never touch your main workspace.")
+    blocks.append(f"**Forks ({len(forks)})** · writable, own git worktree")
     for info in forks:
       blocks.extend(_listing_entry(numbers[info], info))
   if consults:
-    blocks.append(
-      f"**Consults ({len(consults)})** — read-only: same context and tools, "
-      "no edits to the project, and no branch to merge.")
+    blocks.append(f"**Consults ({len(consults)})** · read-only, no branch to merge")
     for info in consults:
       blocks.extend(_listing_entry(numbers[info], info))
   if any(i.closing for i in infos):
     blocks.append(
-      "A closed branch has no model process left: answer its Merge/Discard "
-      "card, or send `/fork close` in its thread to have the card re-posted.")
+      "Closed branch: answer its Merge/Discard card, or `/fork close` in its "
+      "thread to re-post it.")
   return "\n\n".join(blocks) + "\n"
 
 
@@ -1006,7 +972,8 @@ class ForkManager:
         return
       root_card = cards.build_markdown_card(
         self._root_card_text(workspace, prompt, fresh=fresh,
-                             isolated=(mode == "isolated")),
+                             isolated=(mode == "isolated"),
+                             project=project_dir),
         title="🍴 Fork" if writable else "🔎 Consult", color="indigo")
       root_id, thread_id = await self._ch.send_card_in_thread(
         anchor_msg_id, root_card)
@@ -1066,35 +1033,38 @@ class ForkManager:
   @staticmethod
   def _root_card_text(
     workspace: "fork_workspace.ForkWorkspace | None", prompt: str,
-    fresh: bool = False, isolated: bool = False,
+    fresh: bool = False, isolated: bool = False, project: str = "",
   ) -> str:
+    base = ""
     if workspace is None:
-      opening = (
-        "Read-only branch — has tools, but "
-        "**cannot modify project files** (sandboxed).")
+      opening = "Read-only branch — tools, no file edits."
       close = "`/consult close`"
+      origin_proj = project
     elif not isolated:
       opening = (
-        "Writable branch — its own checkout of the project, on branch "
-        f"`{workspace.branch}`, running with this session's settings (same "
-        "permissions, so it can install/build like the main chat). The main "
-        "workspace is **read-only by instruction**: don't edit it and don't "
-        "run a mutating git command against it. When the branch closes its "
-        "changes stay on that branch.")
+        f"Writable branch `{workspace.branch}` — own worktree, inherits this "
+        "chat's permissions; main workspace is **read-only by instruction**.")
       close = "`/fork close`"
+      origin_proj, base = workspace.project, workspace.base
     else:
       opening = (
-        "Writable branch — its own isolated checkout of the project, on "
-        f"branch `{workspace.branch}`. It can edit, test and build there; "
-        "**the main workspace is never written to**. When the branch closes "
-        "its changes stay on that branch.")
+        f"Writable branch `{workspace.branch}` — isolated checkout, "
+        "OS-sandboxed; main workspace never written.")
       close = "`/fork close`"
+      origin_proj, base = workspace.project, workspace.base
     context = (
       "Clean context — this branch does NOT see the main conversation."
-      if fresh else "Shares the main conversation's context.")
+      if fresh else "Shares this chat's context.")
+    meta: list[str] = []
+    if origin_proj:
+      origin = f"From `{_short_path(origin_proj)}`"
+      if base:
+        origin += f" @ {base[:7]}"
+      meta.append(origin)
+    meta.append(f"Reply here to continue · {close} to end.")
     return (
-      f"{context}\n\n{opening}\n\nKeep replying in this thread to continue; "
-      f"{close} to end.\n\n> {prompt[:300]}")
+      f"{context}\n\n{opening}\n\n" + " · ".join(meta)
+      + f"\n\n> {prompt[:300]}")
 
   async def notice(self, thread_id: str, text: str) -> None:
     """Post a short line into a branch's thread (command refusals, help).
@@ -1450,11 +1420,9 @@ class ForkManager:
             # main chat is also allowed — closing branches do not block it —
             # and the startup sweep retries then too.
             note = (
-              "Fork closed, but committing the workspace failed "
-              f"({e}). Its files are still at `{ws.path}`. Send "
-              "`/fork close` again in this thread to retry the commit (or "
-              "`/restart` from the main chat, and the daemon retries it on "
-              "startup).")
+              "Closed, but committing the workspace failed "
+              f"({e}). Files are still at `{ws.path}`. `/fork close` here "
+              "retries the commit (a `/restart` retries on startup).")
         else:
           try:
             files, kept, committed = await asyncio.to_thread(
@@ -1473,8 +1441,8 @@ class ForkManager:
             commit_failed = True
             kept = await asyncio.to_thread(ws.cleanup)
             note = (
-              "Fork closed, but committing the workspace failed "
-              f"({e}). Its files are at `{kept}`.")
+              "Closed, but committing the workspace failed "
+              f"({e}). Files are at `{kept}`.")
       finally:
         if locked:
           sess.lock.release()
@@ -1537,9 +1505,9 @@ class ForkManager:
             cards.build_card(
               "⚠️ Fork button expired", color="grey",
               body=(
-                "This button was posted by an older Nemo version and no "
-                "longer works. The branch and its work are untouched — close "
-                "the fork again for a card this build can act on."),
+                "This button is from an older Nemo version and no longer "
+                "works. The branch and its work are untouched — close the "
+                "fork again for a new card."),
               chat_id=self._chat_id))
         except Exception as e:
           log.warning("fork: expired-button notice failed: %s", e)
@@ -1574,10 +1542,8 @@ class ForkManager:
         # design (deleting a merged branch does not undo the merge). Name the
         # command instead, so the user still has a way out.
         text = (
-          f"Merged `{branch}` into `{target}`. Review it with "
-          f"`git log --oneline -1`; undo the merge with "
-          f"`git reset --hard HEAD^`, or delete the merged branch with "
-          f"`git branch -D {branch}`.{extra}")
+          f"Merged `{branch}` into `{target}`. Undo: `git reset --hard HEAD^`; "
+          f"delete merged branch: `git branch -D {branch}`.{extra}")
       else:
         # The worktree (if this process still owns it) has to go BEFORE the
         # branch: git refuses to delete a branch that is checked out. A
@@ -1606,15 +1572,14 @@ class ForkManager:
           else f"git checkout {target} && git merge --no-ff {branch}")
         text = (
           f"Could not merge `{branch}`: {e}\n\n"
-          "Nothing was changed — the merge was aborted and the branch still "
-          "holds the work. The fork is still here; fix what git complained "
-          "about (or commit/stash your own edits) and click again, or merge "
-          f"by hand with `{manual}`.")
+          "Nothing was changed — merge aborted, branch intact. The fork is "
+          "still here; fix the checkout and click again, or merge by hand: "
+          f"`{manual}`.")
       else:
         text = (
           f"Could not delete `{branch}`: {e}\n\n"
-          "The branch is still there. Try again once its worktree is "
-          f"released, or delete it by hand with `git branch -D {branch}`.")
+          "The branch is still there. Retry once its worktree is released, or "
+          f"delete it by hand: `git branch -D {branch}`.")
     # Freeze the close card so its buttons cannot be clicked twice, keeping
     # the original note above the result. If the note is gone (daemon
     # restarted) post the result under the card instead.
@@ -1656,7 +1621,9 @@ class ForkManager:
         log.warning("fork: branch action card failed: %s", e)
     return True
 
-  async def thread_action(self, action: str, card_msg_id: str = "") -> bool:
+  async def thread_action(
+    self, action: str, card_msg_id: str = "", operator_open_id: str = "",
+  ) -> bool:
     """Act on a `/forks` ``▶ n`` button: bump that branch's thread.
 
     Returns False when the action is not one of ours.
@@ -1664,10 +1631,10 @@ class ForkManager:
     Stateless for the same reason as :meth:`branch_action` — the relay forwards
     ONLY the button's ``action`` string, and the click can land long after the
     card (even after a daemon restart), so the branch's identity travels in the
-    token. What the click does is post ONE line into the branch's thread: the
-    thread's reply count in the group becomes a native tap target, which is
-    the entry point no applink can provide from inside the chat that renders
-    it (a chat applink is a silent no-op there — measured 2026-12-21).
+    token. What the click does is post ONE line into the branch's thread,
+    mentioning the clicker: the thread's reply count and unread cue in the
+    group become a native tap target, which is the entry point no applink can
+    provide from inside the chat that renders it (measured 2026-12-21).
     """
     decoded = decode_thread_action(action)
     if decoded is None:
@@ -1677,10 +1644,7 @@ class ForkManager:
             card_msg_id,
             cards.build_card(
               "⚠️ Fork button expired", color="grey",
-              body=(
-                "This button was posted by an older Nemo version and no "
-                "longer works. Run `/forks` again for a listing this build "
-                "can act on."),
+              body="This button is from an older Nemo version. Run `/forks` again.",
               chat_id=self._chat_id))
         except Exception as e:
           log.warning("fork: expired open-button notice failed: %s", e)
@@ -1689,7 +1653,8 @@ class ForkManager:
     label, root_msg_id, thread_id = decoded
     log.info("fork open action: thread=%s label=%s", thread_id, label)
     try:
-      await self._ch.send_text_in_thread(root_msg_id, _thread_nudge(label))
+      await self._ch.send_text_in_thread(
+        root_msg_id, _thread_nudge(label, operator_open_id))
       return True
     except Exception as e:
       log.warning("fork: thread nudge failed (%s): %s", root_msg_id, e)
@@ -1700,8 +1665,8 @@ class ForkManager:
             cards.build_card(
               "⚠️ Could not open the thread", color="orange",
               body=(
-                f"`{label}` 的话题没有被戳到：{e}\n\n"
-                "滚动到它开始的那条消息，点回复数也能进去。"),
+                f"Could not bump the thread for `{label}`: {e}\n\n"
+                "Find it in the group by its reply count."),
               chat_id=self._chat_id))
         except Exception as e2:
           log.warning("fork: open-failure card failed: %s", e2)
@@ -1732,16 +1697,15 @@ class ForkManager:
   ) -> str:
     if kept:
       return (
-        "Fork closed. The workspace still holds uncommitted changes, so it "
-        f"was left in place at `{kept}` (branch `{ws.branch}`).")
+        f"Closed — worktree kept at `{kept}` (uncommitted changes; "
+        f"branch `{ws.branch}`).")
     if not files:
       if committed:
         # The commit went through but `git diff` gave us nothing to list.
         # Saying "no changes" here would be a lie the user cannot check.
         text = (
-          f"Fork closed. Its work is on branch `{ws.branch}`, but the changed "
-          "file list could not be read. Review it with "
-          f"`git diff {ws.base[:12]}...{ws.branch}`.")
+          f"Closed — work is on `{ws.branch}`, but the changed-file list "
+          f"could not be read. Review: `git diff {ws.base[:12]}...{ws.branch}`.")
         # A deferred card also has to say where the worktree is and that a
         # failed merge is retryable — this shape used to return before the
         # deferred sentence, so its buttons appeared with no explanation.
@@ -1749,9 +1713,7 @@ class ForkManager:
           return f"{text}\n\n{_DEFERRED_CLOSE_NOTE.format(path=ws.path)}"
         return text
       checkout = "isolated checkout" if isolated else "checkout"
-      return (
-        f"Fork closed. It made no changes to its {checkout}, so no "
-        "branch was kept.")
+      return f"Closed — no changes to its {checkout}; no branch kept."
     shown = "\n".join(f"- `{f}`" for f in files[:_CLOSE_CARD_MAX_FILES])
     more = (
       f"\n- …and {len(files) - _CLOSE_CARD_MAX_FILES} more"
@@ -1767,23 +1729,16 @@ class ForkManager:
         f"{ws.branch}`")
     else:
       merge_line = (
-        "The project's checkout could not be read when the fork closed, so "
-        "there is no Merge button; merge by hand with "
-        f"`git merge --no-ff {ws.branch}`.")
-    if deferred:
-      return (
-        f"Fork closed — {len(files)} file(s) changed, committed to branch "
-        f"`{ws.branch}`. Nothing was merged.\n\n"
-        f"{shown}{more}\n\n"
-        f"Review: `git diff {ws.base[:12]}...{ws.branch}`  \n"
-        f"{merge_line}\n\n"
-        f"{_DEFERRED_CLOSE_NOTE.format(path=ws.path)}")
-    return (
-      f"Fork closed — {len(files)} file(s) changed. Changes are on branch "
-      f"`{ws.branch}`; nothing was merged into the main workspace.\n\n"
-      f"{shown}{more}\n\n"
+        "Project checkout unreadable at close — no Merge button; merge by "
+        f"hand: `git merge --no-ff {ws.branch}`.")
+    body = (
+      f"Closed — {len(files)} file(s) on `{ws.branch}`. Nothing was merged."
+      f"\n\n{shown}{more}\n\n"
       f"Review: `git diff {ws.base[:12]}...{ws.branch}`  \n"
       f"{merge_line}")
+    if deferred:
+      return f"{body}\n\n{_DEFERRED_CLOSE_NOTE.format(path=ws.path)}"
+    return body
 
   async def shutdown(self) -> None:
     """Stop every live fork (daemon shutdown). Fire-and-forget safe.

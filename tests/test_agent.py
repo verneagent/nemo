@@ -7930,8 +7930,10 @@ def _card_buttons(card) -> list[tuple[str, str]]:
   return out
 
 
-def test_forks_lists_the_branches_with_a_link_into_each(tmp_path):
-  """/forks answers in the main chat with one clickable entry per branch."""
+def test_forks_lists_the_branches_with_a_button_for_each(tmp_path):
+  """/forks answers in the main chat with one compact entry per branch, each
+  carrying its origin (project + base + open time) and a `▶ n` button — the
+  ONLY way in, since an in-chat applink is a silent no-op."""
   channel = _QueuedChannel(
     "oc_test",
     [_command_message("/forks"), _command_message("/exit", "om_end")])
@@ -7943,17 +7945,16 @@ def test_forks_lists_the_branches_with_a_link_into_each(tmp_path):
   del send
   # The startup card is also in `channel.cards`; the listing is the one that
   # carries the branch rows.
-  listing = [c for c in channel.cards if "Open its thread" in _card_markdown(c)]
+  listing = [c for c in channel.cards if "Forks (2)" in _card_markdown(c)]
   assert listing, f"/forks must post a listing card, got {channel.cards}"
   text = _card_markdown(listing[0])
-  # chat + the thread's opening message — the form Lark was measured to open
-  # (client/thread/open is registered on the landing page, dead in the client).
-  assert "client/chat/open?openChatId=oc_test&messageId=om_anchor" in text
-  assert "client/thread/open" not in text
   assert "nemo/fork-20261220-230622-837b2d" in text
   assert "awaiting Merge/Discard" in text
-  # The link is a no-op from inside this chat, so the BUTTON is the way in:
-  # one per entry, numbered to match the rows above it.
+  # Where the branch came from: project, base commit, open time.
+  assert "from `/proj` @ e84add2 · opened 12-20 23:06" in text
+  # No dead link: the applink is a silent no-op from inside this chat.
+  assert "applink" not in text
+  # The BUTTON is the way in: one per entry, numbered to match the rows above.
   buttons = _card_buttons(listing[0])
   assert [caption.split(" · ")[0] for caption, _ in buttons] == ["▶ 1", "▶ 2"]
   assert all(action.startswith("fork_open:") for _, action in buttons)

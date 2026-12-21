@@ -3155,7 +3155,8 @@ async def main_loop(
             log.info("Ignoring unauthorized fork open by %s",
                      reply.operator_id)
             continue
-          _spawn_fork(fork_mgr.thread_action(action_str, reply.message_id))
+          _spawn_fork(fork_mgr.thread_action(
+            action_str, reply.message_id, operator_open_id=reply.operator_id))
           continue
         log.info("Ignoring card action outside turn: %s", reply.action_value)
         continue
@@ -5018,7 +5019,8 @@ async def main_loop(
                 log.info("Ignoring unauthorized in-turn fork open by %s",
                          msg.operator_id)
                 continue
-              _spawn_fork(fork_mgr.thread_action(action, msg.message_id))
+              _spawn_fork(fork_mgr.thread_action(
+                action, msg.message_id, operator_open_id=msg.operator_id))
               continue
             if action == "model_picker_submit":
               # Empty Submit click mid-turn — tell the user to pick a

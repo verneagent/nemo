@@ -2001,12 +2001,13 @@ def _listing_run(tmp_path, sessions, fn):
   return asyncio.run(_run())
 
 
-def test_the_forks_listing_links_every_branch_into_its_thread(tmp_path):
-  """/forks must be CLICKABLE: one link into each branch's own thread.
+def test_the_forks_listing_names_each_branch_and_where_it_came_from(tmp_path):
+  """/forks rows are compact and high-signal: branch + state, origin
+  (project, base commit, open time), and the prompt that started it.
 
-  A branch is only reachable from inside its thread — its commands, its cards
-  and its follow-ups all live there — so a listing that only names branches
-  sends the user back to scrolling the group.
+  No applink: `client/thread/open` is dead and `client/chat/open` is a silent
+  no-op from inside the chat rendering the card (measured 2026-12-21), so a
+  link here only invited useless taps. The `▶ n` buttons are the way in.
   """
   from nemo.fork import fork_listing_markdown
 
@@ -2023,25 +2024,27 @@ def test_the_forks_listing_links_every_branch_into_its_thread(tmp_path):
 
   text = _listing_run(tmp_path, [live, done], check)
 
-  # The measured-good form: the chat PLUS the message that started the thread.
-  # `client/thread/open` is registered on the applink landing page and dead in
-  # the client, so the link must not name a thread path at all.
-  assert ("client/chat/open?openChatId=oc_test&messageId=om_anchor_omt_live"
-          in text)
-  assert ("client/chat/open?openChatId=oc_test&messageId=om_anchor_omt_done"
-          in text)
-  assert "client/thread/open" not in text
+  assert "applink" not in text
   assert "nemo/fork-20261220-230622-837b2d" in text
   # The state the rest of the chat cannot see at all.
   assert "closed, awaiting Merge/Discard" in text
-  # The fork id IS the creation timestamp — the only clock a session has — and
-  # the link is a no-op from inside this chat, so the timestamp also has to
-  # tell the reader WHERE in the group the thread starts.
-  assert "opened 12-20 23:06 — its thread starts at that message" in text
+  # Where the branch came from: project, base commit, open time — the one
+  # thing that tells branches from different projects apart.
+  assert "from `/proj` @ e84add2 · opened 12-20 23:06" in text
+  assert "from `/proj` @ e84add2 · opened 12-19 09:15" in text
   # A multi-line prompt collapses to one line; the grey note stays single.
   assert "review the auth flow" in text
   for line in text.splitlines():
     assert line.count("<font") == line.count("</font>"), line
+
+
+def test_the_listing_collapses_the_home_directory_in_origin(tmp_path):
+  from nemo import fork
+
+  home = os.path.expanduser("~")
+  assert fork._short_path(home) == "~"
+  assert fork._short_path(home + "/code/app") == "~/code/app"
+  assert fork._short_path("/proj") == "/proj"
 
 
 def test_the_listing_separates_forks_from_consults(tmp_path):
@@ -2071,9 +2074,10 @@ def test_the_listing_separates_forks_from_consults(tmp_path):
   # A consult has no branch to name it by — its prompt is the identity.
   assert "what does the retry layer do" in text
   assert "`20261220-101112-999999`" not in text
-  # Both are still clickable, and each is numbered within its own section.
-  assert "messageId=om_anchor_omt_fork" in text
-  assert "messageId=om_anchor_omt_consult" in text
+  # The fork carries its origin (project + base + open time); a consult has no
+  # workspace, so its origin is the open time alone.
+  assert "from `/proj` @ e84add2 · opened 12-20 23:06" in text
+  assert "opened 12-20 10:11" in text
 
 
 def test_a_kind_with_no_branches_gets_no_header(tmp_path):
@@ -2120,51 +2124,17 @@ def test_an_empty_listing_says_how_to_open_one(tmp_path):
   assert "/fork <prompt>" in text and "/consult <prompt>" in text
 
 
-def test_a_thread_link_is_escaped_and_degrades_to_the_chat_page():
+def test_a_mention_is_only_emitted_for_a_real_open_id():
+  """The operator id comes off a relay payload, so it is shape-checked before
+  it is spliced into `<at user_id="…">` markup."""
   from nemo import fork
 
-  # The anchor message id is quoted like every other id: a pathological one
-  # must not escape the query string.
-  assert fork.thread_applink("omt a/b", "oc_x", "om a/b") == (
-    "https://applink.feishu.cn/client/chat/open?openChatId=oc_x"
-    "&messageId=om%20a%2Fb")
-  # A session whose anchor is unknown falls back to the thread's root card as
-  # the locate target.
-  assert fork.thread_applink("omt_a", "oc_x", "", "om_root") == (
-    "https://applink.feishu.cn/client/chat/open?openChatId=oc_x"
-    "&messageId=om_root")
-  # With no chat id the chat page is impossible, so the thread path is the
-  # only link left — and the form a Feishu (rather than Lark) client may
-  # implement.
-  assert fork.thread_applink("omt a/b") == (
-    "https://applink.feishu.cn/client/thread/open?threadId=omt%20a%2Fb")
-
-
-def test_control_without_the_chat_message_link_the_card_names_a_thread_lark_never_opens(
-  tmp_path,
-):
-  """Permanent control: `client/thread/open` is a REGISTERED applink path (its
-  landing page says "Opening Feishu") and the client still does nothing when
-  it is clicked, so a listing built on it links something no tap can reach."""
-  from nemo import fork
-  from nemo.fork import fork_listing_markdown
-
-  def landing_page_applink(thread_id, chat_id="", anchor_msg_id="",
-                           root_msg_id=""):
-    if not chat_id:
-      return fork.THREAD_APPLINK + f"?threadId={thread_id}"
-    return fork.CHAT_APPLINK + f"?openChatId={chat_id}"
-
-  live = _listed_session("omt_live", fork_id="20261220-230622-837b2d",
-                         branch="nemo/fork-20261220-230622-837b2d")
-
-  def check(mgr):
-    with mock.patch.object(fork, "thread_applink", landing_page_applink):
-      return fork_listing_markdown(mgr.listing())
-
-  text = _listing_run(tmp_path, [live], check)
-  assert "client/chat/open?openChatId=oc_test" in text
-  assert "messageId=" not in text
+  assert fork._mention_at("ou_abc123XYZ") == '<at user_id="ou_abc123XYZ"></at> '
+  for bad in ("", "ou_", "om_123", 'ou_a"b', '<at user_id="ou_x"></at>',
+              "ou_a<b>"):
+    assert fork._mention_at(bad) == "", bad
+  assert fork._thread_nudge("nemo/fork-x") == (
+    "📍 `nemo/fork-x` — bumped from `/forks`.")
 
 
 def test_control_without_the_closing_branch_the_pending_decision_has_no_entry(
@@ -2299,7 +2269,8 @@ def test_the_button_number_is_the_number_the_body_shows(tmp_path):
   assert "**Forks (1)**" in body
 
 
-def _thread_action_run(tmp_path, action, sessions, card_msg_id="om_listing"):
+def _thread_action_run(tmp_path, action, sessions, card_msg_id="om_listing",
+                       operator_open_id=""):
   """Tap `action` on a `/forks` card; returns (channel, ok)."""
   ch = _ThreadChannel()
 
@@ -2307,9 +2278,45 @@ def _thread_action_run(tmp_path, action, sessions, card_msg_id="om_listing"):
     mgr = _mgr(ch, [], tmp_path)
     for sess in sessions:
       mgr._forks[sess.thread_id] = sess
-    return await mgr.thread_action(action, card_msg_id)
+    return await mgr.thread_action(
+      action, card_msg_id, operator_open_id=operator_open_id)
 
   return ch, asyncio.run(_run())
+
+
+def test_the_thread_nudge_mentions_who_clicked(tmp_path):
+  """The clicker is @mentioned in the nudge, so Lark surfaces an unread cue on
+  the thread in the group — the thread is findable without opening it."""
+  live = _listed_session("omt_live", fork_id="20261220-230622-837b2d",
+                         branch="nemo/fork-20261220-230622-837b2d")
+  action = _card_buttons(_listing_card(tmp_path, [live]))[0][1]
+
+  ch, ok = _thread_action_run(
+    tmp_path, action, [live], operator_open_id="ou_clicker01")
+
+  assert ok is True
+  anchor, text = ch.thread_texts[0]
+  assert anchor == "om_root"
+  assert text.startswith('<at user_id="ou_clicker01"></at> '), text
+  assert "nemo/fork-20261220-230622-837b2d" in text
+
+
+def test_control_without_the_mention_the_clicker_gets_no_unread_cue(tmp_path):
+  """Permanent control: with the mention stripped (what the nudge posted
+  before), the bump still lands but nothing cues the clicker in the group."""
+  from nemo import fork as fork_mod
+
+  live = _listed_session("omt_live", fork_id="20261220-230622-837b2d",
+                         branch="nemo/fork-20261220-230622-837b2d")
+  action = _card_buttons(_listing_card(tmp_path, [live]))[0][1]
+
+  with mock.patch.object(fork_mod, "_mention_at", lambda _id: ""):
+    ch, ok = _thread_action_run(
+      tmp_path, action, [live], operator_open_id="ou_clicker01")
+
+  assert ok is True
+  _, text = ch.thread_texts[0]
+  assert "<at " not in text
 
 
 def test_a_thread_button_bumps_that_branchs_thread(tmp_path):
