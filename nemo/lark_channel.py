@@ -1533,15 +1533,26 @@ class LarkChannel(Channel):
       self._cardkit_entities.pop(stale_message_id, None)
       self._live_answers.pop(stale_message_id, None)
       self._mark_entity_finished(stale_message_id)
-      if retire_stale:
-        await self._retire_stale_card(stale_message_id, reason)
     # A threaded card (a /fork branch, or a topic chat) must be replaced
     # INSIDE its thread: the caller passes the original ref's anchor, and a
     # plain card falls back to the chat's own threading rule.
     anchor = anchor or self._turn_card_anchor(self.chat_id)
-    entity, message_id, _ = await self._send_entity_card(
-      card, anchor=anchor, chat_id=self.chat_id)
+    try:
+      entity, message_id, _ = await self._send_entity_card(
+        card, anchor=anchor, chat_id=self.chat_id)
+    except Exception as e:
+      # The old message is NOT retired here: a "final result below" pointer
+      # whose replacement was never posted is a lie (2026-12-22: an
+      # oversized working card degraded, its replacement could not be
+      # created either, and the chat was left with only the pointer note).
+      log.warning("replacement turn card could not be posted (%s) — %s",
+                  type(e).__name__, e)
+      raise
     self._register_cardkit_entity(message_id, entity, card)
+    # Only once the replacement exists is the abandoned message turned into
+    # the one-line pointer note.
+    if stale_message_id and retire_stale:
+      await self._retire_stale_card(stale_message_id, reason)
     return CardRef(
       message_id=message_id, card_id=entity.card_id, anchor=anchor)
 

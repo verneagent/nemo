@@ -768,6 +768,145 @@ def test_a_fork_working_refresh_never_finalizes_the_card(tmp_path):
   assert ch.forces[-1] is True, "the Done render must be final (never dropped)"
 
 
+class _ManyStepAgent(_FakeForkAgent):
+  """A branch turn that emits four progress steps, an answer and Done."""
+
+  async def run_turn(self, prompt, on_event):
+    self.turns.append(prompt)
+
+    def _emit():
+      on_event(ProgressEvent(kind="tool", summary="step-1", first=True))
+      on_event(ProgressEvent(kind="tool", summary="step-2"))
+      on_event(ProgressEvent(kind="tool", summary="step-3"))
+      on_event(ProgressEvent(kind="tool", summary="step-4"))
+      on_event(AnswerEvent("fork final answer"))
+      on_event(DoneEvent(cost=0.0, usage={}, session_id="fsid"))
+
+    await asyncio.to_thread(_emit)
+    return 0.0, {}
+
+
+class _ManyStepMainAgent(_FakeMainAgent):
+  async def fork(self, parent_sid, project_dir, model, workspace=None):
+    self.fork_calls.append((parent_sid, project_dir, model))
+    self.workspaces.append(workspace)
+    a = _ManyStepAgent()
+    self.fork_agents.append(a)
+    return a
+
+
+def _rollover_test_limit() -> int:
+  """A byte cap that fits the 2-step working card and the 3-step active
+  view (two tools + the answer) but is exceeded by three progress steps."""
+  def _card(steps, tool):
+    return cards.card_content_bytes(cards.build_working_card(
+      steps=steps, current_tool=tool, chat_id="oc_test",
+      stop_action="fork_stop:omt_1"))
+  s1, s2, s3, s4 = (
+    cards.ThinkingStep("tool", f"step-{i}") for i in range(1, 5))
+  limit = max(
+    _card([s1, s2], "step-2"),
+    _card([s3, s4, cards.ThinkingStep("answer", "fork final answer")], ""))
+  assert _card([s1, s2, s3], "step-3") > limit
+  return limit
+
+
+def test_a_fork_card_rolls_over_before_it_outgrows_larks_cap(
+  tmp_path, monkeypatch,
+):
+  """A long branch turn freezes the card as "part 1" and opens a fresh one.
+
+  Regression (2026-12-22, oc_1869659d…): the main turn has rolled over at
+  the byte/element cap since day one, but the /fork renderer appended one
+  timeline element per progress event with no cap at all. A 20-minute branch
+  turn pushed the entity past Lark's element limit (300315), degrading it and
+  losing every later refresh.
+  """
+  from nemo import fork as fork_module
+
+  monkeypatch.setattr(
+    fork_module.turn_cards, "TURN_CARD_ROLLOVER_BYTE_LIMIT",
+    _rollover_test_limit())
+  monkeypatch.setattr(
+    fork_module.turn_cards, "CARDKIT_PROGRESS_MIN_INTERVAL", 0.0)
+
+  async def _run():
+    ch = _ThreadChannel()
+    mgr = _mgr(ch, [], tmp_path)
+    await mgr.open(isolated=False, main_agent=_ManyStepMainAgent(),
+                   anchor_msg_id="om_f", parent_sid="p",
+                   project_dir=_proj(tmp_path), model="m", prompt="go")
+    await asyncio.gather(*list(mgr._tasks))
+    return ch
+
+  ch = asyncio.run(_run())
+  # thread_cards[0] is the branch's opening root card; [1:] are working cards.
+  assert ch.thread_cards[0][0] == "om_f"
+  working = ch.thread_cards[1:]
+  assert len(working) == 2, "the turn must roll over onto a second card"
+  assert all(anchor == "om_t1" for anchor, _ in working)
+  first_card, second_card = working[0][1], working[1][1]
+  rendered_first, rendered_second = str(first_card), str(second_card)
+
+  # The frozen part carries an "Earlier progress · part 1" header and was
+  # written as FINAL (force=True), so it can never be dropped.
+  frozen_idx = [
+    i for i, (mid, card) in enumerate(ch.updates)
+    if mid == "om_t2"
+    and card.get("header", {}).get("title", {}).get("content", "").startswith(
+      "Earlier progress")]
+  assert len(frozen_idx) == 1
+  frozen_update = frozen_idx[0]
+  assert ch.forces[frozen_update] is True
+  frozen_rendered = str(ch.updates[frozen_update][1])
+  assert "part 1" in frozen_rendered
+  assert "step-1" in frozen_rendered and "step-2" in frozen_rendered
+
+  # The new card starts from the step that moved over — never empty, never
+  # repeating the frozen part.
+  assert "step-3" in rendered_second
+  assert "step-1" not in rendered_second and "step-2" not in rendered_second
+
+  # Later updates (step-4, answer, Done) all target the NEW card, and Done
+  # thinks only about the active part.
+  later = [mid for mid, _ in ch.updates[frozen_update + 1:]]
+  assert later and all(mid == "om_t3" for mid in later)
+  done_mid, done = ch.updates[-1]
+  assert done_mid == "om_t3"
+  done_rendered = str(done)
+  assert "fork final answer" in done_rendered
+  assert "step-3" in done_rendered and "step-4" in done_rendered
+  assert "step-1" not in done_rendered and "step-2" not in done_rendered
+
+
+def test_control_without_the_card_cap_a_long_branch_turn_never_rolls_over(
+  tmp_path, monkeypatch,
+):
+  """Permanent control: with the rollover check disabled the same many-step
+  turn keeps ONE working card for its whole life — the unbounded growth the
+  fix prevents."""
+  from nemo import fork as fork_module
+
+  monkeypatch.setattr(
+    fork_module.turn_cards, "CARDKIT_PROGRESS_MIN_INTERVAL", 0.0)
+  monkeypatch.setattr(
+    fork_module.cards, "card_exceeds_rollover", lambda *a, **k: False)
+
+  async def _run():
+    ch = _ThreadChannel()
+    mgr = _mgr(ch, [], tmp_path)
+    await mgr.open(isolated=False, main_agent=_ManyStepMainAgent(),
+                   anchor_msg_id="om_f", parent_sid="p",
+                   project_dir=_proj(tmp_path), model="m", prompt="go")
+    await asyncio.gather(*list(mgr._tasks))
+    return ch
+
+  ch = asyncio.run(_run())
+  working = ch.thread_cards[1:]
+  assert len(working) == 1
+  assert all(mid == "om_t2" for mid, _ in ch.updates)
+
+
 def test_control_without_the_transport_choice_a_fork_card_has_a_header(
   tmp_path, monkeypatch,
 ):

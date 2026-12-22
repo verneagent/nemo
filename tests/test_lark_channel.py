@@ -1750,6 +1750,64 @@ def test_update_turn_card_degraded_entity_replaces_the_card():
   assert result == CardRef(message_id="om_new", card_id="card_new")
 
 
+def test_a_failed_replacement_does_not_retire_the_old_card():
+  """A "final result below" note is only honest once the replacement exists.
+
+  Regression (2026-12-22, oc_1869659d…): an oversized /fork working card
+  degraded on 300315 (element limit). The recovery card was built from the
+  SAME oversized render, so creating it failed — but the old message had
+  already been retired into the pointer note, leaving the chat with "see
+  the new card below" and no card below for five minutes. The stale message
+  must keep its last render until the replacement is actually posted.
+  """
+  ch = _entity_channel()
+  ref, entity = _register_entity_card(ch, _work_card())
+  entity.patch_element.side_effect = CardKitDegradedError("element limit")
+  tok, inval = _card_patches()[:2]
+  with tok, inval, \
+       mock.patch("nemo.lark_channel.CardEntity.create",
+                  side_effect=lark_api.CardKitError(
+                    300305, "element exceeds the limit")), \
+       mock.patch("nemo.lark_channel.lark_api.update_card") as legacy_patch:
+    with pytest.raises(lark_api.CardKitError):
+      asyncio.run(ch.update_turn_card(
+        ref, _work_card(current_tool="Bash")))
+  legacy_patch.assert_not_called()
+  # The dead entity is still dropped as a writer.
+  assert ref.message_id not in ch._cardkit_entities
+
+
+def test_control_retiring_before_posting_leaves_only_the_dead_pointer():
+  """Permanent control: restore the old retire-first order under the same
+  failed replacement and the stale message is patched into the pointer note
+  with nothing below it — the regression the ordering fix prevents."""
+  ch = _entity_channel()
+  ref, entity = _register_entity_card(ch, _work_card())
+  entity.patch_element.side_effect = CardKitDegradedError("element limit")
+
+  async def _legacy_recover(self, card, reason, *, stale_message_id="",
+                            anchor="", retire_stale=False):
+    if stale_message_id:
+      self._cardkit_entities.pop(stale_message_id, None)
+      self._live_answers.pop(stale_message_id, None)
+      self._mark_entity_finished(stale_message_id)
+      if retire_stale:
+        await self._retire_stale_card(stale_message_id, reason)
+    raise lark_api.CardKitError(300305, "element exceeds the limit")
+
+  tok, inval = _card_patches()[:2]
+  with tok, inval, \
+       mock.patch.object(LarkChannel, "_cardkit_recover", new=_legacy_recover), \
+       mock.patch("nemo.lark_channel.lark_api.update_card") as legacy_patch:
+    with pytest.raises(lark_api.CardKitError):
+      asyncio.run(ch.update_turn_card(
+        ref, _work_card(current_tool="Bash")))
+  legacy_patch.assert_called_once()
+  retired_id, retired_card = legacy_patch.call_args[0][1:3]
+  assert retired_id == ref.message_id
+  assert "已失效" in retired_card["body"]["elements"][0]["content"]
+
+
 def test_an_entity_unknown_to_this_process_is_replaced_without_retiring():
   """A restart (or a duplicate daemon) can leave an entity card this
   process holds no writer for. It may be LIVE and owned by the other

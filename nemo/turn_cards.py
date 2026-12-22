@@ -40,6 +40,17 @@ CARDKIT_PROGRESS_MIN_INTERVAL = float(
 CARDKIT_CLOCK_INTERVAL = float(
   os.environ.get("NEMO_CARDKIT_CLOCK_INTERVAL", "1.0"))
 
+# Byte threshold at which a working card is FROZEN as an "Earlier progress"
+# part and the turn continues on a fresh card (``cards.card_exceeds_rollover``
+# also trips on the 200-component cap). Shared by the main turn and a /fork
+# branch for the same reason as the timings: the fork must not import
+# ``agent`` — and a branch that skipped rollover grew one timeline element
+# per event until Lark rejected the append with 300315 "element exceeds the
+# limit", degrading the entity and losing every later refresh
+# (2026-12-22, oc_1869659d…).
+TURN_CARD_ROLLOVER_BYTE_LIMIT = int(
+  os.environ.get("NEMO_TURN_CARD_ROLLOVER_BYTE_LIMIT", "22000"))
+
 # Coalescing rule for the live answer reveal (Stage C): push the growing
 # answer to the card at most this often, or as soon as this many more
 # characters have arrived. One PATCH per delta would hammer the edge for the

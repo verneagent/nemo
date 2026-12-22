@@ -673,6 +673,12 @@ class _ForkRenderer:
     # card_id, and the channel may replace it (degradation) — so this, not
     # the first message id, is what later updates use.
     self._card_ref: CardRef | None = None
+    # Rollover state (mirrors the main turn): the current card renders only
+    # ``_steps[_active_start:]``. When it hits the element/byte cap the old
+    # card is frozen as "Earlier progress" and a fresh one is sent in the
+    # branch thread.
+    self._active_start = 0
+    self._part = 1
     self._start = time.time()
     self._current_tool = ""
     # The tool shown in the status line RIGHT NOW ("" once the turn moves on
@@ -716,9 +722,10 @@ class _ForkRenderer:
     return asyncio.run_coroutine_threadsafe(coro, self._loop).result()
 
   def _progress_card(self, phase: str = "working") -> JsonObject:
+    steps = self._steps[self._active_start:]
     if phase == "working":
       return cards.build_working_card(
-        steps=self._steps,
+        steps=steps,
         current_tool=self._status_tool,
         chat_id=self._sess.chat_id,
         stop_action=f"fork_stop:{self._sess.thread_id}")
@@ -726,12 +733,13 @@ class _ForkRenderer:
     # answer element, so the entity transport degrades them to one whole PUT.
     # A full rebuild at the END of a turn cannot disturb a live panel.
     return cards.build_turn_card(
-      phase, steps=self._steps, current_tool=self._current_tool,
+      phase, steps=steps, current_tool=self._current_tool,
       elapsed=self._elapsed())
 
   def stopped_card(self) -> JsonObject:
     return cards.build_turn_card(
-      "stopped", steps=self._steps, elapsed=self._elapsed())
+      "stopped", steps=self._steps[self._active_start:],
+      elapsed=self._elapsed())
 
   def _ensure_card(self) -> None:
     if self._card_ref is not None:
@@ -766,12 +774,54 @@ class _ForkRenderer:
         return
       self._last_progress_patch = now
     try:
+      card = self._progress_card()
+      if (
+        cards.card_exceeds_rollover(
+          card, turn_cards.TURN_CARD_ROLLOVER_BYTE_LIMIT)
+        and len(self._steps) - self._active_start > 1
+      ):
+        self._roll_over(ref)
+        return
       self._adopt(
         ref,
-        self._await(
-          self._ch.update_turn_card(ref, self._progress_card(), force=False)))
+        self._await(self._ch.update_turn_card(ref, card, force=False)))
     except Exception as e:
       log.debug("fork: working card update failed: %s", e)
+
+  def _roll_over(self, ref: CardRef) -> None:
+    """Freeze the current part and continue the turn on a fresh branch card.
+
+    A branch turn's working card appends one timeline element per event.
+    Without rollover it kept growing for the whole turn until Lark rejected
+    an append with 300315 ("element exceeds the limit"), degrading the
+    entity — and the recovery card, built from the SAME oversized render,
+    could not be created either, so every later update failed and the
+    branch thread was left with a bare "card expired" note until Done
+    (2026-12-22, oc_1869659d…). The main turn has rolled over at the same
+    threshold since day one; the branch now rolls identically.
+    """
+    # The newest step moves to the new part (the main turn's rule), so the
+    # new card is never born empty.
+    new_start = len(self._steps) - 1
+    frozen_card = cards.build_turn_card(
+      "continued", steps=self._steps[self._active_start:new_start],
+      elapsed=self._elapsed(), part_label=f"part {self._part}")
+    # The frozen part is FINAL (never updated again), so it must never be
+    # dropped: force=True.
+    self._adopt(ref, self._await(
+      self._ch.update_turn_card(ref, frozen_card, force=True)))
+    self._active_start = new_start
+    self._part += 1
+    card = self._progress_card()
+    try:
+      sent, _ = self._await(
+        self._ch.send_turn_card_in_thread(self._sess.root_msg_id, card))
+    except Exception:
+      # No live working card right now; the next progress event re-opens one
+      # through ``_ensure_card`` with the steps from ``_active_start``.
+      self._card_ref = None
+      raise
+    self._adopt(self._card_ref, sent)
 
   def _stream_preview(self) -> None:
     """Push the current ⏱ line onto the entity card (legacy: no-op)."""
@@ -879,7 +929,7 @@ class _ForkRenderer:
       # narration block (text before a tool call) vanish: it was neither the
       # body (only the LAST answer is) nor in the panel, so the branch
       # silently lost text the main chat would show.
-      thinking = list(self._steps)
+      thinking = list(self._steps[self._active_start:])
       answers = [s.content for s in self._steps if s.kind == "answer"]
       final = answers[-1] if answers else ""
       if self._sess.interrupt_requested:

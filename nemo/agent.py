@@ -60,15 +60,14 @@ _CODEX_BACKEND_FAILURE_MARKERS = (
   "tls handshake eof",
   "authorizationrequired",
 )
-TURN_CARD_ROLLOVER_BYTE_LIMIT = int(
-  os.environ.get("NEMO_TURN_CARD_ROLLOVER_BYTE_LIMIT", "22000"))
-
-# The main turn and a /fork branch share the live-card timing rules: the
-# progress throttle (per transport) and the elapsed clock. They live in
-# ``turn_cards`` because ``fork`` must not import this module (cycle).
-# Aliased here so the existing call sites and tests
-# (``mock.patch("nemo.agent.CARDKIT_CLOCK_INTERVAL")``,
+# The main turn and a /fork branch share the live-card rules: the rollover
+# threshold, the progress throttle (per transport) and the elapsed clock.
+# They live in ``turn_cards`` because ``fork`` must not import this module
+# (cycle). Aliased here so the existing call sites and tests
+# (``mock.patch("nemo.agent.TURN_CARD_ROLLOVER_BYTE_LIMIT")``,
+# ``mock.patch("nemo.agent.CARDKIT_CLOCK_INTERVAL")``,
 # ``mock.patch("nemo.agent._run_elapsed_clock")`) keep working.
+TURN_CARD_ROLLOVER_BYTE_LIMIT = turn_cards.TURN_CARD_ROLLOVER_BYTE_LIMIT
 CARDKIT_PROGRESS_MIN_INTERVAL = turn_cards.CARDKIT_PROGRESS_MIN_INTERVAL
 CARDKIT_CLOCK_INTERVAL = turn_cards.CARDKIT_CLOCK_INTERVAL
 _ElapsedClock = turn_cards.ElapsedClock
