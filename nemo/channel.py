@@ -300,6 +300,11 @@ class Channel(ABC):
     ...
 
   @abstractmethod
+  async def remove_reaction(self, message_id: str, reaction_id: str) -> None:
+    """Remove a reaction (by the id ``add_reaction`` returned)."""
+    ...
+
+  @abstractmethod
   async def start(self) -> None:
     """Start the channel (connect, authenticate, etc.)."""
     ...

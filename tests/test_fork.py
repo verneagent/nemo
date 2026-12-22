@@ -110,6 +110,17 @@ class _ThreadChannel:
     self.streamed = []       # (mid, text)
     self.ticks = []          # (mid, content)
     self.forces = []         # the ``force`` flag of each update_turn_card
+    self.reactions = []      # (op, mid, emoji_or_reaction_id)
+    self._reaction_seq = 0
+
+  async def add_reaction(self, message_id, emoji_type):
+    self._reaction_seq += 1
+    rid = f"r_{self._reaction_seq}"
+    self.reactions.append(("add", message_id, emoji_type))
+    return rid
+
+  async def remove_reaction(self, message_id, reaction_id):
+    self.reactions.append(("remove", message_id, reaction_id))
 
   def supports_threads(self):
     return self._threads
@@ -330,6 +341,190 @@ def test_route_runs_followup_turn_on_same_fork(tmp_path):
     assert main.fork_agents[0].turns == ["first", "now check the tests"]
     # Routing an unknown thread is a no-op.
     assert mgr.route("omt_unknown", "x") is False
+  asyncio.run(_run())
+
+
+async def _wait_for(predicate, what: str = ""):
+  for _ in range(200):
+    if predicate():
+      return
+    await asyncio.sleep(0.005)
+  raise AssertionError(f"timed out waiting for {what}")
+
+
+class _GatedForkAgent:
+  """A fork agent whose turns block until the test releases them, so the
+  live reaction state can be inspected before events / at turn boundaries."""
+
+  def __init__(self):
+    self.starts: list[asyncio.Event] = []
+    self.releases: list[asyncio.Event] = []
+    self.turns: list[str] = []
+
+  async def bind_reply_anchor(self, _anchor):
+    pass
+
+  async def run_turn(self, prompt, on_event):
+    started = asyncio.Event()
+    release = asyncio.Event()
+    self.starts.append(started)
+    self.releases.append(release)
+    self.turns.append(prompt)
+    started.set()
+    await release.wait()
+
+    def _emit():
+      on_event(ProgressEvent(kind="tool", summary="Read foo.py", first=True))
+      on_event(AnswerEvent("answer " + prompt))
+      on_event(DoneEvent(cost=0.0, usage={}, session_id="fsid"))
+
+    await asyncio.to_thread(_emit)
+    return 0.0, {}
+
+  async def interrupt(self):
+    pass
+
+  async def stop(self):
+    pass
+
+
+class _GatedMainAgent:
+  def __init__(self, fork_agent):
+    self._agent = fork_agent
+
+  def supports_fork(self):
+    return True
+
+  def full_access_refusal(self):
+    return ""
+
+  async def fork(self, *_a, **_kw):
+    return self._agent
+
+
+def test_a_branch_message_gets_thinking_then_clears_when_the_card_appears(
+  tmp_path,
+):
+  """A message in a fork's thread gets the same THINKING reaction the main
+  chat puts on an in-flight message, and it is cleared when the branch's
+  working card is created — the main turn's `_ensure_card` → `_clear_ack`."""
+  async def _run():
+    agent = _GatedForkAgent()
+    ch = _ThreadChannel()
+    mgr = _mgr(ch, [], tmp_path)
+    await mgr.open(isolated=False, main_agent=_GatedMainAgent(agent),
+                   anchor_msg_id="om_f", parent_sid="p",
+                   project_dir=_proj(tmp_path), model="m", prompt="first")
+    await _wait_for(lambda: len(agent.starts) == 1, "opening turn")
+    # The opening prompt is the main chat's /fork message, not a branch
+    # message — the branch adds no reaction for it.
+    assert ch.reactions == []
+    agent.releases[0].set()
+    await asyncio.gather(*list(mgr._tasks))
+
+    assert mgr.route("omt_1", "check the tests", message_id="om_msg") is True
+    await _wait_for(
+      lambda: ("add", "om_msg", "THINKING") in ch.reactions, "THINKING")
+    # Still running, no working card yet → THINKING has not been removed.
+    assert not [r for r in ch.reactions if r[0] == "remove"]
+
+    agent.releases[1].set()
+    await asyncio.gather(*list(mgr._tasks))
+    assert [r for r in ch.reactions if r[0] == "remove"] == [
+      ("remove", "om_msg", "r_1")]
+    # The card was created and the reaction cleared before the turn finished.
+    assert ch.thread_cards, "the turn never created its working card"
+  asyncio.run(_run())
+
+
+def test_a_queued_branch_message_gets_onesec_then_thinking(tmp_path):
+  """A message sent while a branch turn is running waits behind the fork's
+  lock: it gets the OneSecond pending ack, then swaps to THINKING when its
+  turn actually starts."""
+  async def _run():
+    agent = _GatedForkAgent()
+    ch = _ThreadChannel()
+    mgr = _mgr(ch, [], tmp_path)
+    await mgr.open(isolated=False, main_agent=_GatedMainAgent(agent),
+                   anchor_msg_id="om_f", parent_sid="p",
+                   project_dir=_proj(tmp_path), model="m", prompt="first")
+    await _wait_for(lambda: len(agent.starts) == 1, "opening turn")
+
+    assert mgr.route("omt_1", "second", message_id="om_2") is True
+    await _wait_for(
+      lambda: ("add", "om_2", "OneSecond") in ch.reactions, "OneSecond")
+    assert not [r for r in ch.reactions if r[2] == "THINKING"]
+
+    agent.releases[0].set()
+    await _wait_for(lambda: len(agent.starts) == 2, "second turn")
+    ops = [r for r in ch.reactions if r[1] == "om_2"]
+    assert ops[0] == ("add", "om_2", "OneSecond")
+    assert ops.index(("remove", "om_2", "r_1")) < ops.index(
+      ("add", "om_2", "THINKING"))
+    agent.releases[1].set()
+    await asyncio.gather(*list(mgr._tasks))
+  asyncio.run(_run())
+
+
+def test_the_pending_ack_moves_to_the_newest_queued_branch_message(tmp_path):
+  """Like the main chat's `_ack_pending`, only the newest queued message
+  carries the OneSecond pending ack; the earlier queued one loses it."""
+  async def _run():
+    agent = _GatedForkAgent()
+    ch = _ThreadChannel()
+    mgr = _mgr(ch, [], tmp_path)
+    await mgr.open(isolated=False, main_agent=_GatedMainAgent(agent),
+                   anchor_msg_id="om_f", parent_sid="p",
+                   project_dir=_proj(tmp_path), model="m", prompt="first")
+    await _wait_for(lambda: len(agent.starts) == 1, "opening turn")
+
+    mgr.route("omt_1", "second", message_id="om_2")
+    await _wait_for(
+      lambda: ("add", "om_2", "OneSecond") in ch.reactions, "first OneSecond")
+    mgr.route("omt_1", "third", message_id="om_3")
+    await _wait_for(
+      lambda: ("add", "om_3", "OneSecond") in ch.reactions, "second OneSecond")
+    assert ("remove", "om_2", "r_1") in ch.reactions
+
+    agent.releases[0].set()
+    await _wait_for(lambda: len(agent.starts) == 2, "second turn")
+    # The second turn is now running; its own THINKING is on, and the
+    # previous pending ack was cleared before it started.
+    assert ("add", "om_2", "THINKING") in ch.reactions
+    assert ("remove", "om_3", "r_2") in ch.reactions
+    agent.releases[1].set()
+    await _wait_for(lambda: len(agent.starts) == 3, "third turn")
+    assert ("add", "om_3", "THINKING") in ch.reactions
+    agent.releases[2].set()
+    await asyncio.gather(*list(mgr._tasks))
+  asyncio.run(_run())
+
+
+def test_control_without_the_message_id_a_branch_message_gets_no_reaction(
+  tmp_path,
+):
+  """Permanent control: pre-fix `route()` dropped the message id, so no
+  reaction could be attached to a branch message at all."""
+  async def _run():
+    agent = _GatedForkAgent()
+    ch = _ThreadChannel()
+    mgr = _mgr(ch, [], tmp_path)
+    real_spawn = ForkManager._spawn_turn
+
+    def _drop_message_id(self, sess, prompt, message_id=""):
+      real_spawn(self, sess, prompt)
+
+    with mock.patch.object(ForkManager, "_spawn_turn", _drop_message_id):
+      await mgr.open(isolated=False, main_agent=_GatedMainAgent(agent),
+                     anchor_msg_id="om_f", parent_sid="p",
+                     project_dir=_proj(tmp_path), model="m", prompt="first")
+      await _wait_for(lambda: len(agent.starts) == 1, "opening turn")
+      mgr.route("omt_1", "second", message_id="om_2")
+      agent.releases[0].set()
+      await _wait_for(lambda: len(agent.starts) == 2, "second turn")
+      agent.releases[1].set()
+      await asyncio.gather(*list(mgr._tasks))
+    assert ch.reactions == []
   asyncio.run(_run())
 
 

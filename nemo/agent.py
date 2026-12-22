@@ -2898,7 +2898,7 @@ async def main_loop(
             fork_mgr.interrupt(msg.thread_id,
                                expect_seq=fork_mgr.active_turn(msg.thread_id)))
           if arg:
-            fork_mgr.route(msg.thread_id, arg)
+            fork_mgr.route(msg.thread_id, arg, message_id=msg.message_id)
         elif action == "help":
           _spawn_fork(
             fork_mgr.notice(msg.thread_id, commands.FORK_THREAD_HELP))
@@ -2911,7 +2911,7 @@ async def main_loop(
           _spawn_fork(
             fork_mgr.notice(msg.thread_id, commands.fork_refusal(arg)))
         return True
-      fork_mgr.route(msg.thread_id, fp)
+      fork_mgr.route(msg.thread_id, fp, message_id=msg.message_id)
     return True
   # One-shot flag: prepend a pacing hint to the next user prompt after an
   # SDK timeout. Cleared after use or on /clear.

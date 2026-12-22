@@ -655,7 +655,7 @@ class _RecordingForkManager:
   async def open(self, **kwargs):
     self.opened.append(kwargs)
 
-  def route(self, thread_id, prompt):
+  def route(self, thread_id, prompt, message_id=""):
     self.routed.append((thread_id, prompt))
     return False
 
@@ -1993,8 +1993,8 @@ def test_commands_inside_a_branch_thread_act_on_the_branch(tmp_path):
       self.interrupted.append(thread_id)
       return True
 
-    def route(self, thread_id, prompt):
-      self.routed.append((thread_id, prompt))
+    def route(self, thread_id, prompt, message_id=""):
+      self.routed.append((thread_id, prompt, message_id))
       return True
 
     async def close(self, _thread_id):
@@ -2061,11 +2061,13 @@ def test_commands_inside_a_branch_thread_act_on_the_branch(tmp_path):
   thread_id, text = spy.noticed[0]
   assert thread_id == "omt_live"
   assert "main-chat command" in text
-  assert "/model claude-opus-4-6" not in [p for _t, p in spy.routed]
+  assert "/model claude-opus-4-6" not in [r[1] for r in spy.routed]
   # `/esc <text>` interrupts the branch, then sends the text as a follow-up.
   assert spy.interrupted == ["omt_live"]
-  assert spy.routed == [("omt_live", "try the other file"),
-                        ("omt_live", "now run the tests")]
+  # Both call sites pass the user's message id through, so the branch can
+  # put its THINKING / OneSecond reactions on that exact message.
+  assert spy.routed == [("omt_live", "try the other file", "om_b"),
+                        ("omt_live", "now run the tests", "om_c")]
   # `/clear` acts on the branch, not on the main daemon session.
   assert spy.cleared == ["omt_live"]
 
@@ -2102,7 +2104,7 @@ def test_close_in_a_dead_branch_thread_says_it_already_ended(tmp_path):
     async def interrupt(self, _thread_id):
       return False
 
-    def route(self, _thread_id, _prompt):
+    def route(self, _thread_id, _prompt, message_id=""):
       raise AssertionError("must not route")
 
     async def close(self, _thread_id):
@@ -7741,7 +7743,7 @@ class _SpyForkManager:
   async def notice(self, _tid, _text):
     pass
 
-  async def route(self, _tid, _text):
+  async def route(self, _tid, _text, message_id=""):
     pass
 
   async def shutdown(self):

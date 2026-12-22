@@ -77,6 +77,9 @@ class FakeChannel(Channel):
   async def add_reaction(self, message_id, emoji_type):
     pass
 
+  async def remove_reaction(self, message_id, reaction_id):
+    pass
+
   async def start(self):
     pass
 

@@ -273,6 +273,11 @@ class ForkSession:
   # real user message, like the main chat's IdleTurnBudget). An instantly
   # ending watch must not ping-pong with its own wake-up forever.
   watch_wake_turns: int = 0
+  # The queued message's OneSecond pending ack (mirrors the main loop's
+  # `_pending_ack_*`): moved to the latest queued message and removed when
+  # the next turn starts.
+  pending_ack_msg_id: str = ""
+  pending_ack_reaction_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -664,10 +669,14 @@ class _ForkRenderer:
   """
 
   def __init__(self, channel: Channel, sess: ForkSession,
-               loop: asyncio.AbstractEventLoop):
+               loop: asyncio.AbstractEventLoop,
+               clear_ack: Callable[[], Awaitable[None]] | None = None):
     self._ch = channel
     self._sess = sess
     self._loop = loop
+    # Clears the message's THINKING reaction once the working card exists —
+    # same point the main turn drops its ack (`_ensure_card` → `_clear_ack`).
+    self._clear_ack = clear_ack
     self._steps: list[cards.ThinkingStep] = []
     # The EFFECTIVE handle to the working card: an entity card carries a
     # card_id, and the channel may replace it (degradation) — so this, not
@@ -744,6 +753,11 @@ class _ForkRenderer:
   def _ensure_card(self) -> None:
     if self._card_ref is not None:
       return
+    if self._clear_ack is not None:
+      try:
+        self._await(self._clear_ack())
+      except Exception as e:
+        log.debug("fork: failed to clear ack reaction: %s", e)
     try:
       ref, _ = self._await(
         self._ch.send_turn_card_in_thread(
@@ -1440,9 +1454,12 @@ class ForkManager:
     except Exception as e:
       log.warning("fork: notice failed: %s", e)
 
-  def route(self, thread_id: str, prompt: str) -> bool:
+  def route(self, thread_id: str, prompt: str, message_id: str = "") -> bool:
     """Route a follow-up message (already known to be in this fork's thread)
     to a new fork turn. Returns False if the thread is not a live fork.
+
+    ``message_id`` is the user's message in the thread, so the branch can put
+    the same THINKING / OneSecond reactions on it the main chat does.
 
     A CLOSED fork is still a known thread (its worktree waits on the Merge /
     Discard card), but its model process is gone — answering here would run a
@@ -1463,7 +1480,7 @@ class ForkManager:
     # A real user message resets the watch wake-up budget (mirrors the main
     # chat's IdleTurnBudget reset on any genuine message).
     sess.watch_wake_turns = 0
-    self._spawn_turn(sess, prompt)
+    self._spawn_turn(sess, prompt, message_id=message_id)
     return True
 
   def wake_for_watch(self, watch: Watch) -> None:
@@ -1602,21 +1619,88 @@ class ForkManager:
       "conversation. The main chat is untouched.")
     return True
 
-  def _spawn_turn(self, sess: ForkSession, prompt: str) -> None:
-    t = asyncio.create_task(self._run_turn(sess, prompt))
+  def _spawn_turn(self, sess: ForkSession, prompt: str,
+                  message_id: str = "") -> None:
+    t = asyncio.create_task(self._run_turn(sess, prompt, message_id))
     self._tasks.add(t)
     t.add_done_callback(self._tasks.discard)
 
-  async def _run_turn(self, sess: ForkSession, prompt: str) -> None:
+  async def _move_pending_ack(self, sess: ForkSession,
+                              message_id: str) -> None:
+    """Move the OneSecond pending ack to the latest queued message.
+
+    Mirrors the main chat's ``_ack_pending``: a message that arrived while a
+    turn was running is waiting in the fork's lock queue, so it gets the same
+    "wait a second" reaction — only the newest queued message carries it.
+    """
+    prev_id, prev_rid = sess.pending_ack_msg_id, sess.pending_ack_reaction_id
+    sess.pending_ack_msg_id = ""
+    sess.pending_ack_reaction_id = ""
+    if prev_id and prev_rid and prev_id != message_id:
+      try:
+        await self._ch.remove_reaction(prev_id, prev_rid)
+      except Exception as e:
+        log.warning("fork: failed to move pending ack: %s", e)
+    if not message_id:
+      return
+    try:
+      rid = await self._ch.add_reaction(message_id, "OneSecond")
+    except Exception as e:
+      log.warning("fork: failed to add pending ack: %s", e)
+      return
+    sess.pending_ack_msg_id = message_id
+    sess.pending_ack_reaction_id = rid
+
+  async def _clear_pending_ack(self, sess: ForkSession) -> None:
+    """Remove the queued message's OneSecond reaction (before THINKING)."""
+    msg_id, rid = sess.pending_ack_msg_id, sess.pending_ack_reaction_id
+    sess.pending_ack_msg_id = ""
+    sess.pending_ack_reaction_id = ""
+    if msg_id and rid:
+      try:
+        await self._ch.remove_reaction(msg_id, rid)
+      except Exception as e:
+        log.debug("fork: failed to clear pending ack: %s", e)
+
+  async def _run_turn(self, sess: ForkSession, prompt: str,
+                      message_id: str = "") -> None:
+    # A message arriving while a turn holds the fork's lock is queued behind
+    # it: mark it with the OneSecond pending ack immediately, on the main loop,
+    # before it waits for the lock.
+    if message_id and sess.lock.locked():
+      await self._move_pending_ack(sess, message_id)
+    ack_msg_id = message_id
+    ack_reaction_id = ""
+
+    async def _clear_ack() -> None:
+      nonlocal ack_reaction_id
+      if ack_reaction_id and ack_msg_id:
+        rid = ack_reaction_id
+        ack_reaction_id = ""
+        try:
+          await self._ch.remove_reaction(ack_msg_id, rid)
+        except Exception as e:
+          log.debug("fork: failed to clear THINKING reaction: %s", e)
+
     # Per-fork lock serializes turns *within* one fork (single SDK client);
     # different forks + the main turn still run concurrently.
     async with sess.lock:
+      # This turn is starting: the wait is over — swap OneSecond for
+      # THINKING, the same reaction the main chat shows for an in-flight
+      # message.
+      await self._clear_pending_ack(sess)
+      if ack_msg_id:
+        try:
+          ack_reaction_id = await self._ch.add_reaction(ack_msg_id, "THINKING")
+        except Exception as e:
+          log.warning("fork: failed to add THINKING reaction: %s", e)
       sess.turn_seq += 1
       seq = sess.turn_seq
       sess.active_seq = seq
       log.info("fork turn start: thread=%s", sess.thread_id)
       sess.interrupt_requested = False
-      renderer = _ForkRenderer(self._ch, sess, self._loop)
+      renderer = _ForkRenderer(
+        self._ch, sess, self._loop, clear_ack=_clear_ack)
       sess.renderer = renderer
       # Same cadence as the main turn: an entity card's ⏱ line is repainted
       # on a fixed clock, not only when an event happens to arrive.
@@ -1642,6 +1726,7 @@ class ForkManager:
           except Exception as e2:
             log.warning("fork: failed to render error card: %s", e2)
       finally:
+        await _clear_ack()
         renderer._finish_clock()
         clock_task.cancel()
         sess.renderer = None
