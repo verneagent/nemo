@@ -1730,6 +1730,7 @@ class ForkManager:
     target = ""
     committed = False
     commit_failed = False
+    branch_gone = False
     kept = ""
     ws = sess.workspace
     branch_key = ws.branch if ws is not None else ""
@@ -1754,23 +1755,59 @@ class ForkManager:
       try:
         if deferred:
           try:
-            committed = await asyncio.to_thread(
-              ws.commit, f"nemo fork {sess.fork_id}: {sess.prompt0[:60]}")
-            files = await asyncio.to_thread(ws.changed_files)
-            target = await asyncio.to_thread(
-              fork_workspace.head_target, ws.project)
-            if not committed and not files:
-              # Nothing to land: there is no decision to wait on, so this is a
-              # fully closed fork (checkout released, no buttons) exactly as
-              # before. Deferring here would keep an empty worktree forever.
-              deferred = False
-              kept = await asyncio.to_thread(ws.cleanup)
-              note = self._close_card_text(
-                ws, files, kept, committed, target, isolated=sess.isolated)
+            if not await asyncio.to_thread(ws.worktree_exists):
+              # The checkout was removed outside Nemo (the main chat or a
+              # person ran `git worktree remove` / `git branch -D`). There is
+              # no work left to commit in it; what remains is whatever the
+              # branch still holds. Decide from THAT, never fail on a
+              # directory that cannot come back: a generic commit failure
+              # kept this session registering a retry that could never
+              # succeed (2026-12-22, oc_1869659d…).
+              branch_present = await asyncio.to_thread(
+                fork_workspace.branch_exists, ws.project, ws.branch)
+              if branch_present:
+                files = await asyncio.to_thread(ws.changed_files)
+                target = await asyncio.to_thread(
+                  fork_workspace.head_target, ws.project)
+                deferred = False
+                kept = await asyncio.to_thread(ws.cleanup)
+                note = self._close_card_text(
+                  ws, files, kept, False, target, isolated=sess.isolated)
+                if not kept:
+                  note += (
+                    "\n\nIts worktree had already been removed outside "
+                    f"Nemo; only branch `{ws.branch}` remains.")
+              else:
+                log.warning(
+                  "fork: worktree and branch %s are gone; closing thread=%s",
+                  ws.branch, sess.thread_id)
+                branch_gone = True
+                deferred = False
+                kept = await asyncio.to_thread(ws.cleanup)
+                note = (
+                  f"Closed — its branch `{ws.branch}` no longer exists (it "
+                  "was removed outside Nemo while this fork was open). "
+                  "Nothing was left to merge; the fork session has ended.")
+                await asyncio.to_thread(self._forget_branch, ws.branch)
             else:
-              note = self._close_card_text(
-                ws, files, "", committed, target, isolated=sess.isolated,
-                deferred=True)
+              committed = await asyncio.to_thread(
+                ws.commit, f"nemo fork {sess.fork_id}: {sess.prompt0[:60]}")
+              files = await asyncio.to_thread(ws.changed_files)
+              target = await asyncio.to_thread(
+                fork_workspace.head_target, ws.project)
+              if not committed and not files:
+                # Nothing to land: there is no decision to wait on, so this is
+                # a fully closed fork (checkout released, no buttons) exactly
+                # as before. Deferring here would keep an empty worktree
+                # forever.
+                deferred = False
+                kept = await asyncio.to_thread(ws.cleanup)
+                note = self._close_card_text(
+                  ws, files, kept, committed, target, isolated=sess.isolated)
+              else:
+                note = self._close_card_text(
+                  ws, files, "", committed, target, isolated=sess.isolated,
+                  deferred=True)
           except Exception as e:
             log.warning("fork: workspace commit failed: %s", e)
             commit_failed = True
@@ -1816,7 +1853,8 @@ class ForkManager:
     try:
       title = "🍴 Fork closed" if sess.writable else "🔎 Consult closed"
       buttons = None
-      if ws is not None and ws.branch and not kept and not commit_failed:
+      if ws is not None and ws.branch and not branch_gone and not kept \
+          and not commit_failed:
         # The branch holds the work and nothing was left behind on disk, so
         # offer the two things a user actually wants to do with it. Merging is
         # manual by design; this button IS that manual decision, never an

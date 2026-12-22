@@ -88,9 +88,29 @@ class ForkWorkspace:
 
   # -- change reporting -----------------------------------------------------
 
+  def worktree_exists(self) -> bool:
+    """True if the isolated checkout is still on disk.
+
+    It can vanish while the session still lives: the main chat (or a person)
+    may `git worktree remove` + `git branch -D` a fork it believed stale
+    (2026-12-22, oc_1869659d…: the hsbot main chat cleaned up this fork's
+    worktree and branch on 12-20, and the fork's own `/fork close` two days
+    later failed on `git add` forever). A missing checkout is NOT a commit
+    failure: there is no work left to save, so `close` must end the fork
+    instead of keeping it retryable forever.
+    """
+    return os.path.isdir(self.worktree_top or self.path)
+
   def changed_files(self) -> list[str]:
-    """Repo-relative changed paths between the snapshot and the branch."""
-    out = _git_out(self.worktree_top, "diff", "--name-only", self.base, self.branch)
+    """Repo-relative changed paths between the snapshot and the branch.
+
+    Asked through the PROJECT, not the worktree: both endpoints are refs, and
+    the worktree may already be gone (removed outside Nemo) while the branch
+    still holds the fork's commits — the close note must still be able to
+    list them. `git diff --name-only` prints repo-relative paths from a
+    subdirectory too.
+    """
+    out = _git_out(self.project, "diff", "--name-only", self.base, self.branch)
     return [line for line in out.splitlines() if line.strip()]
 
   def commit(self, message: str) -> bool:
@@ -104,7 +124,16 @@ class ForkWorkspace:
     base (`changed_files()` empty), so a False there read as an empty fork:
     its worktree was treated as nothing-to-land and the session was dropped,
     losing the retry path the kept-worktree design exists for.
+
+    A worktree that is GONE is not a commit failure either: there is no
+    checkout left whose changes could be saved, and raising here turned a
+    close into an unretryable loop (the retry could never find the dir).
     """
+    if not self.worktree_exists():
+      log.warning(
+        "fork workspace: %s is gone — nothing to commit",
+        self.worktree_top or self.path)
+      return False
     self._stage_all()
     # -c user.* : a daemon host may have no global git identity configured.
     commit = _run([

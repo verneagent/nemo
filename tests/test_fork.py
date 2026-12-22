@@ -1865,6 +1865,116 @@ def test_control_a_commit_failure_that_drops_the_session_loses_the_retry(
   asyncio.run(_run())
 
 
+def test_close_of_a_fork_whose_worktree_vanished_ends_cleanly(tmp_path):
+  """A checkout removed outside Nemo must not make `/fork close` fail forever.
+
+  2026-12-22, oc_1869659d…: the main chat cleaned up a fork it believed stale
+  (`git worktree remove` + `git branch -D`) on 12-20; the live session stayed
+  in memory, and its `/fork close` two days later died on `git add` and kept
+  the session retryable for a directory that could never come back. A gone
+  worktree is nothing left to commit, not a commit failure.
+  """
+  async def _run():
+    ch = _ThreadChannel()
+    main = _FakeMainAgent()
+    mgr = _mgr(ch, [], tmp_path)
+    project = _proj(tmp_path)
+    await mgr.open(isolated=False, main_agent=main, anchor_msg_id="om_f",
+                   parent_sid="p", project_dir=project, model="m", prompt="go")
+    await asyncio.gather(*list(mgr._tasks))
+    sess = mgr.get("omt_1")
+    spec = main.workspaces[0]
+    branch = sess.workspace.branch
+    with open(os.path.join(spec.path, "app.py"), "w", encoding="utf-8") as f:
+      f.write("print('changed by fork')\n")
+    # Outside Nemo: the main chat removes the stale worktree AND branch.
+    subprocess.run(
+      ["git", "-C", project, "worktree", "remove", "--force", spec.path],
+      check=True, capture_output=True)
+    subprocess.run(
+      ["git", "-C", project, "branch", "-D", branch],
+      check=True, capture_output=True)
+    if sess.workspace.meta_path:
+      try:
+        os.remove(sess.workspace.meta_path)
+      except FileNotFoundError:
+        pass
+
+    assert await mgr.close("omt_1") is True
+    assert mgr.get("omt_1") is None, "the gone fork must not stay retryable"
+    note = str(ch.thread_cards[-1][1])
+    assert "no longer exists" in note
+    assert "committing the workspace failed" not in note
+    assert _card_buttons(ch.thread_cards[-1][1]) == [], \
+      "a branch that does not exist has nothing to merge or drop"
+  asyncio.run(_run())
+
+
+def test_close_of_a_fork_whose_worktree_vanished_keeps_the_branch(tmp_path):
+  """Only the checkout vanished: the branch's commits must still be reported,
+  the session ends (nothing left to retry on disk), and the Merge/Discard
+  buttons still work off the branch."""
+  async def _run():
+    ch = _ThreadChannel()
+    main = _FakeMainAgent()
+    mgr = _mgr(ch, [], tmp_path)
+    project = _proj(tmp_path)
+    await mgr.open(isolated=False, main_agent=main, anchor_msg_id="om_f",
+                   parent_sid="p", project_dir=project, model="m", prompt="go")
+    await asyncio.gather(*list(mgr._tasks))
+    sess = mgr.get("omt_1")
+    spec = main.workspaces[0]
+    with open(os.path.join(spec.path, "app.py"), "w", encoding="utf-8") as f:
+      f.write("print('changed by fork')\n")
+    subprocess.run(
+      ["git", "-C", spec.path, "-c", "user.name=t", "-c", "user.email=t@t",
+       "commit", "-qam", "fork work"], check=True, capture_output=True)
+    subprocess.run(
+      ["git", "-C", project, "worktree", "remove", "--force", spec.path],
+      check=True, capture_output=True)
+
+    assert await mgr.close("omt_1") is True
+    assert mgr.get("omt_1") is None
+    card = ch.thread_cards[-1][1]
+    note = str(card)
+    assert "app.py" in note, "the branch's changes must still be listed"
+    assert "worktree had already been removed" in note
+    assert "committing the workspace failed" not in note
+    assert len(_card_buttons(card)) == 2, "the branch still gets Merge/Discard"
+  asyncio.run(_run())
+
+
+def test_control_without_the_vanished_worktree_check_close_stays_stuck(tmp_path):
+  """Permanent control: with `worktree_exists` patched to claim the checkout
+  is there, the old code path runs (`git add` on the missing dir -> commit
+  failure) and the session stays registered as a retryable dead end."""
+  async def _run():
+    ch = _ThreadChannel()
+    main = _FakeMainAgent()
+    mgr = _mgr(ch, [], tmp_path)
+    project = _proj(tmp_path)
+    await mgr.open(isolated=False, main_agent=main, anchor_msg_id="om_f",
+                   parent_sid="p", project_dir=project, model="m", prompt="go")
+    await asyncio.gather(*list(mgr._tasks))
+    sess = mgr.get("omt_1")
+    spec = main.workspaces[0]
+    branch = sess.workspace.branch
+    subprocess.run(
+      ["git", "-C", project, "worktree", "remove", "--force", spec.path],
+      check=True, capture_output=True)
+    subprocess.run(
+      ["git", "-C", project, "branch", "-D", branch],
+      check=True, capture_output=True)
+    with mock.patch.object(
+        fork_workspace.ForkWorkspace, "worktree_exists",
+        lambda self: True):
+      assert await mgr.close("omt_1") is True
+    assert mgr.get("omt_1") is not None, "the pre-fix path keeps it stuck"
+    assert "committing the workspace failed" in str(ch.thread_cards[-1][1])
+    assert _card_buttons(ch.thread_cards[-1][1]) == []
+  asyncio.run(_run())
+
+
 def test_a_token_naming_a_live_forks_branch_is_refused(tmp_path):
   """A decision token must not reach a fork that is still running.
 
