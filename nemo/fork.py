@@ -951,6 +951,13 @@ class _ForkRenderer:
         # UX) rather than a "done" card for a turn the user cut short.
         card = self.stopped_card()
       else:
+        rendered, = self._await(self._ch.deliver_reply_posts(
+          self._sess.chat_id, [final], thread_anchor=self._sess.root_msg_id))
+        if rendered != final:
+          thinking = [replace(step, content=rendered)
+                      if step.kind == "answer" and step.content == final else step
+                      for step in thinking]
+          final = rendered
         card = cards.build_turn_card(
           "done", body=final, steps=thinking, elapsed=self._elapsed(),
           usage=ev.usage, session_id=ev.session_id)

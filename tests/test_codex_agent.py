@@ -294,6 +294,18 @@ def test_codex_prepare_prompt_always_injects_the_card_hint():
   assert out.endswith("hello")
 
 
+def test_resumed_codex_thread_gets_current_reply_instructions_once():
+  from nemo.lark_channel import LarkChannel
+
+  agent = CodexCodingAgent(
+    {}, "oc_1", _DummyDB(), _DummyChannel(),
+    system_prompt=LarkChannel.reply_format_hint,
+  )
+  agent._session_id = "saved-thread"
+  assert "```diff post" in agent._prepare_prompt("show the diff")
+  assert agent._prepare_prompt("continue") == "continue"
+
+
 def test_control_without_the_hint_constant_codex_promises_no_chart(monkeypatch):
   """Permanent control: the chart syntax the model is told about comes from
   CARD_RENDERING_HINT, not from anything else in the prompt."""

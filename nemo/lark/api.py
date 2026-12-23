@@ -134,6 +134,21 @@ def send_text(token: str, chat_id: str, text: str) -> str:
   raise RuntimeError(f"Failed to send text: {data}")
 
 
+def _markdown_post_content(markdown: str) -> str:
+  return json.dumps({"zh_cn": {"content": [[{"tag": "md", "text": markdown}]]}})
+
+
+def send_post(token: str, chat_id: str, markdown: str) -> str:
+  """Send Markdown as a rich-text post. Returns message_id."""
+  url = f"{BASE_URL}/im/v1/messages?receive_id_type=chat_id"
+  payload = {"receive_id": chat_id, "msg_type": "post",
+             "content": _markdown_post_content(markdown)}
+  data = _request(url, token, payload)
+  if data.get("code") == 0:
+    return data["data"]["message_id"]
+  raise RuntimeError(f"Failed to send Markdown post: {data}")
+
+
 def edit_text(token: str, message_id: str, text: str) -> None:
   """Edit a text message in place via PUT."""
   url = f"{BASE_URL}/im/v1/messages/{message_id}"
@@ -495,6 +510,17 @@ def reply_message(
   if data.get("code") == 0:
     return data["data"]["message_id"]
   raise RuntimeError(f"Failed to reply message: {data}")
+
+
+def reply_post(token: str, message_id: str, markdown: str) -> str:
+  """Send a Markdown post inside the thread anchored at message_id."""
+  url = f"{BASE_URL}/im/v1/messages/{message_id}/reply"
+  payload = {"msg_type": "post", "content": _markdown_post_content(markdown),
+             "reply_in_thread": True}
+  data = _request(url, token, payload)
+  if data.get("code") == 0:
+    return data["data"]["message_id"]
+  raise RuntimeError(f"Failed to reply with Markdown post: {data}")
 
 
 def reply_card(
