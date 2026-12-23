@@ -946,6 +946,21 @@ class RelayTestCase(unittest.TestCase):
     self.assertIn("toast", result)
     self.assertNotIn("card", result)
 
+  def test_effort_submit_keeps_its_picker_card_and_forwards_the_selection(self):
+    token = "effort_switch:native:xhigh"
+    result = self._webhook({
+      "header": {"token": "tok1", "event_type": "card.action.trigger"},
+      "event": {
+        "action": {"form_value": {"effort": token}},
+        "operator": {"open_id": "ou_op"},
+        "context": {"open_chat_id": "oc_effort", "open_message_id": "om_effort"},
+      },
+    })
+    self.assertNotIn("card", result)
+    reply = self._get("/replies/chat:oc_effort?since=")["replies"][0]
+    self.assertEqual(reply["text"], token)
+    self.assertEqual(reply["message_id"], "om_effort")
+
   def test_button_action_fork_merge_does_not_echo_its_token(self):
     """The /fork close card's Merge button lands ``fork_merge:<token>``;
     the daemon PATCHes that same card to the merge result. The relay must

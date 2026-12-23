@@ -1,12 +1,4 @@
-"""Status tabs — show model and WebSocket status as separate chat tabs.
-
-Two tabs:
-  1. Model tab: shows the model name (e.g. "claude-opus-4-7")
-  2. WS status tab: emoji + agent (e.g. "🟢 claude", "🟡 codex")
-
-Tabs are identified by URL markers (?type=nemo-status, ?type=nemo-model),
-not by parsing the tab name.
-"""
+"""Show model, agent status, and reasoning effort as Lark chat tabs."""
 
 from __future__ import annotations
 
@@ -19,8 +11,10 @@ log = logging.getLogger(__name__)
 _BASE_URL = "https://github.com/verneagent/nemo"
 _STATUS_MARKER = "type=nemo-status"
 _MODEL_MARKER = "type=nemo-model"
+_EFFORT_MARKER = "type=nemo-effort"
 TAB_URL = f"{_BASE_URL}?{_STATUS_MARKER}"
 MODEL_TAB_URL = f"{_BASE_URL}?{_MODEL_MARKER}"
+EFFORT_TAB_URL = f"{_BASE_URL}?{_EFFORT_MARKER}"
 
 _STATUS_EMOJI = {
   "idle": "🟢",
@@ -38,10 +32,10 @@ def _find_tab_by_marker(tabs: list[JsonObject], marker: str) -> JsonObject | Non
   return None
 
 
-
 def update_status(token: str, chat_id: str, model: str,
-                  status: str = "idle", agent: str = "", badge: str = "") -> None:
-  """Create or update both tabs. status: idle, working, stopped.
+                  status: str = "idle", agent: str = "", badge: str = "",
+                  *, effort: str | None = None) -> None:
+  """Create or update the chat tabs. An empty effort follows the backend.
 
   ``agent`` is rendered next to the status emoji so the user can see
   at a glance which coding agent the daemon is running. Empty string
@@ -56,23 +50,18 @@ def update_status(token: str, chat_id: str, model: str,
   try:
     tabs = lark_api.list_chat_tabs(token, chat_id)
 
-    # --- Status tab (emoji + agent) ---
-    status_tab = _find_tab_by_marker(tabs, _STATUS_MARKER)
-    if status_tab:
-      tab_id = status_tab.get("tab_id", "")
-      if status_tab.get("tab_name") != status_label and tab_id:
-        lark_api.update_chat_tab(token, chat_id, tab_id, status_label, TAB_URL)
-    else:
-      lark_api.create_chat_tab(token, chat_id, status_label, TAB_URL)
-
-    # --- Model tab (model name) ---
-    model_tab = _find_tab_by_marker(tabs, _MODEL_MARKER)
-    if not model_tab:
-      lark_api.create_chat_tab(token, chat_id, model, MODEL_TAB_URL)
-    elif model_tab.get("tab_name") != model:
-      tab_id = model_tab.get("tab_id", "")
-      if tab_id:
-        lark_api.update_chat_tab(token, chat_id, tab_id, model, MODEL_TAB_URL)
+    desired = [(status_label, TAB_URL, _STATUS_MARKER), (model, MODEL_TAB_URL, _MODEL_MARKER)]
+    if effort is not None:
+      level = effort.removeprefix("Default ")
+      if level.startswith("Catalog "):
+        level = "~" + level.removeprefix("Catalog ")
+      desired.append((f"⚡ {level or 'auto'}", EFFORT_TAB_URL, _EFFORT_MARKER))
+    for label, url, marker in desired:
+      tab = _find_tab_by_marker(tabs, marker)
+      if tab is None:
+        lark_api.create_chat_tab(token, chat_id, label, url)
+      elif tab.get("tab_name") != label and (tab_id := tab.get("tab_id")):
+        lark_api.update_chat_tab(token, chat_id, tab_id, label, url)
 
     # Move pin tab to the end
     _sort_pin_last(token, chat_id)
@@ -93,13 +82,13 @@ def _sort_pin_last(token: str, chat_id: str) -> None:
 
 
 def remove_tab(token: str, chat_id: str) -> None:
-  """Remove both Nemo tabs."""
+  """Remove the Nemo tabs."""
   from .lark import api as lark_api
 
   try:
     tabs = lark_api.list_chat_tabs(token, chat_id)
     tab_ids = []
-    for marker in (_STATUS_MARKER, _MODEL_MARKER):
+    for marker in (_STATUS_MARKER, _MODEL_MARKER, _EFFORT_MARKER):
       tab = _find_tab_by_marker(tabs, marker)
       if tab and tab.get("tab_id"):
         tab_ids.append(tab["tab_id"])

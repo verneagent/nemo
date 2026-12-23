@@ -584,3 +584,17 @@ def test_interrupt_signals_the_whole_process_group():
 
   asyncio.run(run())
   assert agent._interrupted
+
+
+def test_effort_override_uses_base_model_instead_of_conflicting_variant():
+  agent = _new_agent()
+  agent._model = "gemini-helium-high"
+  agent.set_effort("xhigh")
+  args = agent._build_command("hello")
+  assert args[args.index("--model") + 1] == "gemini-helium"
+  assert args[args.index("--effort") + 1] == "xhigh"
+
+  agent.set_effort("")
+  args = agent._build_command("hello")
+  assert args[args.index("--model") + 1] == "gemini-helium-high"
+  assert "--effort" not in args

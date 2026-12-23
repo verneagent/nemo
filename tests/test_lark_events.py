@@ -372,3 +372,12 @@ def test_push_back():
     assert result.text == "pushed back"
     assert result.event_type == "im.message.receive_v1"
   asyncio.run(_run())
+
+
+def test_effort_form_submit_keeps_selection_when_button_value_is_omitted():
+  event = _parse_card_action({"event": {
+    "context": {"open_message_id": "om_picker"},
+    "action": {"form_value": {"effort": "effort_switch:native:xhigh"}},
+  }})
+  assert event.message_id == "om_picker"
+  assert event.action_value["action"] == "effort_switch:native:xhigh"

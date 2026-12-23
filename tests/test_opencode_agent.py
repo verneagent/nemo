@@ -258,24 +258,13 @@ def test_opencode_build_env_injects_provider_for_single_name_preset():
   assert "ANTHROPIC_BASE_URL" not in env
 
 
-def test_opencode_prepare_prompt_injects_effort_only():
-  agent = OpenCodeCodingAgent(
-    {}, "oc_1", _DummyDB(), _DummyChannel(),
-    system_prompt="Follow the house style guide.",
-  )
-  agent.set_effort("high")
-  out = agent._prepare_prompt("hello")
-  assert "Reason more carefully" in out
-  assert "system_instructions" not in out
-  assert "Follow the house style guide." not in out
-
-
-def test_opencode_prepare_prompt_medium_effort_prefix():
-  # /effort medium was a silent no-op (prefix map only had low/high).
+def test_opencode_effort_passes_the_native_variant():
   agent = OpenCodeCodingAgent({}, "oc_1", _DummyDB(), _DummyChannel())
-  agent.set_effort("medium")
-  out = agent._prepare_prompt("hello")
-  assert "moderate care" in out
+  agent.set_effort("xhigh")
+  cmd = agent._build_command()
+  assert cmd[cmd.index("--variant") + 1] == "xhigh"
+  agent.set_effort("")
+  assert "--variant" not in agent._build_command()
 
 
 def test_opencode_build_env_exports_nemo_system_prompt():

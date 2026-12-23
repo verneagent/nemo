@@ -536,3 +536,19 @@ def test_a_short_sent_message_is_stored_verbatim(tmp_path):
     db.record_sent("om_short", text="done", chat_id="c1")
     assert db.lookup_parent_message("om_short")["text"] == "done"
   db.close()
+
+
+def test_effort_is_saved_per_model_and_endpoint(tmp_path):
+  with mock.patch("nemo.db.DB_BASE", str(tmp_path)):
+    db = Database(str(tmp_path))
+    scope = ("chat", "claude", "https://api.deepseek.com/anthropic", "model")
+    db.set_model_effort(*scope, "max")
+    db.close()
+
+    db = Database(str(tmp_path))
+    assert db.get_model_effort(*scope) == "max"
+    assert db.get_model_effort("chat", "claude", "", "model") == ""
+    assert db.get_model_effort(*scope[:3], "other-model") == ""
+    db.set_model_effort(*scope, "")
+    assert db.get_model_effort(*scope) == ""
+    db.close()

@@ -14,7 +14,6 @@ from .types import JsonObject
 from .version import get_version_info as nemo_version_info
 
 
-_EFFORT_LEVELS = ("low", "medium", "high", "max")
 
 
 def _package_version(name: str) -> str:
@@ -99,37 +98,12 @@ def _format_model_catalog(catalog) -> str:
   if catalog.hidden:
     lines.append("Legacy: " + ", ".join(f"`{m}`" for m in catalog.hidden))
   if catalog.aliases:
-    pairs = ", ".join(f"`{a}` → `{full}`" for a, full in catalog.aliases.items())
+    pairs = ", ".join(f"`{a}`" if a == full else f"`{a}` → `{full}`"
+                      for a, full in catalog.aliases.items())
     lines.append("Aliases: " + pairs)
   if getattr(catalog, "note", ""):
     lines.append("Note: " + catalog.note)
   return "\n".join(lines) if lines else "(no models configured)"
-
-# What each effort level actually does per agent kind.
-_EFFORT_DETAIL: dict[str, dict[str, str]] = {
-  "claude": {
-    "": "high (SDK default)",
-    "low": "low effort",
-    "medium": "medium effort",
-    "high": "high effort",
-    "max": "max effort (no token cap)",
-  },
-  "codex": {
-    "": "medium in Codex",
-    "low": "low",
-    "medium": "medium",
-    "high": "high",
-    "max": "high (Codex tops out at high)",
-  },
-  "opencode": {
-    "": "normal reasoning",
-    "low": "lighter prompt guidance",
-    "medium": "default",
-    "high": "stronger prompt guidance",
-    "max": "stronger prompt guidance (max → high)",
-  },
-}
-
 
 class AgentContext:
   """Minimal context for command handlers."""
@@ -346,27 +320,9 @@ def try_dispatch(
     # registry exposes at click time.
     return True, "__agent_picker__"
 
-  # /effort
-  if t.startswith("/effort"):
+  if t == "/effort" or t.split(None, 1)[0] == "/effort":
     parts = text.strip().split(None, 1)
-    if len(parts) >= 2:
-      arg = parts[1].strip().lower()
-      if arg in ("off", "none", "clear", "default"):
-        return True, "__effort__:"
-      if arg in _EFFORT_LEVELS:
-        return True, f"__effort__:{arg}"
-      return True, (
-        f"Unknown effort level: `{arg}`. "
-        f"Use `/effort low|medium|high|max|default`."
-      )
-    current = ctx.effort or "default"
-    detail_map = _EFFORT_DETAIL.get(ctx.agent, {})
-    detail = detail_map.get(ctx.effort, "")
-    hint = f" — {detail}" if detail else ""
-    return True, (
-      f"Current effort: **{current}**{hint}\n\n"
-      f"Usage: `/effort low|medium|high|max|default`"
-    )
+    return True, "__effort_picker__:" + (parts[1].strip() if len(parts) > 1 else "")
 
   # /btw <question> — side question. Read-only, single response, runs in a
   # forked copy of the session so it NEVER enters conversation history, and
@@ -582,8 +538,7 @@ def try_dispatch(
       ("/agent", "Show current agent"),
       (f"/agent <{_agent_opts}>",
        "Switch coding agent (resets to its default model)"),
-      ("/effort", "Show current reasoning effort"),
-      ("/effort <low\\|medium\\|high\\|max\\|default>", "Set reasoning effort"),
+      ("/effort", "Pick a native reasoning level for the current model"),
       ("/clear", "Reset conversation"),
       ("/undo-clear", "Restore session from last `/clear` (in-memory only)"),
       ("/cd <dir>", "Change working directory"),

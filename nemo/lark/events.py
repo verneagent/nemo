@@ -137,6 +137,11 @@ def _parse_card_action(payload: JsonObject) -> LarkEvent:
   operator = event.get("operator", {})
   action = event.get("action", {})
   context = event.get("context", {})
+  value = action.get("value", {})
+  form_value = action.get("form_value") or {}
+  selected = form_value.get("effort", "") if isinstance(form_value, dict) else ""
+  if isinstance(selected, str) and selected.startswith("effort_switch:"):
+    value = {**value, "action": selected}
 
   return LarkEvent(
     event_type="card.action.trigger",
@@ -144,7 +149,7 @@ def _parse_card_action(payload: JsonObject) -> LarkEvent:
     message_id=context.get("open_message_id", ""),
     sender_id=operator.get("open_id", ""),
     operator_id=operator.get("open_id", ""),
-    action_value=action.get("value", {}),
+    action_value=value,
     action_tag=action.get("tag", ""),
     raw=payload,
   )

@@ -52,7 +52,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from .cards import CARD_RENDERING_HINT
-from .coding_agent import CodingAgent, EndpointConfig
+from .coding_agent import CodingAgent, EffortOptions, EndpointConfig
 from .turn import (
   AnswerEvent,
   DoneEvent,
@@ -66,8 +66,6 @@ from .types import JsonObject
 log = logging.getLogger(__name__)
 
 # Antigravity's --effort accepts one extra tier (xhigh) over the shared knob.
-# The host only sends low/medium/high/max, but accepting xhigh keeps the
-# adapter honest if it ever gains a direct caller.
 _AGY_EFFORT_LEVELS = frozenset({"low", "medium", "high", "xhigh", "max"})
 
 # Statuses that mean "the turn completed normally". Anything outside this set
@@ -471,6 +469,43 @@ class AntigravityCodingAgent(CodingAgent):
     # only fast signal that the turn cannot succeed.
     self._auth_prompt_seen = False
 
+  def effort_endpoint(self) -> str:
+    return _model_provider() or "oauth"
+
+  def _query_model_setting(self, project_dir: str, model: str, command: str) -> dict:
+    path = _resolve_agy_path()
+    if not path:
+      return {}
+    args = [path, *_provider_settings_args()]
+    if model and model != "default":
+      args.extend(["--model", model])
+    args.extend(["-p", command, "--output-format", "json"])
+    try:
+      result = subprocess.run(args, capture_output=True, text=True, check=True,
+                              timeout=12, cwd=project_dir or None)
+      data = json.loads(result.stdout)["command"]["data"]
+      return data if isinstance(data, dict) else {}
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+      return {}
+
+  def resolve_model(self, project_dir: str, model: str) -> str:
+    if model != "default":
+      return model
+    resolved = self._query_model_setting(project_dir, model, "/model").get("id")
+    return resolved if isinstance(resolved, str) and resolved else model
+
+  def effort_options(self, project_dir: str, model: str) -> EffortOptions:
+    data = self._query_model_setting(project_dir, model, "/effort")
+    current = data.get("current")
+    current = current if isinstance(current, str) else ""
+    if data.get("adjustable") is False:
+      return EffortOptions((), current)
+    levels = data.get("available")
+    if not isinstance(levels, list):
+      return EffortOptions(current=current)
+    return EffortOptions(tuple(level for level in levels
+                              if isinstance(level, str) and level in _AGY_EFFORT_LEVELS), current)
+
   def set_effort(self, effort: str) -> None:
     self._effort = effort if effort in _AGY_EFFORT_LEVELS else ""
 
@@ -775,7 +810,12 @@ class AntigravityCodingAgent(CodingAgent):
     args = [self._agy_path]
     args.extend(_provider_settings_args())
     if self._model and self._model != "default":
-      args.extend(["--model", self._model])
+      model = self._model
+      if self._effort:
+        base, _, suffix = model.rpartition("-")
+        if suffix in _AGY_EFFORT_LEVELS:
+          model = base
+      args.extend(["--model", model])
     if self._effort:
       args.extend(["--effort", self._effort])
     args.extend(["--output-format", "stream-json"])

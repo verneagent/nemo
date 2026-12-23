@@ -1,10 +1,10 @@
-"""Tests for nemo.status_tab — two-tab status management."""
+"""Tests for Nemo chat tabs."""
 
 from unittest import mock
 
 from nemo.status_tab import (
   _find_tab_by_marker, update_status, remove_tab,
-  TAB_URL, MODEL_TAB_URL, _STATUS_MARKER, _MODEL_MARKER,
+  TAB_URL, MODEL_TAB_URL, EFFORT_TAB_URL, _STATUS_MARKER, _MODEL_MARKER,
 )
 
 
@@ -151,3 +151,37 @@ def test_remove_tab_none():
     with mock.patch("nemo.lark.api.delete_chat_tab") as mock_delete:
       remove_tab("tok", "oc_1")
   mock_delete.assert_not_called()
+
+def test_effort_tab_created_and_then_updated_in_place():
+  tabs = [_make_tab("status", "🟢 claude", TAB_URL), _make_tab("model", "opus", MODEL_TAB_URL)]
+  with mock.patch("nemo.lark.api.list_chat_tabs", return_value=tabs), \
+       mock.patch("nemo.lark.api.create_chat_tab") as create, \
+       mock.patch("nemo.lark.api.update_chat_tab") as update:
+    update_status("tok", "oc_1", "opus", agent="claude", effort="")
+    create.assert_called_once_with("tok", "oc_1", "⚡ auto", EFFORT_TAB_URL)
+
+    tabs.append(_make_tab("effort", "⚡ auto", EFFORT_TAB_URL))
+    update_status("tok", "oc_1", "opus", agent="claude", effort="xhigh")
+    update.assert_called_once_with("tok", "oc_1", "effort", "⚡ xhigh", EFFORT_TAB_URL)
+
+    tabs[-1]["tab_name"] = "⚡ xhigh"
+    update.reset_mock()
+    update_status("tok", "oc_1", "opus", agent="claude", effort="xhigh")
+    update.assert_not_called()
+
+
+def test_effort_tab_shortens_backend_and_catalog_defaults():
+  with mock.patch("nemo.lark.api.list_chat_tabs", return_value=[]), \
+       mock.patch("nemo.lark.api.create_chat_tab") as create:
+    update_status("tok", "oc_1", "opus", effort="Default medium")
+    assert create.call_args == mock.call("tok", "oc_1", "⚡ medium", EFFORT_TAB_URL)
+    update_status("tok", "oc_1", "opus", effort="Catalog medium")
+    assert create.call_args == mock.call("tok", "oc_1", "⚡ ~medium", EFFORT_TAB_URL)
+
+
+def test_remove_includes_effort_tab():
+  tabs = [_make_tab("effort", "Effort high", EFFORT_TAB_URL)]
+  with mock.patch("nemo.lark.api.list_chat_tabs", return_value=tabs), \
+       mock.patch("nemo.lark.api.delete_chat_tab") as delete:
+    remove_tab("tok", "oc_1")
+  delete.assert_called_once_with("tok", "oc_1", ["effort"])

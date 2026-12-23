@@ -4,7 +4,7 @@ import { stdin, stdout, stderr, exit, argv, env } from "node:process";
 import { Codex } from "@openai/codex-sdk";
 import { streamToStdout } from "./resume.mjs";
 
-const VALID_EFFORTS = new Set(["minimal", "low", "medium", "high", "xhigh"]);
+const VALID_EFFORTS = new Set(["minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
 const VALID_SANDBOX = new Set(["read-only", "workspace-write", "danger-full-access"]);
 
 function parseArgs(rawArgs) {

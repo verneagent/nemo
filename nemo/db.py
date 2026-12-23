@@ -84,6 +84,14 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
   sdk_session_id TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (chat_id, agent, endpoint_key)
 );
+CREATE TABLE IF NOT EXISTS model_effort (
+  chat_id TEXT NOT NULL,
+  agent TEXT NOT NULL,
+  endpoint TEXT NOT NULL,
+  model TEXT NOT NULL,
+  effort TEXT NOT NULL,
+  PRIMARY KEY (chat_id, agent, endpoint, model)
+);
 CREATE TABLE IF NOT EXISTS codex_upgrade_notices (
   chat_id TEXT NOT NULL,
   version_pair TEXT NOT NULL,
@@ -267,6 +275,31 @@ class Database:
       "SELECT session_id FROM sessions WHERE chat_id = ?", (chat_id,)
     ).fetchone()
     return row["session_id"] if row else None
+
+  def get_model_effort(self, chat_id: str, agent: str, endpoint: str, model: str) -> str:
+    row = self._conn.execute(
+      "SELECT effort FROM model_effort WHERE chat_id=? AND agent=? AND endpoint=? AND model=?",
+      (chat_id, agent, endpoint, model),
+    ).fetchone()
+    return row["effort"] if row else ""
+
+  def set_model_effort(
+    self, chat_id: str, agent: str, endpoint: str, model: str, effort: str,
+  ) -> None:
+    with self._conn:
+      if effort:
+        self._conn.execute(
+          """INSERT INTO model_effort (chat_id, agent, endpoint, model, effort)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT (chat_id, agent, endpoint, model)
+             DO UPDATE SET effort=excluded.effort""",
+          (chat_id, agent, endpoint, model, effort),
+        )
+      else:
+        self._conn.execute(
+          "DELETE FROM model_effort WHERE chat_id=? AND agent=? AND endpoint=? AND model=?",
+          (chat_id, agent, endpoint, model),
+        )
 
   def get_sdk_session_id(
     self, chat_id: str, agent: str, endpoint_key: str = "",

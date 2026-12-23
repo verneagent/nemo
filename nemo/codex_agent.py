@@ -17,7 +17,7 @@ from typing import Callable
 
 from .channel import Channel
 from .cards import CARD_RENDERING_HINT
-from .coding_agent import CodingAgent, EndpointConfig, ForkWorkspaceSpec
+from .coding_agent import CodingAgent, EffortOptions, EndpointConfig, ForkWorkspaceSpec
 from .db import Database
 from .turn import (
   AnswerEvent, DoneEvent, ErrorEvent, ProgressEvent, TurnEvent, canonical_usage,
@@ -34,11 +34,15 @@ _SIDE_CAR_SCRIPT = _SIDE_CAR_DIR / "run_turn.mjs"
 _SIDE_CAR_PACKAGE = _SIDE_CAR_DIR / "package.json"
 _SIDE_CAR_NODE_MODULES = _SIDE_CAR_DIR / "node_modules"
 
+def codex_cli_executable() -> str:
+  sdk_cli = _SIDE_CAR_NODE_MODULES / ".bin" / "codex"
+  return str(sdk_cli) if sdk_cli.is_file() else "codex"
+
+
 # Valid values for Codex SDK's ThreadOptions.modelReasoningEffort.
-_CODEX_EFFORT_LEVELS = frozenset({"low", "medium", "high"})
-# Shared knob accepts "max" (Claude's top tier). Codex tops out at "high",
-# so we clamp instead of rejecting.
-_CLAUDE_TO_CODEX_EFFORT = {"max": "high"}
+_CODEX_EFFORT_LEVELS = frozenset({
+  "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent",
+})
 
 # Codex persists each thread as a rollout jsonl under here, keyed by thread id.
 _CODEX_SESSIONS = Path(os.path.expanduser("~/.codex/sessions"))
@@ -302,9 +306,84 @@ class CodexCodingAgent(CodingAgent):
     self._fork_note_pending = read_only
     self._fork_rollout_path = ""
 
+  _native_effort = ""
+
+  def resolve_model(self, project_dir: str, model: str) -> str:
+    self._native_effort = ""
+    try:
+      resolved, self._native_effort = asyncio.run(
+        self._read_native_settings(project_dir, discover_model=model == "default"))
+      return resolved if model == "default" and resolved else model
+    except (OSError, TimeoutError, ValueError, TypeError, AttributeError):
+      return model
+
+  async def _read_native_settings(self, project_dir: str, *, discover_model: bool) -> tuple[str, str]:
+    """Read Codex's configured model or its own catalog default."""
+    proc = await asyncio.create_subprocess_exec(
+      codex_cli_executable(), "app-server", "--listen", "stdio://",
+      cwd=project_dir or None, env=self._build_env(),
+      stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+      stderr=asyncio.subprocess.DEVNULL,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+    requests = (
+      {"id": 1, "method": "initialize", "params": {
+        "clientInfo": {"name": "nemo", "version": "1.0.0"},
+      }},
+      {"method": "initialized"},
+      {"id": 2, "method": "config/read", "params": {"includeLayers": False}},
+    )
+    effort = ""
+    try:
+      async with asyncio.timeout(5):
+        for request in requests:
+          proc.stdin.write((json.dumps(request) + "\n").encode())
+        await proc.stdin.drain()
+        while line := await proc.stdout.readline():
+          reply = json.loads(line)
+          if reply.get("id") == 2:
+            configured = (reply.get("result") or {}).get("config")
+            if not isinstance(configured, dict):
+              return "", effort
+            configured_effort = configured.get("model_reasoning_effort")
+            effort = configured_effort if isinstance(configured_effort, str) else ""
+            model = configured.get("model")
+            if not discover_model or (isinstance(model, str) and model):
+              return model if isinstance(model, str) else "", effort
+            request = {"id": 3, "method": "model/list", "params": {}}
+            proc.stdin.write((json.dumps(request) + "\n").encode())
+            await proc.stdin.drain()
+          elif reply.get("id") == 3:
+            for entry in (reply.get("result") or {}).get("data") or ():
+              if entry.get("isDefault") is True and isinstance(entry.get("model"), str):
+                return entry["model"], effort
+            return "", effort
+        return "", effort
+    finally:
+      if proc.returncode is None:
+        try:
+          proc.kill()
+        except ProcessLookupError:
+          pass
+      await proc.wait()
+
+  def effort_endpoint(self) -> str:
+    return self._endpoint.base_url or os.environ.get("OPENAI_BASE_URL", "") or os.environ.get("OPENAI_API_BASE", "")
+
+  def effort_options(self, project_dir: str, model: str) -> EffortOptions:
+    from .agent_factory import query_codex_model_catalog
+
+    options = EffortOptions(self._endpoint.effort_levels, aliases=self._endpoint.effort_aliases)
+    if options.levels is None and not self.effort_endpoint():
+      catalog = query_codex_model_catalog(project_dir=project_dir)
+      options = catalog.efforts.get(model, EffortOptions())
+    levels = (tuple(level for level in options.levels if level in _CODEX_EFFORT_LEVELS)
+              if options.levels is not None else None)
+    current = self._native_effort if levels is None or self._native_effort in levels else ""
+    return EffortOptions(levels, current=current, default=options.default, aliases=options.aliases)
+
   def set_effort(self, effort: str) -> None:
-    mapped = _CLAUDE_TO_CODEX_EFFORT.get(effort, effort)
-    self._effort = mapped if mapped in _CODEX_EFFORT_LEVELS else ""
+    self._effort = effort if effort in _CODEX_EFFORT_LEVELS else ""
 
   def set_endpoint(self, endpoint: EndpointConfig) -> None:
     self._endpoint = endpoint
@@ -648,7 +727,7 @@ class CodexCodingAgent(CodingAgent):
     # never the cwd, so the sandbox cannot write to it.
     cwd = self._workspace.path if self._workspace is not None else self._project_dir
     args.extend(["--cwd", cwd])
-    if self._model:
+    if self._model and self._model != "default":
       args.extend(["--model", self._model])
     if self._effort:
       args.extend(["--effort", self._effort])
@@ -681,7 +760,7 @@ class CodexCodingAgent(CodingAgent):
     # OpenAI-compatible endpoint without touching ~/.codex/config.toml.
     passthrough = (
       "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE",
-      "CODEX_API_KEY",
+      "CODEX_API_KEY", "CODEX_HOME",
       # nemo-vision reads ~/.nemo/vision.json from disk but resolves its
       # apiKey from $BAILIAN_API_KEY; the codex sidecar env is a whitelist,
       # so forward the key (base/model come from the file).

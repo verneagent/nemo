@@ -39,7 +39,8 @@ async function main() {
       query: { directory },
     }));
     const providers = Array.isArray(configured?.providers) ? configured.providers : [];
-    const defaults = configured && typeof configured.default === "object" ? configured.default : {};
+    const config = unwrap(await client.config.get({ query: { directory } }).catch(() => undefined));
+    const efforts = {};
     const models = [];
 
     for (const provider of providers) {
@@ -52,14 +53,19 @@ async function main() {
         : {};
       for (const modelID of Object.keys(providerModels)) {
         if (providerID && modelID) {
-          models.push(`${providerID}/${modelID}`);
+          const slug = `${providerID}/${modelID}`;
+          models.push(slug);
+          const variants = providerModels[modelID]?.variants;
+          efforts[slug] = Object.keys(variants ?? {});
+
         }
       }
     }
 
     stdout.write(JSON.stringify({
       models: Array.from(new Set(models)).sort(),
-      default_model: typeof defaults.model === "string" ? defaults.model : "",
+      default_model: typeof config?.model === "string" ? config.model : "",
+      efforts,
     }));
   } finally {
     server.close();

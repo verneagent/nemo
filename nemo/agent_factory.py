@@ -11,6 +11,7 @@ upstream gateway like DeepSeek or Kimi.)
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from dataclasses import dataclass, field
 from typing import Literal, get_args
@@ -19,8 +20,8 @@ from .antigravity_agent import AntigravityCodingAgent
 from .channel import Channel
 from .claude_agent import ClaudeCodingAgent
 from .claude_cli_agent import ClaudeCliCodingAgent
-from .coding_agent import CodingAgent, EndpointConfig
-from .codex_agent import CodexCodingAgent
+from .coding_agent import CodingAgent, EffortOptions, EndpointConfig
+from .codex_agent import CodexCodingAgent, codex_cli_executable
 from .db import Database
 from .opencode_agent import OpenCodeCodingAgent
 
@@ -47,20 +48,6 @@ __all__ = [
   "model_media_vision",
 ]
 
-_DEFAULT_MODEL_BY_AGENT: dict[AgentKind, str] = {
-  "claude": "claude-opus-5",
-  # claude-cli drives the interactive TUI; same model slugs as claude.
-  "claude-cli": "claude-opus-5",
-  # Kept as the startup default. The interactive /model catalog is read
-  # dynamically from `codex debug models`.
-  "codex": "gpt-5.5",
-  # OpenCode resolves the configured default model on its side.
-  "opencode": "default",
-  # Antigravity also resolves its default on the CLI side; `agy models`
-  # lists the live set for the signed-in account.
-  "antigravity": "default",
-}
-
 @dataclass(frozen=True)
 class ModelCatalog:
   """Model catalog for an agent kind.
@@ -77,6 +64,7 @@ class ModelCatalog:
   hidden: tuple[str, ...] = ()
   aliases: dict[str, str] = field(default_factory=dict)
   note: str = ""
+  efforts: dict[str, EffortOptions] = field(default_factory=dict)
 
   def all_names(self) -> tuple[str, ...]:
     return (
@@ -89,11 +77,17 @@ class ModelCatalog:
 _CATALOG_BY_AGENT: dict[AgentKind, ModelCatalog] = {
   "claude": ModelCatalog(
     visible=(
+      "default",
       "claude-fable-5",
       "claude-opus-5",
       "claude-sonnet-5",
       "claude-haiku-4-5",
       "opusplan",
+      "claude-opus-5-5",
+      "claude-opus-5-6",
+      "claude-sonnet-5-5",
+      "claude-sonnet-5-6",
+      "claude-haiku-5-5",
     ),
     hidden=(
       "claude-opus-4-8",
@@ -102,12 +96,7 @@ _CATALOG_BY_AGENT: dict[AgentKind, ModelCatalog] = {
       "claude-sonnet-4-6",
       "claude-sonnet-4-5",
     ),
-    aliases={
-      "fable": "claude-fable-5",
-      "opus": "claude-opus-5",
-      "sonnet": "claude-sonnet-5",
-      "haiku": "claude-haiku-4-5",
-    },
+    aliases={name: name for name in ("fable", "opus", "sonnet", "haiku")},
   ),
   "opencode": ModelCatalog(
     note=(
@@ -132,7 +121,8 @@ _CATALOG_BY_AGENT["claude-cli"] = _CATALOG_BY_AGENT["claude"]
 
 
 def default_model_for_agent(agent: AgentKind) -> str:
-  return _DEFAULT_MODEL_BY_AGENT[agent]
+  """Return the shared selector for the agent's native default."""
+  return "default"
 
 
 def _preset_names_for_agent(agent: AgentKind) -> tuple[str, ...]:
@@ -152,11 +142,12 @@ def _codex_model_sort_key(item: object, index: int) -> tuple[int, int]:
   return (1_000_000, index)
 
 
-def query_codex_model_catalog(executable: str = "codex") -> ModelCatalog:
+def query_codex_model_catalog(executable: str = "", *, project_dir: str = "") -> ModelCatalog:
   """Read Codex's live model catalog via `codex debug models`."""
   try:
     result = subprocess.run(
-      [executable, "debug", "models"],
+      [executable or codex_cli_executable(), "debug", "models"],
+      cwd=project_dir or None,
       capture_output=True,
       text=True,
       timeout=10,
@@ -180,6 +171,7 @@ def query_codex_model_catalog(executable: str = "codex") -> ModelCatalog:
 
   visible: list[str] = []
   hidden: list[str] = []
+  efforts: dict[str, EffortOptions] = {}
   for _, item in sorted(
     enumerate(raw_models),
     key=lambda pair: _codex_model_sort_key(pair[1], pair[0]),
@@ -189,12 +181,21 @@ def query_codex_model_catalog(executable: str = "codex") -> ModelCatalog:
     slug = item.get("slug")
     if not isinstance(slug, str) or not slug:
       continue
+    levels = item.get("supported_reasoning_levels")
+    if isinstance(levels, list):
+      default = item.get("default_reasoning_level")
+      efforts[slug] = EffortOptions(
+        tuple(entry["effort"] for entry in levels
+              if isinstance(entry, dict) and isinstance(entry.get("effort"), str)),
+        default=default if isinstance(default, str) else "",
+      )
     if item.get("visibility") == "list":
       visible.append(slug)
   return ModelCatalog(
     visible=tuple(dict.fromkeys(visible)),
     hidden=tuple(dict.fromkeys(hidden)),
     note="Dynamic models from `codex debug models`.",
+    efforts=efforts,
   )
 
 
@@ -206,7 +207,7 @@ def model_catalog_for_agent(
     from .opencode_agent import query_opencode_model_catalog_data
     models, note = query_opencode_model_catalog_data(project_dir)
     presets = _preset_names_for_agent(agent)
-    visible = tuple(dict.fromkeys((*models, *presets)))
+    visible = tuple(dict.fromkeys(("default", *models, *presets)))
     return ModelCatalog(visible=visible, note=note)
   if agent == "antigravity":
     from .antigravity_agent import query_model_catalog_data
@@ -216,18 +217,17 @@ def model_catalog_for_agent(
     visible = tuple(dict.fromkeys(("default", *models, *presets)))
     return ModelCatalog(visible=visible, note=note)
   if agent == "codex":
-    base = query_codex_model_catalog()
+    base = query_codex_model_catalog(project_dir=project_dir)
     presets = _preset_names_for_agent(agent)
-    if not presets:
-      return base
     existing = set(base.all_names())
     extra = tuple(p for p in presets if p not in existing)
     return ModelCatalog(
-      visible=base.visible + extra,
+      visible=("default", *base.visible, *extra),
       api_only=base.api_only,
       hidden=base.hidden,
       aliases=base.aliases,
       note=base.note,
+      efforts=base.efforts,
     )
   base = _CATALOG_BY_AGENT.get(agent, ModelCatalog())
   presets = _preset_names_for_agent(agent)
@@ -252,6 +252,8 @@ def is_model_compatible(
   project_dir: str = "",
 ) -> bool:
   candidate = model.strip().lower()
+  if candidate == "default":
+    return True
   # Preset names expand to agent-specific endpoints, so they're
   # compatible iff the preset itself supports this agent kind — short-
   # circuit before falling back to the static catalog.
@@ -260,8 +262,6 @@ def is_model_compatible(
   if preset is not None:
     return preset.supports(agent)
   if agent == "opencode":
-    if candidate == "default":
-      return True
     catalog = model_catalog_for_agent(agent, project_dir)
     if candidate in catalog.all_names():
       return True
@@ -270,8 +270,8 @@ def is_model_compatible(
     # Accept any ``provider/model`` slug as a compatibility fallback.
     return "/" in candidate
   if agent == "antigravity":
-    if candidate in ("", "default"):
-      return bool(candidate)
+    if not candidate:
+      return False
     catalog = model_catalog_for_agent(agent, project_dir)
     if candidate in catalog.all_names():
       return True
@@ -296,8 +296,6 @@ def _catalog_is_authoritative(agent: AgentKind, project_dir: str = "") -> bool:
   """
   if agent in ("claude", "claude-cli"):
     return True
-  if agent == "codex":
-    return bool(query_codex_model_catalog().visible)
   if agent == "opencode":
     from .opencode_agent import query_opencode_model_catalog_data
     models, _ = query_opencode_model_catalog_data(project_dir)
@@ -323,6 +321,18 @@ def resolve_boot_model(
   Only downgrades when the catalog is authoritative; an unreadable
   catalog is not evidence that the model is gone.
   """
+  if model == "default":
+    return model, ""
+  if agent == "codex":
+    from .presets import resolve_preset
+
+    base = (os.environ.get("OPENAI_BASE_URL") or os.environ.get("OPENAI_API_BASE") or "").rstrip("/")
+    if base not in ("", "https://api.openai.com", "https://api.openai.com/v1") or resolve_preset(model):
+      return model, ""
+    catalog = query_codex_model_catalog(project_dir=project_dir)
+    if not catalog.visible or model in catalog.all_names():
+      return model, ""
+    return "default", f"Model `{model}` is unavailable for {agent}. Using the backend default."
   if is_model_compatible(agent, model, project_dir):
     return model, ""
   if not _catalog_is_authoritative(agent, project_dir):

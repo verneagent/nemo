@@ -102,7 +102,7 @@ def test_valid_args_calls_main_loop(tmp_path):
 
 
 def test_default_model(tmp_path):
-  """Default model should be claude-opus-5."""
+  """The default agent uses its configured model."""
   project = str(tmp_path)
   with mock.patch("sys.argv", ["nemo", "--chat-id", "oc_1",
                                 "--project-dir", project]):
@@ -174,6 +174,8 @@ def test_system_prompt_file_missing_returns_error(tmp_path):
 
 
 def test_codex_agent_uses_agent_default_model(tmp_path):
+  from nemo.agent_factory import ModelCatalog
+
   project = str(tmp_path)
   captured = {}
 
@@ -184,7 +186,10 @@ def test_codex_agent_uses_agent_default_model(tmp_path):
 
   with mock.patch("sys.argv", ["nemo", "--chat-id", "oc_1",
                                 "--project-dir", project,
-                                "--agent", "codex"]):
+                                "--agent", "codex"]), mock.patch(
+      "nemo.agent_factory.query_codex_model_catalog",
+      return_value=ModelCatalog(visible=("gpt-6.3-astra",)),
+    ):
     with mock.patch("nemo.__main__._ensure_agent_runtime"):
       with mock.patch("nemo.config.load_credentials",
                       return_value={"app_id": "a", "app_secret": "s", "email": ""}):
@@ -195,7 +200,7 @@ def test_codex_agent_uses_agent_default_model(tmp_path):
             assert result == 0
             frame = captured["frame"]
             assert frame is not None
-            assert frame.f_locals["model"] == "gpt-5.5"
+            assert frame.f_locals["model"] == "default"
             assert frame.f_locals["agent"] == "codex"
 
 

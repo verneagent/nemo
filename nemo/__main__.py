@@ -401,8 +401,8 @@ def main():
                                "antigravity"],
                       help="Coding agent runtime (default: claude)")
   parser.add_argument("--model", default="", help="Model to use (agent default if omitted)")
-  parser.add_argument("--effort", default="", choices=["", "low", "medium", "high", "max"],
-                      help="Reasoning effort for the coding agent (default: agent default)")
+  parser.add_argument("--effort", default="",
+                      help="Native reasoning level for the selected model, or default")
   parser.add_argument("--profile", default="default", help="Config profile name (default: default)")
   parser.add_argument("--permission-mode", default="bypassPermissions",
                       choices=["default", "acceptEdits", "plan", "bypassPermissions"],
@@ -563,7 +563,7 @@ def main():
   endpoint = EndpointConfig()
   endpoint_key = ""
   startup_notice = ""
-  preset = resolve_preset(model)
+  preset = resolve_preset(model) if model != "default" else None
   if preset is None:
     # Not a preset — validate the raw slug against the agent's catalog so
     # a model that was retired upstream degrades to the agent default

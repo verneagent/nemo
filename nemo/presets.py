@@ -162,6 +162,8 @@ class Preset:
   # (or via opencode against an anthropic/* model).
   anthropic_url: str = ""
   anthropic_remote: str = ""
+  anthropic_effort: tuple[str, ...] | None = None
+  anthropic_effort_aliases: tuple[tuple[str, str], ...] = ()
   # Anthropic-protocol auth header style ("bearer" | "api_key"), from the
   # ``anthropic.auth`` block. Gateways like opencode.ai/zen/go only accept
   # ``x-api-key``, which the claude adapter reads off ``anthropic_auth``.
@@ -179,6 +181,8 @@ class Preset:
   # (or via opencode against an openai/* model).
   openai_url: str = ""
   openai_remote: str = ""
+  openai_effort: tuple[str, ...] | None = None
+  openai_effort_aliases: tuple[tuple[str, str], ...] = ()
   # Native media input the model accepts, from the `vision` block. Drives
   # whether incoming [image:]/[video:] markers need a nemo-vision hint.
   # Third-party presets default to text-only (False/False) — declare the
@@ -240,6 +244,9 @@ class Preset:
       os.environ.get(self.api_key_env, "") if self.api_key_env else "")
     return EndpointConfig(
       base_url=base,
+      effort_levels=self.anthropic_effort if agent == "claude" else self.openai_effort,
+      effort_aliases=(self.anthropic_effort_aliases if agent == "claude"
+                      else self.openai_effort_aliases),
       api_key=api_key,
       anthropic_auth=self.anthropic_auth,
       disable_prompt_caching=self.disable_prompt_caching,
@@ -317,6 +324,25 @@ def _protocol_block(provider_data: dict, key: str) -> tuple[str, str, str, str]:
                 key, type(auth).__name__)
     auth = ""
   return base, api_key_env, api_key_literal, auth
+
+
+def _effort_levels(model: object, protocol: str) -> tuple[str, ...] | None:
+  if not isinstance(model, dict) or not isinstance(block := model.get(protocol), dict):
+    return None
+  levels = block.get("effort")
+  if isinstance(levels, list) and all(isinstance(level, str) and level for level in levels):
+    return tuple(dict.fromkeys(levels))
+  return None
+
+
+def _effort_aliases(model: object, protocol: str) -> tuple[tuple[str, str], ...]:
+  if not isinstance(model, dict) or not isinstance(block := model.get(protocol), dict):
+    return ()
+  aliases = block.get("effortAliases")
+  if not isinstance(aliases, dict):
+    return ()
+  return tuple((alias, level) for alias, level in aliases.items()
+               if isinstance(alias, str) and isinstance(level, str))
 
 
 def _model_remote(model_data: object, protocol: str) -> str:
@@ -447,10 +473,14 @@ def _flatten_providers(providers: dict) -> dict[str, Preset]:
         api_key_literal=api_key_literal,
         anthropic_url=anthropic_url,
         anthropic_remote=_model_remote(mdata, "anthropic") or model_name,
+        anthropic_effort=_effort_levels(mdata, "anthropic"),
+        anthropic_effort_aliases=_effort_aliases(mdata, "anthropic"),
         anthropic_auth=anthropic_auth,
         disable_prompt_caching=disable_prompt_caching,
         openai_url=openai_url,
         openai_remote=_model_remote(mdata, "openai") or model_name,
+        openai_effort=_effort_levels(mdata, "openai"),
+        openai_effort_aliases=_effort_aliases(mdata, "openai"),
         sees_image=sees_image,
         sees_video=sees_video,
         agents=model_agents,

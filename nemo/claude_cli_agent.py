@@ -74,7 +74,7 @@ import pyte
 
 from .channel import Channel
 from .cards import CARD_RENDERING_HINT
-from .coding_agent import CodingAgent, EndpointConfig
+from .coding_agent import CodingAgent, EffortOptions, EndpointConfig
 from .db import Database
 from .sessions import claude_project_slug
 from .turn import (
@@ -110,7 +110,7 @@ _POPUP_FOOTERS = ("Esc to close", "Esc to cancel", "↑/↓ to scroll",
 _TOOL_CALL_RE = re.compile(r"^[A-Z][A-Za-z0-9_]*\(")
 
 # Valid values for the interactive CLI's --effort flag.
-_EFFORT_LEVELS = frozenset({"low", "medium", "high", "max"})
+_EFFORT_LEVELS = frozenset({"low", "medium", "high", "xhigh", "max"})
 
 # api_error classification (mirrors the SDK adapter's turn.py signal sets).
 # rate-limit: surfaced as a notice, NOT auto-retried (retrying just re-hits it).
@@ -836,6 +836,37 @@ class ClaudeCliCodingAgent(CodingAgent):
     self._hooks: _HookStream | None = None
     self._hookdir = ""
 
+  _native_effort: tuple[str, str] = ("", "")
+
+  def resolve_model(self, project_dir: str, model: str) -> str:
+    from .claude_effort import resolve_claude_settings
+
+    self._native_effort = ("", "")
+    path = shutil.which("claude")
+    if not path:
+      return model
+    resolved, effort = resolve_claude_settings(
+      path, project_dir, model, self._build_env(), ("user", "project", "local"),
+    )
+    self._native_effort = (resolved, effort)
+    return resolved
+
+  def effort_endpoint(self) -> str:
+    return self._endpoint.base_url or os.environ.get("ANTHROPIC_BASE_URL", "")
+
+  def effort_options(self, project_dir: str, model: str) -> EffortOptions:
+    from .claude_agent import _cli_version
+    from .claude_effort import MIN_XHIGH_CLAUDE_CLI, claude_effort_options
+
+    path = shutil.which("claude")
+    supported = _EFFORT_LEVELS
+    if not path or _cli_version(path) < MIN_XHIGH_CLAUDE_CLI:
+      supported -= {"xhigh"}
+    options = claude_effort_options(self._endpoint, model, supported)
+    resolved, current = self._native_effort
+    return EffortOptions(options.levels, current if resolved == model else "",
+                         options.default, options.aliases)
+
   def set_effort(self, effort: str) -> None:
     # The interactive CLI accepts a session-wide --effort flag; store the
     # validated level (host calls reset() after, which respawns with it).
@@ -861,11 +892,10 @@ class ClaudeCliCodingAgent(CodingAgent):
     # instead bridges it to a Lark card via can_use_tool, which the pty path has
     # no equivalent for.)
     argv += ["--disallowed-tools", "AskUserQuestion"]
-    if self._model:
+    if self._model and self._model != "default":
       argv += ["--model", self._model]
     if self._effort:
-      # The interactive CLI takes a session-wide --effort flag (low/medium/
-      # high/max), so we set it at spawn; /effort changes flow through reset().
+      # The CLI applies effort at spawn; /effort changes flow through reset().
       argv += ["--effort", self._effort]
     # The pty adapter has no SDK options object, so the Nemo instructions ride
     # the CLI's own append flag. Without this the model never learns that

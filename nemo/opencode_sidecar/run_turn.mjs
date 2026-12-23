@@ -11,6 +11,7 @@ function parseArgs(rawArgs) {
     cwd: "",
     model: "",
     resume: "",
+    variant: "",
   };
   for (let i = 0; i < rawArgs.length; i += 1) {
     const arg = rawArgs[i];
@@ -18,6 +19,8 @@ function parseArgs(rawArgs) {
       options.cwd = rawArgs[++i] ?? "";
     } else if (arg === "--model") {
       options.model = rawArgs[++i] ?? "";
+    } else if (arg === "--variant") {
+      options.variant = rawArgs[++i] ?? "";
     } else if (arg === "--resume") {
       options.resume = rawArgs[++i] ?? "";
     } else {
@@ -117,6 +120,7 @@ async function main() {
       query: { directory },
       body: {
         model,
+        ...(options.variant ? { variant: options.variant } : {}),
         system: systemPrompt,
         parts: [{ type: "text", text: prompt }],
       },

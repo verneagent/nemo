@@ -552,10 +552,7 @@ def test_agent_switch_emits_action_with_default_model():
   ctx.agent = "claude"
   handled, resp = try_dispatch("/agent codex", ctx)
   assert handled
-  # Action code carries both the new agent and its default model so
-  # the loop doesn't have to look it up again. gpt-5.5 is the codex
-  # default per agent_factory._DEFAULT_MODEL_BY_PROVIDER.
-  assert resp == "__agent__:codex:gpt-5.5"
+  assert resp == "__agent__:codex:default"
 
 
 def test_agent_same_as_current_is_noop_message():
@@ -675,7 +672,7 @@ def test_model_list_for_codex_uses_dynamic_catalog():
     catalog = model_catalog_for_agent("codex")
   listing = _format_model_catalog(catalog)
 
-  assert "Available: `gpt-5.5`, `gpt-5.3-codex-spark`" in listing
+  assert "Available: `default`, `gpt-5.5`, `gpt-5.3-codex-spark`" in listing
   assert "Legacy: `gpt-5-hidden`" in listing
   assert "codex debug models" in listing
 
@@ -1244,62 +1241,16 @@ def test_not_inline_safe_none():
 # /effort command
 # ---------------------------------------------------------------------------
 
-def test_effort_show_default():
-  handled, resp = try_dispatch("/effort", _ctx())
-  assert handled
-  assert "default" in resp
-  assert "SDK default" in resp
-  assert "Usage" in resp
+def test_effort_opens_picker():
+  assert try_dispatch("/effort", _ctx()) == (True, "__effort_picker__:")
 
 
-def test_effort_show_current():
-  ctx = _ctx()
-  ctx.effort = "high"
-  handled, resp = try_dispatch("/effort", ctx)
-  assert handled
-  assert "high" in resp
-
-
-def test_effort_set_low():
-  handled, resp = try_dispatch("/effort low", _ctx())
-  assert handled
-  assert resp == "__effort__:low"
-
-
-def test_effort_set_medium():
-  handled, resp = try_dispatch("/effort medium", _ctx())
-  assert handled
-  assert resp == "__effort__:medium"
-
-
-def test_effort_set_high():
-  handled, resp = try_dispatch("/effort high", _ctx())
-  assert handled
-  assert resp == "__effort__:high"
-
-
-def test_effort_set_max():
-  handled, resp = try_dispatch("/effort max", _ctx())
-  assert handled
-  assert resp == "__effort__:max"
-
-
-def test_effort_off_clears():
-  for arg in ("off", "none", "clear", "default"):
-    handled, resp = try_dispatch(f"/effort {arg}", _ctx())
+def test_effort_text_filters_without_selecting():
+  for value in ("low", "xhigh", "Max", "default", "unknown"):
+    handled, response = try_dispatch(f"/effort {value}", _ctx())
     assert handled
-    assert resp == "__effort__:"
-
-
-def test_effort_invalid():
-  handled, resp = try_dispatch("/effort maximum", _ctx())
-  assert handled
-  assert "Unknown" in resp
-
-
-def test_effort_inline_safe():
-  _, resp = try_dispatch("/effort low", _ctx())
-  assert is_inline_safe(resp)
+    assert response == f"__effort_picker__:{value}"
+    assert is_inline_safe(response)
 
 
 def _ctx_agent(agent):

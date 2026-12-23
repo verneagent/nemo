@@ -64,27 +64,22 @@ nemo --provider codex --effort medium
 nemo -v
 ```
 
-### Providers
+### Coding agents
 
-| Provider | Default model | Runtime | Extra requirements |
+| Agent | Default model | Runtime | Extra requirements |
 |---|---|---|---|
-| `claude` (default) | `claude-opus-5` | In-process Claude Agent SDK | `ANTHROPIC_API_KEY` or logged-in Claude credentials |
-| `codex` | `gpt-5-codex` | Node sidecar (`codex_sidecar/run_turn.mjs`) around `@openai/codex-sdk` | `node`, the `codex` CLI on `PATH`, and `OPENAI_API_KEY` (or `CODEX_API_KEY`). Install sidecar deps with `npm --prefix codex_sidecar install`. |
+| `claude` (default) | Claude Code settings | In-process Claude Agent SDK | `ANTHROPIC_API_KEY` or logged-in Claude credentials |
+| `codex` | Codex settings | Node sidecar (`codex_sidecar/run_turn.mjs`) around `@openai/codex-sdk` | `node`, the `codex` CLI on `PATH`, and `OPENAI_API_KEY` (or `CODEX_API_KEY`). Install sidecar deps with `npm --prefix codex_sidecar install`. |
 
-Switch at startup with `--provider`, or at runtime with `/model` (text after `/model` filters the picker, e.g. `/model deepseek`) — nemo auto-rejects models that don't match the current provider.
+Select a runtime with `--agent` or `/agent`. All agents follow their own CLI or project configuration by default. Set `--model` to choose a model explicitly, or use `/model` to open the model picker and submit a choice. Select `default` to return to the agent's default.
 
 ### Reasoning effort
 
-`--effort low|medium|high` (or `/effort` at runtime) controls how much the underlying agent thinks before responding. The shared `low/medium/high` levels map per provider:
+Run `/effort` to see the native choices for the current agent, endpoint and model. Text after the command filters the dropdown. Select a level and click **Submit** to apply it to the next turn with the same conversation. Nemo remembers choices per chat, agent, endpoint and model. **Follow backend** clears the override.
 
-| nemo | Claude (keyword in prompt) | Codex (`modelReasoningEffort`) |
-|---|---|---|
-| `low` | `think` | `low` |
-| `medium` | `think hard` | `medium` |
-| `high` | `ultrathink` | `high` |
-| `off` / unset | no keyword | SDK default |
+Use `--effort LEVEL` to set a native level at startup. For custom endpoints, a model's `anthropic.effort` or `openai.effort` field in `~/.nemo/models.json` can declare the supported levels as an array, for example `["low", "high", "max"]`. An optional `effortAliases` object in the same block maps legacy inputs to native levels.
 
-`/effort off` clears the setting. Effort changes apply to the next turn — no SDK reconnect, no session loss.
+Codex now sends native `max` on models that support it. Use `--effort high` to retain the effective setting of an older Codex deployment that used `--effort max`.
 
 On first run with `--chat-id`, nemo writes a `workspace:{machine}-{folder}` tag to the group description. Future runs auto-discover the chat without `--chat-id`.
 
@@ -95,7 +90,7 @@ Send these in the Lark group:
 | Command | Description |
 |---|---|
 | `/model [filter]` | Pick a model; trailing text filters the list |
-| `/effort [low\|medium\|high\|off]` | Show or set reasoning effort |
+| `/effort [filter]` | Pick a native reasoning level |
 | `/clear` | Reset conversation |
 | `/cd <dir>` | Change working directory |
 | `/esc` | Cancel current operation |

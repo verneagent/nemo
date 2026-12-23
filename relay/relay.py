@@ -620,7 +620,7 @@ async def _handle_card_action(event: dict) -> tuple[int, dict]:
     # base64 branch name, so neither the "Confirmed" card nor the toast may
     # echo it.
     BOT_OWNED_CARD_PREFIXES = (
-      "askq:", "model_switch:", "model_picker_submit",
+      "askq:", "model_switch:", "model_picker_submit", "effort_switch:", "effort_picker_submit",
       "session_recall:", "fork_merge:", "fork_drop:", "fork_open:", "codex_upgrade:",
     )
     if action_text.startswith(BOT_OWNED_CARD_PREFIXES):
@@ -631,6 +631,8 @@ async def _handle_card_action(event: dict) -> tuple[int, dict]:
             content = "正在删除分支…"
         elif action_text.startswith("fork_open:"):
             content = "已在该话题里定位"
+        elif action_text.startswith(("effort_switch:", "effort_picker_submit")):
+            content = "Reasoning effort selection received"
         elif action_text.startswith("codex_upgrade:"):
             content = "Codex upgrade request received"
         return 200, {

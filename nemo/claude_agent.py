@@ -20,7 +20,7 @@ from typing import Awaitable, Callable, cast
 from .channel import Channel
 from .cards import CARD_RENDERING_HINT
 from .claude_turn import PrefillMemoryGuardError
-from .coding_agent import CodingAgent, EndpointConfig, ForkWorkspaceSpec
+from .coding_agent import CodingAgent, EffortOptions, EndpointConfig, ForkWorkspaceSpec
 from .db import Database
 from .permissions import build_ask_user_question_handler, build_permission_handler
 from .sdk_thread import SDKThread
@@ -903,8 +903,44 @@ class ClaudeCodingAgent(CodingAgent):
     self._watch_armer = armer
     self._host_loop = host_loop
 
+  _native_effort: tuple[str, str] = ("", "")
+
+  def resolve_model(self, project_dir: str, model: str) -> str:
+    from .claude_effort import resolve_claude_settings
+
+    self._native_effort = ("", "")
+    path = resolve_claude_cli().path
+    if not path:
+      return model
+    env = {**os.environ, **self._build_env(project_dir, model)}
+    resolved, effort = resolve_claude_settings(path, project_dir, model, env, _MAIN_SETTING_SOURCES)
+    self._native_effort = (resolved, effort)
+    return resolved
+
+  def effort_endpoint(self) -> str:
+    return self._endpoint.base_url or os.environ.get("ANTHROPIC_BASE_URL", "")
+
+  def effort_options(self, project_dir: str, model: str) -> EffortOptions:
+    from .claude_effort import MIN_XHIGH_CLAUDE_CLI, claude_effort_options
+
+    supported = _CLAUDE_EFFORT_LEVELS
+    if resolve_claude_cli().version >= MIN_XHIGH_CLAUDE_CLI:
+      supported |= {"xhigh"}
+    options = claude_effort_options(self._endpoint, model, supported)
+    resolved, current = self._native_effort
+    return EffortOptions(options.levels, current if resolved == model else "",
+                         options.default, options.aliases)
+
   def set_effort(self, effort: str) -> None:
-    self._effort = effort if effort in _CLAUDE_EFFORT_LEVELS else ""
+    self._effort = effort if effort in _CLAUDE_EFFORT_LEVELS or effort == "xhigh" else ""
+
+  def _set_effort_options(self, opts: dict[str, object]) -> None:
+    if self._effort == "xhigh":
+      # The SDK's older effort type omits xhigh. Its native CLI supports it
+      # via --effort, which the picker checks against the selected CLI version.
+      opts["extra_args"] = {"effort": self._effort}
+    elif self._effort:
+      opts["effort"] = self._effort
 
   def set_endpoint(self, endpoint: EndpointConfig) -> None:
     self._endpoint = endpoint
@@ -1584,7 +1620,7 @@ class ClaudeCodingAgent(CodingAgent):
       max_turns=_BTW_MAX_TURNS,
       permission_mode="bypassPermissions",
       cwd=self._project_dir,
-      model=self._model,
+      model=None if self._model == "default" else self._model,
       env=self._build_env(self._project_dir, self._model),
       cli_path=resolve_claude_cli().path or None,
       system_prompt={
@@ -1754,7 +1790,7 @@ class ClaudeCodingAgent(CodingAgent):
       max_turns=_DIGEST_MAX_TURNS,
       permission_mode="bypassPermissions",
       cwd=self._project_dir,
-      model=self._model,
+      model=None if self._model == "default" else self._model,
       env=self._build_env(self._project_dir, self._model),
       cli_path=resolve_claude_cli().path or None,
       system_prompt=_DIGEST_DIRECTIVE,
@@ -2084,7 +2120,7 @@ class ClaudeCodingAgent(CodingAgent):
     # user-supplied --model out to every routing knob so all internal
     # paths use the same third-party slug. setdefault preserves any
     # explicit overrides the user already set in their shell env.
-    if self._endpoint.base_url and model:
+    if self._endpoint.base_url and model and model != "default":
       env.setdefault("ANTHROPIC_MODEL", model)
       env.setdefault("ANTHROPIC_DEFAULT_OPUS_MODEL", model)
       env.setdefault("ANTHROPIC_DEFAULT_SONNET_MODEL", model)
@@ -2177,7 +2213,7 @@ class ClaudeCodingAgent(CodingAgent):
         "append": agent_prompt,
       },
       cwd=self._fork_cwd(),
-      model=model,
+      model=None if model == "default" else model,
       env=self._build_env(project_dir, model),
       cli_path=resolve_claude_cli().path or None,
       stderr=_stderr_handler,
@@ -2224,8 +2260,7 @@ class ClaudeCodingAgent(CodingAgent):
       # session id materialises, resume != parent and we stop re-forking.
       if self._fork_parent_id and resume == self._fork_parent_id:
         opts["fork_session"] = True
-    if self._effort:
-      opts["effort"] = self._effort
+    self._set_effort_options(opts)
     # What this branch ACTUALLY runs with. `mode=` (logged by ForkManager)
     # reports the flag the user typed; this reports the SDK options those
     # flags produced, so a regression that drops the sandbox key or flips the
@@ -2297,7 +2332,7 @@ class ClaudeCodingAgent(CodingAgent):
         "append": agent_prompt,
       },
       cwd=project_dir,
-      model=model,
+      model=None if model == "default" else model,
       env=env,
       cli_path=resolve_claude_cli().path or None,
       stderr=_stderr_handler,
@@ -2330,7 +2365,6 @@ class ClaudeCodingAgent(CodingAgent):
     )
     if resume:
       opts["resume"] = resume
-    if self._effort:
-      opts["effort"] = self._effort
+    self._set_effort_options(opts)
 
     return ClaudeAgentOptions(**opts)

@@ -53,6 +53,12 @@ class _FakeDB:
   def __init__(self, _project_dir):
     self._session_id = "sess_1"
 
+  def get_model_effort(self, *_args):
+    return ""
+
+  def set_model_effort(self, *_args):
+    pass
+
   def get_chat_owner(self, _chat_id):
     return None
 
@@ -196,7 +202,7 @@ class _FakeChannel:
   async def send_text(self, _chat_id, _text):
     return "om_text"
 
-  async def update_status(self, _model, _state, _agent=""):
+  async def update_status(self, _model, _state, _agent="", effort=None):
     pass
 
   async def set_codex_upgrade_badge(self, _badge):
@@ -305,6 +311,16 @@ class _FakeAgent:
   async def reset(self, _project_dir, _model, resume=""):
     del resume
     pass
+
+  def resolve_model(self, _project_dir, model):
+    return model
+
+  def effort_endpoint(self):
+    return ""
+
+  def effort_options(self, _project_dir, _model):
+    from nemo.coding_agent import EffortOptions
+    return EffortOptions(("low", "medium", "high"))
 
   def set_effort(self, _effort):
     pass
@@ -3939,6 +3955,9 @@ def _run_agent_switch(tmp_path, *, prior_codex_session: str = ""):
   send_calls: list[str] = []
 
   class _SwitchAgent(_FakeAgent):
+    def resolve_model(self, _project_dir, model):
+      return "gpt-6.3-astra" if model == "default" else model
+
     async def start(self, _project_dir, model, resume=""):
       start_calls.append((model, resume))
 
@@ -3996,14 +4015,15 @@ def _run_agent_switch(tmp_path, *, prior_codex_session: str = ""):
 def test_agent_switch_rebuilds_agent_with_new_default(tmp_path):
   """`/agent codex` from a Claude daemon must (a) stop the old
   agent, (b) build a fresh agent for codex, (c) reset model to
-  gpt-5.5 (codex default), (d) load the per-agent session id, (e)
+  Codex native default, (d) load the per-agent session id, (e)
   call agent.start with the new model + that session id."""
-  start_calls, _ = _run_agent_switch(
+  start_calls, send_calls = _run_agent_switch(
     tmp_path, prior_codex_session="codex-thread-prev")
   # Two start()s: the original at boot (claude default model) and the
   # post-switch one (codex default + per-agent resume id).
   assert start_calls[0] == ("claude-opus-4-7", ""), start_calls
-  assert start_calls[1] == ("gpt-5.5", "codex-thread-prev"), start_calls
+  assert start_calls[1] == ("default", "codex-thread-prev"), start_calls
+  assert any("default model `gpt-6.3-astra`" in message for message in send_calls)
 
 
 def test_agent_switch_message_says_resumed_when_prior_session_exists(tmp_path):
@@ -4127,6 +4147,83 @@ def test_model_picker_submit_switches_model(tmp_path):
   assert "claude-sonnet-4-6" in blob
 
 
+@pytest.mark.parametrize("switch_before_submit", [False, True])
+def test_effort_picker_submits_only_for_its_model(tmp_path, switch_before_submit):
+  from nemo.coding_agent import EffortOptions
+
+  class EffortAgent(_FakeAgent):
+    def __init__(self):
+      self.efforts = []
+
+    def resolve_model(self, _project_dir, model):
+      return "claude-opus-4-7" if model == "default" else model
+
+    async def start(self, _project_dir, model, resume=""):
+      assert model == "default"
+
+    def effort_options(self, _project_dir, model):
+      if model == "claude-opus-4-7":
+        return EffortOptions(("low", "medium", "xhigh"), current="medium")
+      return EffortOptions(("low",))
+
+    def set_effort(self, effort):
+      self.efforts.append(effort)
+
+    def set_endpoint(self, _endpoint):
+      pass
+
+  def text(message_id, value, *, internal=False):
+    return IncomingMessage(
+      event_type="im.message.receive_v1", chat_id="oc_test", sender_id="ou_user",
+      message_id=message_id, msg_type="text", text=value, is_internal=internal,
+    )
+
+  events = [text("om_open", "/effort xhigh")]
+  if switch_before_submit:
+    events.append(text("om_model", "/model claude-sonnet-4-6", internal=True))
+  events.append(IncomingMessage(
+    event_type="card.action.trigger", chat_id="oc_test",
+    operator_id="ou_user", sender_id="ou_user", message_id="om_reply",
+    action_value={"action": "effort_switch:native:xhigh"},
+  ))
+  events.append(text("om_exit", "/exit"))
+  channel = _QueuedChannel("oc_test", events)
+  channel.update_status = mock.AsyncMock()
+  agent = EffortAgent()
+
+  with mock.patch("nemo.agent.load_credentials", return_value={
+    "app_id": "app_id", "app_secret": "app_secret", "email": "user@example.com",
+  }), mock.patch("nemo.agent.Database", _FakeDB), \
+       mock.patch("nemo.agent.LarkChannel", return_value=channel), \
+       mock.patch("nemo.agent.build_coding_agent", return_value=agent), \
+       mock.patch("nemo.agent._send_response", new=mock.AsyncMock()) as send, \
+       mock.patch("nemo.group_config.load_config", return_value={}), \
+       mock.patch("nemo.config.load_relay_config", return_value=("", "")), \
+       mock.patch("signal.signal"):
+    assert asyncio.run(main_loop(
+      "oc_test", str(tmp_path), "default", agent="claude",
+    )) == 0
+
+  cards = [card for card in channel.cards
+           if card.get("header", {}).get("title", {}).get("content") == "Reasoning Effort"]
+  assert len(cards) == 1
+  assert "backend setting (medium)" in cards[0]["body"]["elements"][0]["content"]
+  channel.update_status.assert_any_await(
+    "claude-opus-4-7", "idle", "claude", effort="Default medium",
+  )
+  form = cards[0]["body"]["elements"][1]
+  assert [item["value"] for item in form["elements"][0]["options"]] == [
+    "effort_switch:native:xhigh",
+  ]
+  if switch_before_submit:
+    assert "xhigh" not in agent.efforts
+    channel.update_status.assert_any_await("claude-sonnet-4-6", "idle", "claude", effort="")
+    assert any("picker expired" in call.args[2] for call in send.await_args_list)
+  else:
+    assert agent.efforts == ["", "xhigh"]
+    channel.update_status.assert_any_await("claude-opus-4-7", "idle", "claude", effort="xhigh")
+
+
 def test_model_filter_narrows_the_picker_options():
   """`/model opus` filters the dropdown. Matching legacy slugs stay
   reachable through the filter (they are omitted from the unfiltered
@@ -4189,7 +4286,9 @@ def test_send_model_picker_narrows_the_dropdown():
   form = next(e for e in card["body"]["elements"] if e["tag"] == "form")
   select = next(e for e in form["elements"] if e["tag"] == "select_static")
   values = {o["value"] for o in select["options"]}
-  assert values == {"model_switch:claude-haiku-4-5", "model_switch:haiku"}
+  assert values == {
+    "model_switch:claude-haiku-4-5", "model_switch:claude-haiku-5-5", "model_switch:haiku",
+  }
   blob = json.dumps(card)
   assert "matching `haiku`" in blob
 

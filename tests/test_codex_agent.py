@@ -98,22 +98,22 @@ class _FakeProc:
 
 
 def test_default_model_for_agent():
-  assert default_model_for_agent("claude") == "claude-opus-5"
-  # Startup default stays stable; /model gets the live catalog from Codex.
-  assert default_model_for_agent("codex") == "gpt-5.5"
+  for kind in ("claude", "claude-cli", "codex", "opencode", "antigravity"):
+    assert default_model_for_agent(kind) == "default"
 
 
 def test_claude_model_catalog_tracks_current_aliases():
   catalog = model_catalog_for_agent("claude")
-  assert catalog.visible[:5] == (
+  assert catalog.visible[:6] == (
+    "default",
     "claude-fable-5",
     "claude-opus-5",
     "claude-sonnet-5",
     "claude-haiku-4-5",
     "opusplan",
   )
-  assert catalog.aliases["opus"] == "claude-opus-5"
-  assert catalog.aliases["sonnet"] == "claude-sonnet-5"
+  assert catalog.aliases["opus"] == "opus"
+  assert catalog.aliases["sonnet"] == "sonnet"
   assert "claude-opus-4-8" in catalog.hidden
   assert "claude-sonnet-4-6" in catalog.hidden
 
@@ -228,12 +228,11 @@ def test_codex_set_effort_rejects_invalid():
   assert agent._effort == ""
 
 
-def test_codex_set_effort_clamps_max_to_high():
-  # Codex SDK has no `max` tier — clamp Claude's max down to high so the
-  # shared knob accepts it without rejecting the user's intent.
+def test_codex_set_effort_passes_native_max():
   agent = CodexCodingAgent({}, "oc_1", _DummyDB(), _DummyChannel())
   agent.set_effort("max")
-  assert agent._effort == "high"
+  cmd = agent._build_command()
+  assert cmd[cmd.index("--effort") + 1] == "max"
 
 
 def test_claude_set_effort_uses_native_sdk_field():
@@ -843,3 +842,82 @@ def test_a_cleared_codex_fork_gets_its_isolation_directive_again():
   asyncio.run(agent.reset("/proj", "m", resume=""))
   again = agent._prepare_prompt("after clear")
   assert "FORK MODE — read-only branch" in again
+
+
+def test_claude_official_and_deepseek_get_different_native_options(monkeypatch):
+  from nemo.claude_agent import ClaudeCliSelection
+  from nemo.coding_agent import EndpointConfig
+
+  monkeypatch.setattr("nemo.claude_agent.resolve_claude_cli",
+                      lambda: ClaudeCliSelection(version=(2, 1, 322)))
+  monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+  monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+  agent = ClaudeCodingAgent({}, "oc_1", _DummyDB(), _DummyChannel())
+  assert "xhigh" in agent.effort_options("", "claude-opus-5").levels
+  agent.set_effort("xhigh")
+
+  async def build_options():
+    return agent._build_options("/tmp/project", "claude-opus-5")
+
+  opts = asyncio.run(build_options())
+  assert opts.effort is None
+  assert opts.extra_args["effort"] == "xhigh"
+
+  agent.set_endpoint(EndpointConfig(base_url="https://api.deepseek.com/anthropic"))
+  deepseek = agent.effort_options("", "deepseek-v4-pro[1m]")
+  assert deepseek.levels == ("low", "high", "max")
+  assert dict(deepseek.aliases)["medium"] == "high"
+
+  agent.set_endpoint(EndpointConfig(base_url="https://gateway.example"))
+  assert agent.effort_options("", "claude-opus-5").levels is None
+
+
+def test_claude_default_probe_uses_applied_model_instead_of_recommended_model():
+  from nemo.claude_effort import resolve_claude_settings
+
+  frames = [
+    {"response": {
+      "request_id": "initialize", "subtype": "success", "response": {
+        "models": [{"value": "default", "resolvedModel": "claude-opus-5-5"}],
+      },
+    }},
+    {"response": {
+      "request_id": "get_settings", "subtype": "success", "response": {
+        "effective": {"model": "sonnet"}, "applied": {"model": "claude-sonnet-5-5", "effort": "medium"},
+      },
+    }},
+  ]
+  result = subprocess.CompletedProcess([], 0, stdout="\n".join(map(json.dumps, frames)))
+  with mock.patch("nemo.claude_effort.subprocess.run", return_value=result) as run:
+    actual = resolve_claude_settings("claude", "/tmp/project", "default", {}, ("user", "project"))
+  assert actual == ("claude-sonnet-5-5", "medium")
+  assert "--model" not in run.call_args.args[0]
+  assert run.call_args.kwargs["cwd"] == "/tmp/project"
+  sent = [json.loads(line)["request"]["subtype"]
+          for line in run.call_args.kwargs["input"].splitlines()]
+  assert sent == ["initialize", "get_settings"]
+
+
+@pytest.mark.parametrize(("configured", "expected"), [
+  ("gpt-5.5", "gpt-5.5"),
+  (None, "gpt-native-default"),
+])
+def test_native_codex_default_only_informs_display(configured, expected):
+  replies = [
+    {"id": 2, "result": {"config": {"model": configured}}},
+    {"id": 3, "result": {"data": [
+      {"model": "gpt-first-in-list", "isDefault": False},
+      {"model": "gpt-native-default", "isDefault": True},
+    ]}},
+  ]
+  proc = mock.Mock(returncode=0, wait=mock.AsyncMock())
+  proc.stdin.drain = mock.AsyncMock()
+  proc.stdout.readline = mock.AsyncMock(
+    side_effect=[json.dumps(reply).encode() + b"\n" for reply in replies],
+  )
+  agent = CodexCodingAgent({}, "oc_1", _DummyDB(), _DummyChannel())
+  with mock.patch("nemo.codex_agent.asyncio.create_subprocess_exec",
+                  new=mock.AsyncMock(return_value=proc)):
+    assert agent.resolve_model("/tmp/project", "default") == expected
+  agent._model = "default"
+  assert "--model" not in agent._build_command()

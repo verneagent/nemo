@@ -19,6 +19,15 @@ from .types import JsonObject
 
 
 @dataclass(frozen=True)
+class EffortOptions:
+  # None means discovery failed. An empty tuple means a fixed model.
+  levels: tuple[str, ...] | None = None
+  current: str = ""
+  default: str = ""
+  aliases: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True)
 class EndpointConfig:
   """Custom endpoint override shared across providers.
 
@@ -47,6 +56,8 @@ class EndpointConfig:
   # prefix-caches on its own, measured 2026-11-17), so verify a real request
   # 400s before turning it on for a new gateway.
   disable_prompt_caching: bool = False
+  effort_levels: tuple[str, ...] | None = None
+  effort_aliases: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -110,16 +121,20 @@ class CodingAgent(ABC):
     """Shut down the agent and release resources."""
     ...
 
+  def resolve_model(self, project_dir: str, model: str) -> str:
+    """Resolve a native default for display and model-scoped preferences."""
+    return model
+
+  def effort_endpoint(self) -> str:
+    """Identify the effective route when the daemon has no explicit endpoint."""
+    return ""
+
+  def effort_options(self, project_dir: str, model: str) -> EffortOptions:
+    """Discover native reasoning settings for the resolved model."""
+    return EffortOptions()
+
   def set_effort(self, effort: str) -> None:
-    """Set reasoning effort for subsequent turns.
-
-    `effort` is one of "", "low", "medium", "high", "max". Empty string
-    clears the setting. Adapters whose backend tops out below `max`
-    should clamp it down (e.g. Codex/OpenCode → `high`). Default is no-op.
-
-    Effort is stored in the adapter; the host typically calls `reset()`
-    afterwards so the new value flows into the next turn.
-    """
+    """Apply a validated native setting or clear the override with an empty string."""
     del effort
 
   def set_endpoint(self, endpoint: EndpointConfig) -> None:

@@ -133,6 +133,25 @@ def test_update_status_refreshes_vision_capability(mock_status):
     assert (ch._model_sees_images, ch._model_sees_video) == (False, False)
 
 
+@mock.patch("nemo.status_tab.update_status")
+def test_codex_upgrade_badge_preserves_effort_tab(mock_status):
+  ch = LarkChannel.__new__(LarkChannel)
+  ch.chat_id = "oc_x"
+  ch.credentials = {"app_id": "a", "app_secret": "s"}
+
+  async def update():
+    await ch.update_status("codex-model", "idle", "codex", effort="high")
+    await ch.set_codex_upgrade_badge("⬆️")
+
+  with mock.patch("nemo.lark_channel.lark_auth.get_token", return_value="t"), \
+       mock.patch("nemo.agent_factory.model_media_vision", return_value=MediaVision()):
+    asyncio.run(update())
+
+  mock_status.assert_called_with(
+    "t", "oc_x", "codex-model", "idle", "codex", "⬆️", effort="high",
+  )
+
+
 @mock.patch("nemo.lark_channel.lark_api.download_image", return_value="/tmp/img.png")
 def test_image_no_vision_adds_nemo_vision_hint(mock_dl):
   """A model without native vision gets pointed at nemo-vision (and away from

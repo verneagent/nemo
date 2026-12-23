@@ -571,3 +571,27 @@ def test_boot_model_kept_when_catalog_unreadable():
     model, notice = agent_factory.resolve_boot_model("codex", "gpt-6-turbo")
   assert model == "gpt-6-turbo"
   assert notice == ""
+
+
+def test_codex_leaves_default_and_retired_models_to_backend():
+  from nemo import agent_factory
+
+  catalog = agent_factory.ModelCatalog(visible=("gpt-6.3-astra", "gpt-6.2-sol"))
+  with mock.patch.object(agent_factory, "query_codex_model_catalog", return_value=catalog), \
+       mock.patch("nemo.presets.resolve_preset", return_value=None), \
+       mock.patch.dict("os.environ", {"OPENAI_BASE_URL": "", "OPENAI_API_BASE": ""}):
+    assert agent_factory.resolve_boot_model("codex", "default") == ("default", "")
+    model, notice = agent_factory.resolve_boot_model("codex", "gpt-5.5")
+    assert model == "default"
+    assert "gpt-5.5" in notice and "backend default" in notice
+    assert agent_factory.resolve_boot_model("codex", "gpt-6.2-sol") == ("gpt-6.2-sol", "")
+
+
+def test_codex_default_leaves_custom_gateway_model_selection_to_backend():
+  from nemo import agent_factory
+
+  with mock.patch.dict("os.environ", {"OPENAI_BASE_URL": "https://gateway.example/v1"}), \
+       mock.patch.object(agent_factory, "query_codex_model_catalog") as catalog:
+    assert agent_factory.resolve_boot_model("codex", "default") == ("default", "")
+    assert agent_factory.resolve_boot_model("codex", "my-model") == ("my-model", "")
+    catalog.assert_not_called()

@@ -25,8 +25,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Awaitable, Callable
 
 from . import cards, commands, messages, monitor, shell_command, turn_cards
-from .agent_factory import AGENT_KINDS, AgentKind, build_coding_agent, is_model_compatible
-from .coding_agent import CodingAgent, EndpointConfig
+from .agent_factory import (
+  AGENT_KINDS, AgentKind, build_coding_agent, is_model_compatible,
+)
+from .coding_agent import CodingAgent, EffortOptions, EndpointConfig
 from .channel import CardRef, Channel, IncomingMessage, TurnCardCtx
 from .fork import FORK_OPEN_PREFIX, ForkManager, ForkSession, build_listing_card, fork_listing_markdown
 from .config import load_credentials
@@ -2017,7 +2019,7 @@ def _model_picker_options(
 
   ``filter_text`` is a case-insensitive substring matched against both
   the display label and the canonical model name, so ``opus`` finds the
-  ``claude-opus-*`` family and ``sonnet →`` finds the alias.
+  ``claude-opus-*`` family and the native alias.
   """
   from .agent_factory import model_catalog_for_agent
   catalog = model_catalog_for_agent(agent, project_dir)
@@ -2033,7 +2035,7 @@ def _model_picker_options(
   for alias, full in catalog.aliases.items():
     if alias in seen:
       continue
-    options.append((f"{alias} → {full}", alias))
+    options.append((f"{alias} (native alias)" if alias == full else f"{alias} → {full}", alias))
     seen.add(alias)
   needle = filter_text.strip().lower()
   if not needle:
@@ -2172,20 +2174,10 @@ async def _lock_model_picker(
 
 
 def _agent_picker_options() -> list[tuple[str, str]]:
-  """Flatten the CodingAgent kinds into ``(display_label, agent_name)``
-  pairs for the picker dropdown.
-
-  The set is fixed by ``agent_factory.AgentKind``; we hard-code the order
-  (claude, claude-cli, codex, opencode, antigravity) so the picker is stable across
-  daemons and doesn't depend on dict iteration order. Labels carry each
-  agent's default model so the user can see what the switch will land on
-  without reading the catalog separately.
-  """
-  from .agent_factory import default_model_for_agent
+  """List agents in stable order; their model defaults resolve on Submit."""
   agents: tuple[AgentKind, ...] = (
     "claude", "claude-cli", "codex", "opencode", "antigravity")
-  return [(f"{name} (default: {default_model_for_agent(name)})", name)
-          for name in agents]
+  return [(name, name) for name in agents]
 
 
 async def _send_agent_picker(
@@ -2597,18 +2589,29 @@ async def main_loop(
   # turn auto-cancels the running turn before being processed.
   autoesc = bool((db.get_session(session_id) or {}).get("autoesc"))
 
+  coding_agent = build_coding_agent(
+    agent,
+    credentials, chat_id, db, channel,
+    permission_mode=permission_mode,
+    system_prompt=system_prompt,
+    endpoint=endpoint,
+  )
+  resolved_model = await asyncio.to_thread(coding_agent.resolve_model, project_dir, model)
+
   # Send start card
   log.info("Sending start card to %s", chat_id)
   from nemo import __version__
   folder = os.path.basename(project_dir) or project_dir
   start_lines = [f"📂 `{folder}`  ·  pid `{os.getpid()}`"]
+  if model == "default":
+    start_lines.append("Model selection: agent default")
   if _resume_sdk_id:
     start_lines.append(f"Session `{_resume_sdk_id[:8]}` resumed")
   if startup_notice:
     start_lines.append(f"⚠️ {startup_notice}")
   start_note = project_dir
   start_card = cards.build_card(
-    f"Nemo v{__version__} ({agent} · {_display_model(model, endpoint_key, agent)})",
+    f"Nemo v{__version__} ({agent} · {_display_model(resolved_model, endpoint_key, agent)})",
     body="\n".join(start_lines),
     color="blue",
     note=start_note,
@@ -2622,13 +2625,6 @@ async def main_loop(
     if "230002" in err_msg or "NOT be out of the chat" in err_msg:
       return 1
 
-  # Status tab — green idle, with agent name next to the dot. The model tab
-  # shows the preset NAME (oc-deepseek-v4-flash vs deepseek-v4-flash), not
-  # the resolved remote id, so providers that share a remote id stay
-  # distinguishable.
-  await channel.update_status(_display_model(model, endpoint_key, agent), "idle", agent)
-
-  # Periodic heartbeat (relay-based idle detection)
   _heartbeat_task: asyncio.Task | None = None
   from .config import load_relay_config
   relay_url, _ = load_relay_config()
@@ -2636,25 +2632,70 @@ async def main_loop(
     async def _heartbeat_loop():
       while True:
         await asyncio.sleep(30)
-        await channel.send_heartbeat(model)
+        await channel.send_heartbeat(resolved_model)
 
     _heartbeat_task = asyncio.create_task(_heartbeat_loop())
 
-  coding_agent = build_coding_agent(
-    agent,
-    credentials, chat_id, db, channel,
-    permission_mode=permission_mode,
-    system_prompt=system_prompt,
-    endpoint=endpoint,
-  )
-  if effort:
-    coding_agent.set_effort(effort)
   # Resume previous SDK session if available
   _sdk_session_id: str = _resume_sdk_id
   # Track which upstream endpoint the running session belongs to so we
   # never resume a transcript across endpoints — see the comment on
   # ``db.get_sdk_session_id`` for why.
   _endpoint_key: str = endpoint_key
+
+  def _effort_scope() -> tuple[str, str, str]:
+    return agent, coding_agent.effort_endpoint() or _endpoint_key, resolved_model
+
+  backend_effort = EffortOptions()
+
+  def _effort_tab_value(override: str) -> str:
+    if override:
+      return override
+    if backend_effort.current:
+      return f"Default {backend_effort.current}"
+    if backend_effort.default:
+      return f"Catalog {backend_effort.default}"
+    return ""
+
+  async def _restore_effort(requested: str = "") -> str:
+    nonlocal backend_effort
+    backend_effort = await asyncio.to_thread(coding_agent.effort_options, project_dir, resolved_model)
+    scope = _effort_scope()
+    level = requested or db.get_model_effort(chat_id, *scope)
+    if requested == "default":
+      level = ""
+    if level:
+      options = backend_effort
+      if level not in (options.levels or ()):
+        effective = dict(options.aliases).get(level)
+        if effective and effective in (options.levels or ()):
+          await _send_response(
+            channel, chat_id, f"Effort for `{model}`: `{level}` → `{effective}`.", db,
+          )
+          level = effective
+      if level not in (options.levels or ()):
+        available = ", ".join(options.levels or ()) or "unavailable"
+        detail = f"Effort `{level}` is unavailable for `{model}`. Native levels: {available}."
+        if requested:
+          raise ValueError(detail)
+        await _send_response(channel, chat_id, detail + " Using backend settings.", db)
+        level = ""
+    coding_agent.set_effort(level)
+    return level
+
+  try:
+    boot_effort = await _restore_effort(effort)
+  except ValueError as exc:
+    await _send_response(channel, chat_id, str(exc), db)
+    db.deactivate(session_id)
+    if _heartbeat_task is not None:
+      _heartbeat_task.cancel()
+    await channel.stop()
+    db.close()
+    return 1
+  _active_effort_scope = _effort_scope()
+  _effort_picker: tuple[str, tuple[str, str, str], str, tuple[str, ...]] | None = None
+
   # Snapshot saved at each /clear so /undo-clear can restore the
   # session id that was active just before the user reset. Held in
   # process memory only — does not survive a daemon restart.
@@ -2678,11 +2719,18 @@ async def main_loop(
     # where every user message produces another obscure error.
     raise
 
+  if effort:
+    db.set_model_effort(chat_id, *_effort_scope(), boot_effort)
+
+  # Display the preset label and the effort that successfully started.
+  await channel.update_status(
+    _display_model(resolved_model, endpoint_key, agent), "idle", agent, effort=_effort_tab_value(boot_effort))
+
   # Context
   ctx = commands.AgentContext(
-    _display_model(model, _endpoint_key, agent), project_dir, time.time())
+    _display_model(resolved_model, _endpoint_key, agent), project_dir, time.time())
   ctx.agent = agent
-  ctx.effort = effort
+  ctx.effort = boot_effort
   main_loop_ref = asyncio.get_running_loop()
   # Proactive idle notifications: background-task completions / Monitor
   # fires surfaced by the SDK's between-turn drainer (Claude only — the
@@ -2972,7 +3020,18 @@ async def main_loop(
   signal.signal(signal.SIGINT, handle_sig)
   signal.signal(signal.SIGTERM, handle_sig)
 
+  async def _refresh_resolved_model() -> None:
+    nonlocal resolved_model
+    resolved_model = await asyncio.to_thread(coding_agent.resolve_model, project_dir, model)
+    ctx.model = _display_model(resolved_model, _endpoint_key, agent)
+
   async def _restart_client(resume: str = ""):
+    nonlocal _active_effort_scope, _effort_picker
+    scope = _effort_scope()
+    if scope != _active_effort_scope:
+      _effort_picker = None
+      ctx.effort = await _restore_effort()
+      _active_effort_scope = scope
     if not _watch_manager.live_ids():
       # The reconnect closes the CLI, and every Monitor the CLI spawned dies
       # with it. Forget the persisted rows too — otherwise the next daemon
@@ -2986,6 +3045,89 @@ async def main_loop(
         log.warning("Failed to clear recorded monitors: %s", e)
       _monitor_cards.clear()
     await coding_agent.reset(project_dir, model, resume=resume)
+
+  async def _send_effort_picker(filter_text: str) -> None:
+    nonlocal _effort_picker, backend_effort
+    previous = _effort_tab_value(ctx.effort)
+    options = await asyncio.to_thread(coding_agent.effort_options, project_dir, resolved_model)
+    backend_effort = options
+    shown = _effort_tab_value(ctx.effort)
+    if previous != shown:
+      await channel.update_status(ctx.model, "idle", agent, effort=shown)
+    label = ctx.effort or (
+      f"backend setting ({options.current})" if options.current else "backend setting"
+    )
+    summary = f"Reasoning effort: **{label}** · {ctx.agent} · `{ctx.model}`"
+    levels = options.levels
+    info = (
+      "The backend's native effort levels are unavailable." if levels is None
+      else "This model has fixed reasoning effort." if not levels
+      else f"Catalog default: `{options.default}`." if options.default
+      else ""
+    )
+    default_label = (
+      f"Follow backend ({options.current})" if options.current
+      else f"Follow backend (catalog: {options.default})" if options.default
+      else "Follow backend"
+    )
+    choices = [(default_label, "default"),
+               *((level, f"native:{level}") for level in levels or ())]
+    if filter_text:
+      needle = filter_text.casefold()
+      choices = [pair for pair in choices if (needle in pair[0].casefold() or needle == pair[1])]
+    if levels == () and not ctx.effort:
+      await _send_response(channel, chat_id, f"{summary}\n\n{info}", db)
+      return
+    if not choices:
+      detail = f"{info} " if info else ""
+      await _send_response(channel, chat_id, f"{summary}\n\n{detail}No matching effort level.", db)
+      return
+    card = cards.build_effort_picker_card(choices, summary=summary, chat_id=chat_id, info=info)
+    message_id = await channel.send_card(chat_id, card)
+    db.record_sent(message_id, text="Reasoning Effort", chat_id=chat_id)
+    _register_msg(message_id, chat_id)
+    _effort_picker = (message_id, _effort_scope(), project_dir,
+                      tuple(value for _, value in choices))
+
+  async def _apply_effort_picker(reply: IncomingMessage, selected: str) -> None:
+    nonlocal _effort_picker
+    picker = _effort_picker
+    if not picker or picker[:3] != (reply.message_id, _effort_scope(), project_dir):
+      await _send_response(
+        channel, chat_id, "This effort picker expired. Run `/effort` again.", db,
+      )
+      return
+    if selected not in picker[3]:
+      await _send_response(channel, chat_id, "Pick an effort level before submitting.", db)
+      return
+    _effort_picker = None
+    level = selected.removeprefix("native:") if selected != "default" else ""
+    changed = level != ctx.effort
+    try:
+      if changed:
+        coding_agent.set_effort(level)
+        await _restart_client(resume=_sdk_session_id)
+      db.set_model_effort(chat_id, *_effort_scope(), level)
+    except Exception as exc:
+      if changed:
+        coding_agent.set_effort(ctx.effort)
+        try:
+          await _restart_client(resume=_sdk_session_id)
+        except Exception:
+          log.exception("Could not restore the previous effort setting")
+      await _send_response(channel, chat_id, f"Effort change failed: {exc}", db)
+      return
+    ctx.effort = level
+    await channel.update_status(ctx.model, "idle", agent, effort=_effort_tab_value(level))
+    shown = _effort_tab_value(level) or "following backend"
+    content = f"Reasoning effort: **{shown}** · `{ctx.model}`"
+    try:
+      await channel.update_card(reply.message_id, {
+        "schema": "2.0",
+        "body": {"elements": [{"tag": "markdown", "content": content}]},
+      })
+    except Exception:
+      await _send_response(channel, chat_id, content, db)
 
   def _is_own_message(mid: str) -> bool:
     """True iff `mid` was sent by this bot (recorded as direction='sent')."""
@@ -3071,6 +3213,13 @@ async def main_loop(
         action_str = str(reply.action_value.get("action", ""))
         if action_str.startswith(ACTION_PREFIX):
           await _codex_upgrade_action(reply, action_str)
+          continue
+        if action_str == "effort_picker_submit" or action_str.startswith("effort_switch:"):
+          from .guests import is_authorized_sender
+          if operator_open_id and not is_authorized_sender(
+              reply.operator_id, operator_open_id, _member_roles):
+            continue
+          await _apply_effort_picker(reply, action_str.partition(":")[2])
           continue
         if action_str == "model_picker_submit":
           # Submit clicked but the dropdown was empty — Lark falls back
@@ -3505,10 +3654,10 @@ async def main_loop(
                      preset.name, switched_to, _endpoint_key,
                      _sdk_session_id[:8] if _sdk_session_id else "none")
             model = switched_to
-            ctx.model = _display_model(model, _endpoint_key, agent)
+            await _refresh_resolved_model()
             await _restart_client(resume=_sdk_session_id)
             await channel.update_status(
-              _display_model(model, _endpoint_key, agent), "idle", agent)
+              ctx.model, "idle", agent, effort=_effort_tab_value(ctx.effort))
             note = _endpoint_change_note(
               old_endpoint_key, _endpoint_key, _sdk_session_id)
             await _send_response(
@@ -3548,17 +3697,17 @@ async def main_loop(
           _sdk_session_id = db.get_sdk_session_id(
             chat_id, agent, _endpoint_key)
           model = new_model
-          ctx.model = _display_model(model, _endpoint_key, agent)
+          await _refresh_resolved_model()
           log.info("Model switch to %s (endpoint=default resume=%s)",
                    model, _sdk_session_id[:8] if _sdk_session_id else "none")
           await _restart_client(resume=_sdk_session_id)
           await channel.update_status(
-            _display_model(model, _endpoint_key, agent), "idle", agent)
+            ctx.model, "idle", agent, effort=_effort_tab_value(ctx.effort))
           note = _endpoint_change_note(
             old_endpoint_key, _endpoint_key, _sdk_session_id)
           await _send_response(
             channel, chat_id,
-            f"Model switched to **{model}**.{note}", db,
+            f"Model switched to **{ctx.model}**.{note}", db,
           )
           await _lock_model_picker(
             channel, _pending_picker_msg_id,
@@ -3585,7 +3734,6 @@ async def main_loop(
           endpoint = EndpointConfig()
           _endpoint_key = ""
           ctx.agent = agent
-          ctx.model = _display_model(model, _endpoint_key, agent)
           _sdk_session_id = db.get_sdk_session_id(chat_id, agent, _endpoint_key)
           coding_agent = build_coding_agent(
             agent, credentials, chat_id, db, channel,
@@ -3593,8 +3741,10 @@ async def main_loop(
             system_prompt=system_prompt,
             endpoint=endpoint,
           )
-          if ctx.effort:
-            coding_agent.set_effort(ctx.effort)
+          _effort_picker = None
+          await _refresh_resolved_model()
+          ctx.effort = await _restore_effort()
+          _active_effort_scope = _effort_scope()
           # The adapter was rebuilt — re-register the idle notifier so
           # between-turn background notifications keep flowing (the new
           # adapter's SDKThread starts its own drainer on start()).
@@ -3626,7 +3776,7 @@ async def main_loop(
             await _clear_ack()
             continue
           await channel.update_status(
-            _display_model(model, _endpoint_key, agent), "idle", agent)
+            ctx.model, "idle", agent, effort=_effort_tab_value(ctx.effort))
           codex_upgrade.wake()
           # Tell the user explicitly what happened to their context.
           # Each agent keeps its own session id (per-agent DB columns),
@@ -3649,7 +3799,7 @@ async def main_loop(
           await _send_response(
             channel, chat_id,
             f"Switched to agent **{agent}** "
-            f"(default model `{model}`). {context_note} "
+            f"(default model `{ctx.model}`). {context_note} "
             f"Use `/model` to pick a different one.",
             db,
           )
@@ -3657,27 +3807,17 @@ async def main_loop(
             channel, _pending_agent_picker_msg_id,
             agent=agent, model=ctx.model, ok=True)
           _pending_agent_picker_msg_id = ""
-        elif response and response.startswith("__effort__:"):
-          new_effort = response.split(":", 1)[1]
-          ctx.effort = new_effort
-          coding_agent.set_effort(new_effort)
-          label = new_effort if new_effort else "default"
-          detail_map = commands._EFFORT_DETAIL.get(agent, {})
-          detail = detail_map.get(new_effort, "")
-          hint = f" — {detail}" if detail else ""
-          log.info("Reasoning effort set to %s — restarting client (resume=%s)",
-                   label, _sdk_session_id[:8] if _sdk_session_id else "none")
-          # Effort lives on SDK options for native-effort backends (Claude),
-          # so we must rebuild options + reconnect for the change to apply.
-          # Codex/OpenCode reset is essentially free.
-          await _restart_client(resume=_sdk_session_id)
-          await _send_response(channel, chat_id, f"Reasoning effort: **{label}**{hint}.", db)
+        elif response and response.startswith("__effort_picker__:"):
+          await _send_effort_picker(response.partition(":")[2])
         elif response and response.startswith("__cd__:"):
           new_dir = response.split(":", 1)[1]
           project_dir = new_dir
           ctx.project_dir = project_dir
           shell_manager.set_project_dir(project_dir)
+          _effort_picker = None
+          await _refresh_resolved_model()
           await _restart_client()
+          await channel.update_status(ctx.model, "idle", agent, effort=_effort_tab_value(ctx.effort))
           await channel.update_workspace_tag(project_dir)
           await _send_response(channel, chat_id, f"Working directory: **{project_dir}**", db)
         elif response and response.startswith("__forward__:"):
@@ -4914,16 +5054,8 @@ async def main_loop(
               db)
           elif response == "__forks__":
             await _send_forks_listing(channel, chat_id, fork_mgr, db)
-          elif response and response.startswith("__effort__:"):
-            new_effort = response.split(":", 1)[1]
-            ctx.effort = new_effort
-            coding_agent.set_effort(new_effort)
-            label = new_effort if new_effort else "default"
-            detail_map = commands._EFFORT_DETAIL.get(agent, {})
-            detail = detail_map.get(new_effort, "")
-            hint = f" — {detail}" if detail else ""
-            await _restart_client(resume=_sdk_session_id)
-            await _send_response(channel, chat_id, f"Reasoning effort: **{label}**{hint}.", db)
+          elif response and response.startswith("__effort_picker__:"):
+            await _send_effort_picker(response.partition(":")[2])
           elif response:
             # Text responses: /ping, /cost, /help, /usage, /guest help, /norm help
             await _send_response(channel, chat_id, response, db)
@@ -5135,6 +5267,9 @@ async def main_loop(
                 continue
               _spawn_fork(fork_mgr.thread_action(
                 action, msg.message_id, operator_open_id=msg.operator_id))
+              continue
+            if action == "effort_picker_submit" or action.startswith("effort_switch:"):
+              _pending_msgs.append(msg)
               continue
             if action == "model_picker_submit":
               # Empty Submit click mid-turn — tell the user to pick a
@@ -5464,7 +5599,7 @@ async def main_loop(
   ]
   cleanup.append(channel.release_workspace())
   cleanup.append(channel.update_status(
-    _display_model(model, _endpoint_key, agent), "stopped", agent))
+    ctx.model, "stopped", agent, effort=_effort_tab_value(ctx.effort)))
   await asyncio.gather(*cleanup, return_exceptions=True)
   db.deactivate(session_id)
   db.close()

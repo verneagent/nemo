@@ -14,7 +14,7 @@ from typing import Callable
 
 from .channel import Channel
 from .cards import CARD_RENDERING_HINT
-from .coding_agent import CodingAgent, EndpointConfig
+from .coding_agent import CodingAgent, EffortOptions, EndpointConfig
 from .db import Database
 from .turn import (
   AnswerEvent, DoneEvent, ErrorEvent, ProgressEvent, TurnEvent, canonical_usage,
@@ -28,21 +28,6 @@ _SIDE_CAR_SCRIPT = _SIDE_CAR_DIR / "run_turn.mjs"
 _SIDE_CAR_PACKAGE = _SIDE_CAR_DIR / "package.json"
 _SIDE_CAR_NODE_MODULES = _SIDE_CAR_DIR / "node_modules"
 _LIST_MODELS_SCRIPT = _SIDE_CAR_DIR / "list_models.mjs"
-
-_EFFORT_PREFIX: dict[str, str] = {
-  "low": (
-    "Reason tersely. Prefer the smallest sufficient amount of deliberation "
-    "before acting."
-  ),
-  "medium": (
-    "Reason with moderate care: balance speed against correctness. Check "
-    "assumptions when cheap to do so, but don't over-deliberate."
-  ),
-  "high": (
-    "Reason more carefully than usual. Double-check assumptions, edge cases, "
-    "and tool choices before acting."
-  ),
-}
 
 # A stalled opencode turn used to wedge the group forever: the sidecar emits
 # `step-finish`/tool events, the model's follow-up round never arrives (or the
@@ -124,11 +109,24 @@ class OpenCodeCodingAgent(CodingAgent):
     self._proc: Process | None = None
     self._interrupted = False
 
+  def resolve_model(self, project_dir: str, model: str) -> str:
+    if model != "default":
+      return model
+    parsed, _ = _query_opencode_catalog(project_dir)
+    default = parsed.get("default_model")
+    return default if isinstance(default, str) and default in parsed.get("models", ()) else model
+
+  def effort_options(self, project_dir: str, model: str) -> EffortOptions:
+    parsed, _ = _query_opencode_catalog(project_dir)
+    model = parsed.get("default_model", "") if model in ("", "default") else model
+    efforts = parsed.get("efforts")
+    levels = efforts.get(model) if isinstance(efforts, dict) else None
+    if not isinstance(levels, list):
+      return EffortOptions()
+    return EffortOptions(tuple(level for level in levels if isinstance(level, str) and level))
+
   def set_effort(self, effort: str) -> None:
-    # OpenCode prefix tops out at "high"; clamp Claude's "max" down.
-    if effort == "max":
-      effort = "high"
-    self._effort = effort if effort in ("", "low", "medium", "high") else ""
+    self._effort = effort
 
   def set_endpoint(self, endpoint: EndpointConfig) -> None:
     self._endpoint = endpoint
@@ -165,7 +163,7 @@ class OpenCodeCodingAgent(CodingAgent):
     assert proc.stderr is not None
 
     stderr_task = asyncio.create_task(self._log_stderr(proc.stderr))
-    proc.stdin.write(self._prepare_prompt(prompt).encode())
+    proc.stdin.write(prompt.encode())
     await proc.stdin.drain()
     proc.stdin.close()
 
@@ -348,14 +346,6 @@ class OpenCodeCodingAgent(CodingAgent):
   async def stop(self) -> None:
     await self.interrupt()
 
-  def _prepare_prompt(self, prompt: str) -> str:
-    parts: list[str] = []
-    keyword = _EFFORT_PREFIX.get(self._effort, "")
-    if keyword:
-      parts.append(keyword)
-    parts.append(prompt)
-    return "\n\n".join(part for part in parts if part)
-
   def _sidecar_model(self) -> tuple[str, tuple[str, str, str] | None]:
     """Translate the selected model into an OpenCode ``provider/model`` slug.
 
@@ -402,6 +392,8 @@ class OpenCodeCodingAgent(CodingAgent):
     model_arg, _ = self._sidecar_model()
     if model_arg:
       args.extend(["--model", model_arg])
+    if self._effort:
+      args.extend(["--variant", self._effort])
     if self._session_id:
       args.extend(["--resume", self._session_id])
     return args
@@ -561,18 +553,10 @@ class OpenCodeCodingAgent(CodingAgent):
     return ""
 
 
-def query_opencode_model_catalog_data(project_dir: str) -> tuple[tuple[str, ...], str]:
-  """Query configured OpenCode models via the SDK sidecar.
-
-  Returns (models, note). On failure we fall back to an empty model set with
-  a note explaining how to inspect the live config manually.
-  """
-  base_note = (
-    "Dynamic models come from the local OpenCode config. Use full "
-    "`provider/model` names."
-  )
+def _query_opencode_catalog(project_dir: str) -> tuple[dict, str]:
+  base_note = "Dynamic models come from the local OpenCode config."
   if not project_dir:
-    return (), base_note
+    return {}, base_note
   node = shutil.which("node")
   opencode = shutil.which("opencode")
   if not node or not opencode or not _LIST_MODELS_SCRIPT.is_file():
@@ -580,7 +564,7 @@ def query_opencode_model_catalog_data(project_dir: str) -> tuple[tuple[str, ...]
       f"{base_note} Live query unavailable here; run `opencode models` on the "
       "host to inspect configured values."
     )
-    return (), note
+    return {}, note
 
   try:
     result = subprocess.run(
@@ -595,7 +579,7 @@ def query_opencode_model_catalog_data(project_dir: str) -> tuple[tuple[str, ...]
       f"{base_note} Live query failed ({exc}); run `opencode models` on the "
       "host to inspect configured values."
     )
-    return (), note
+    return {}, note
 
   try:
     parsed = json.loads(result.stdout)
@@ -604,18 +588,20 @@ def query_opencode_model_catalog_data(project_dir: str) -> tuple[tuple[str, ...]
       f"{base_note} Live query returned malformed output; run `opencode models` "
       "on the host to inspect configured values."
     )
-    return (), note
+    return {}, note
   if not isinstance(parsed, dict):
-    return (), base_note
+    return {}, base_note
 
+  return parsed, base_note
+
+
+def query_opencode_model_catalog_data(project_dir: str) -> tuple[tuple[str, ...], str]:
+  parsed, note = _query_opencode_catalog(project_dir)
   raw_models = parsed.get("models")
-  models: list[str] = []
-  if isinstance(raw_models, list):
-    for model in raw_models:
-      if isinstance(model, str) and model:
-        models.append(model)
+  models = [
+    model for model in raw_models if isinstance(model, str) and model
+  ] if isinstance(raw_models, list) else []
   default_model = parsed.get("default_model")
-  note = base_note
   if isinstance(default_model, str) and default_model:
     note += f" Config default: `{default_model}`."
   return tuple(sorted(dict.fromkeys(models))), note
