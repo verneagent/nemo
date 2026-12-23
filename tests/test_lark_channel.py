@@ -1274,7 +1274,7 @@ from nemo.cards import (
   build_turn_card,
 )
 from nemo.channel import CardRef, PendingQuestion
-from nemo.lark.cardkit import CardKitDegradedError
+from nemo.lark.cardkit import CardEntity, CardKitDegradedError
 
 
 def _entity_channel(*, chat_mode: str = "group") -> LarkChannel:
@@ -1713,6 +1713,77 @@ def test_update_turn_card_puts_the_whole_card_on_a_structural_change():
   entity.update_whole.assert_called_once_with(incoming)
   entity.patch_element.assert_not_called()
   entity.add_elements.assert_not_called()
+
+
+def _done_card_with_media():
+  return build_turn_card("done", body=(
+    "完整正文\n\n![截图](img_v3_invalid)\n\n"
+    "```fold 数据\n```chart\n"
+    '{"type":"bar","data":{"values":[{"d":"Mon","n":3}]},'
+    '"xField":"d","yField":"n"}\n```\n```'))
+
+
+@pytest.mark.parametrize("code", [200550, 200570])
+def test_rejected_media_retries_with_text_on_the_same_entity(code):
+  ch = _entity_channel()
+  ref = CardRef(message_id="om_e1", card_id="card_1")
+  entity = CardEntity(TOKEN, ref.card_id)
+  ch._register_cardkit_entity(ref.message_id, entity, _work_card())
+  card = _done_card_with_media()
+  rejection = lark_api._cardkit_error(code, "invalid chart or image")
+  with mock.patch.object(lark_api, "cardkit_update_card",
+                         side_effect=[rejection, None]) as put, \
+       mock.patch.object(ch, "_cardkit_recover") as replace:
+    result = asyncio.run(ch.update_turn_card(ref, card, force=True))
+
+  assert result == ref
+  assert not entity.degraded
+  replace.assert_not_called()
+  first, second = put.call_args_list
+  assert first.args[2] == card
+  assert second.kwargs["sequence"] == first.kwargs["sequence"] + 1
+  assert second.kwargs["uuid"] != first.kwargs["uuid"]
+  rendered = second.args[2]
+  assert ch._cardkit_entities[ref.message_id] == (entity, rendered)
+  elements = rendered["body"]["elements"]
+  assert elements[0]["content"] == "完整正文\n\n截图（图片未嵌入）"
+  assert elements[1]["tag"] == "collapsible_panel"
+  chart_text = elements[1]["elements"][0]["content"]
+  assert json.loads(chart_text.splitlines()[1])["data"]["values"] == [
+    {"d": "Mon", "n": 3}]
+
+
+def test_control_without_media_fallback_the_done_card_is_rejected():
+  ch = _entity_channel()
+  ref = CardRef(message_id="om_e1", card_id="card_1")
+  entity = CardEntity(TOKEN, ref.card_id)
+  ch._register_cardkit_entity(ref.message_id, entity, _work_card())
+  card = _done_card_with_media()
+  rejection = lark_api._cardkit_error(200550, "chart spec is invalid")
+  with mock.patch.object(lark_api, "cardkit_update_card",
+                         side_effect=rejection) as put, \
+       mock.patch("nemo.lark_channel.card_with_media_as_text", return_value=card), \
+       pytest.raises(lark_api.CardKitContentError):
+    asyncio.run(ch.update_turn_card(ref, card, force=True))
+
+  put.assert_called_once()
+
+
+def test_a_rejected_entity_create_sends_one_card_with_a_matching_snapshot():
+  ch = _entity_channel()
+  entity = CardEntity(TOKEN, "card_1")
+  rejection = lark_api._cardkit_error(200570, "invalid image key")
+  card = _done_card_with_media()
+  p1, p2, p3 = _card_patches()
+  with p1, p2, p3 as send, \
+       mock.patch.object(CardEntity, "create", side_effect=[rejection, entity]) as create:
+    ref = asyncio.run(ch.send_turn_card(ch.chat_id, card))
+
+  send.assert_called_once()
+  assert create.call_args_list[0].args[1] == card
+  rendered = create.call_args_list[1].args[1]
+  assert rendered != card
+  assert ch._cardkit_entities[ref.message_id] == (entity, rendered)
 
 
 def test_update_turn_card_unknown_entity_replaces_instead_of_patching():

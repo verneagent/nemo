@@ -21,10 +21,9 @@ invariants it enforces:
   undo).
 - **Non-degrading classifications pass through untouched**: an expired
   token (99991663/99991668), "streaming not enabled" (300309) and the
-  per-card frequency limit (230020) are op-level conditions, not entity
-  damage — they are re-raised as their typed errors so the channel can
-  refresh-and-retry, back off, or skip the animation without replacing a
-  healthy card.
+  per-card frequency limit (230020) or a content rejection are op-level
+  conditions, not entity damage. The channel can handle them without
+  replacing a healthy card.
 - **Edge errors pass through untouched**: ``HTTPErrorWithBody`` (the
   edge/WAF-403 vs genuine-Lark-403 distinction) is re-raised as-is, so
   the channel's existing edge-403 rules stay the single decision point.
@@ -185,13 +184,9 @@ class CardEntity:
         # must never replace the card). Never retried here, never wrapped.
         raise
       except (api.CardKitAuthError, api.CardKitStreamingOffError,
-              api.CardKitRateLimitError):
-        # Non-degrading by classification: an expired token (auth is checked
-        # before the write), "streaming not enabled" (an op-level
-        # precondition) and the per-card frequency limit (230020) all say
-        # NOTHING about the entity's validity. The caller refreshes/retries,
-        # backs off, or gives up on the animation; replacing a healthy card
-        # for any of them would be a needless duplicate message.
+              api.CardKitRateLimitError, api.CardKitContentError):
+        # The operation was rejected before applying. The entity remains
+        # writable, including after a malformed chart or image key.
         raise
       except api.CardKitUuidConflictError:
         # 200770: an operation with this uuid already applied. On a retry

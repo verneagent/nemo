@@ -815,6 +815,10 @@ class CardKitRateLimitError(CardKitError):
   """
 
 
+class CardKitContentError(CardKitError):
+  """200550 / 200570 — CardKit rejected the content of this write."""
+
+
 def _cardkit_error(code: object, msg: str) -> CardKitError:
   if code in (99991663, 99991668):
     return CardKitAuthError(99991663, msg)
@@ -832,6 +836,8 @@ def _cardkit_error(code: object, msg: str) -> CardKitError:
     return CardKitRateLimitError(230020, msg)
   if code == 300308:
     return CardKitServerError(300308, msg)
+  if isinstance(code, int) and code in (200550, 200570):
+    return CardKitContentError(code, msg)
   return CardKitError(code if isinstance(code, int) else -1, msg)
 
 

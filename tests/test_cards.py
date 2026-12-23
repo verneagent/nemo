@@ -1680,6 +1680,42 @@ def test_chart_fence_becomes_a_native_chart_element():
   assert "```chart" not in body
 
 
+_CHART_WITH_COLOR = _CHART_MD.replace('"type":"bar",',
+                                      '"type":"bar","color":"#E65A50",')
+_LOCAL_IMAGE = "![鼻梁截图](/tmp/eye-v/nose-review.png)"
+
+
+def test_a_chart_color_string_becomes_a_palette():
+  card = build_turn_card("done", body=_CHART_WITH_COLOR)
+  assert _chart_elements(card)[0]["chart_spec"]["color"] == ["#E65A50"]
+
+
+def test_control_without_color_normalization_the_card_sends_a_string():
+  with mock.patch("nemo.cards._normalize_chart_color", side_effect=lambda spec: spec):
+    card = build_turn_card("done", body=_CHART_WITH_COLOR)
+  assert _chart_elements(card)[0]["chart_spec"]["color"] == "#E65A50"
+
+
+def test_local_image_is_a_caption_in_live_and_done_cards():
+  body = f"鼻梁检查\n\n{_LOCAL_IMAGE}\n\n保留这段正文。"
+  expected = "鼻梁检查\n\n鼻梁截图（图片未嵌入）\n\n保留这段正文。"
+  assert entity_answer_content(body, elapsed=3).endswith(expected)
+  done = build_turn_card("done", body=body, steps=[ThinkingStep("thinking", body)])
+  assert done["body"]["elements"][0]["content"] == expected
+  assert _LOCAL_IMAGE not in json.dumps(done, ensure_ascii=False)
+
+
+def test_markdown_image_normalization_preserves_keys_and_code_examples():
+  body = f"![上传图](img_v3_valid)\n\n`{_LOCAL_IMAGE}`\n\n```md\n{_LOCAL_IMAGE}\n```"
+  assert rich_elements(body) == [{"tag": "markdown", "content": body}]
+
+
+def test_control_without_image_normalization_feishu_receives_the_local_path():
+  with mock.patch("nemo.cards._normalize_markdown_images", return_value=_LOCAL_IMAGE):
+    assert _LOCAL_IMAGE in entity_answer_content(_LOCAL_IMAGE)
+    assert rich_elements(_LOCAL_IMAGE)[0]["content"] == _LOCAL_IMAGE
+
+
 def test_horizontal_bar_fields_are_corrected_when_reversed():
   """Horizontal bars need xField=value / yField=category.
 

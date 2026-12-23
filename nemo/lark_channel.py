@@ -20,6 +20,7 @@ from .cards import (
   STATUS_ELEMENT_ID,
   TIMELINE_ELEMENT_ID,
   build_stale_card,
+  card_with_media_as_text,
   entity_answer_content,
 )
 from .channel import CardRef, Channel, IncomingMessage
@@ -135,6 +136,17 @@ def _entity_answer_text(card: JsonObject) -> str | None:
     content = el.get("content")
     return content if isinstance(content, str) else None
   return None
+
+
+def _cardkit_media_fallback(
+  card: JsonObject, error: lark_api.CardKitContentError,
+) -> JsonObject:
+  fallback = card_with_media_as_text(card)
+  if fallback == card:
+    raise error
+  log.warning("CardKit rejected card content (%s); retrying with chart data "
+              "and image captions as text", error)
+  return fallback
 
 
 def _is_transient_cardkit_failure(err: BaseException) -> bool:
@@ -842,7 +854,7 @@ class LarkChannel(Channel):
 
   async def _send_entity_card(
     self, card: JsonObject, *, anchor: str, chat_id: str,
-  ) -> tuple[CardEntity, str, str]:
+  ) -> tuple[CardEntity, str, str, JsonObject]:
     """Create and send one card entity. Raises when it cannot be sent.
 
     There is no fallback card kind: a create/send failure surfaces to the
@@ -852,8 +864,8 @@ class LarkChannel(Channel):
     the one card write no later event can make up for, and the block is by
     nature temporary. The ladder is the same one the PATCH path uses.
 
-    A business rejection (Lark answered code != 0) is definitive and never
-    retried: the same request cannot start succeeding.
+    On a content rejection, try a render with chart data and captions as
+    text. Return the render actually accepted for the entity's snapshot.
     """
     # Create the entity ONCE per attempt. An unreferenced entity is
     # invisible (nothing is sent to the chat), so re-sending with the SAME
@@ -872,7 +884,11 @@ class LarkChannel(Channel):
         await asyncio.sleep(delay)
       if entity is None:
         try:
-          entity = self._retry_on_auth_error(CardEntity.create, card)
+          try:
+            entity = self._retry_on_auth_error(CardEntity.create, card)
+          except lark_api.CardKitContentError as e:
+            card = _cardkit_media_fallback(card, e)
+            entity = self._retry_on_auth_error(CardEntity.create, card)
         except Exception as e:
           if not _is_transient_cardkit_failure(e):
             raise
@@ -887,7 +903,7 @@ class LarkChannel(Channel):
         else:
           message_id, thread_id = self._retry_on_auth_error(
             lark_api.cardkit_send_entity, chat_id, entity.card_id), ""
-        return entity, message_id, thread_id
+        return entity, message_id, thread_id, card
       except Exception as e:
         if not _is_transient_cardkit_failure(e):
           raise
@@ -910,7 +926,7 @@ class LarkChannel(Channel):
     kind.
     """
     anchor = self._turn_card_anchor(chat_id)
-    entity, message_id, _ = await self._send_entity_card(
+    entity, message_id, _, card = await self._send_entity_card(
       card, anchor=anchor, chat_id=chat_id)
     self._register_cardkit_entity(message_id, entity, card)
     log.info("turn card sent via CardKit entity (message=%s card=%s)",
@@ -930,7 +946,7 @@ class LarkChannel(Channel):
     ``update_turn_card`` exactly like the main card. Raises on failure;
     there is no legacy threaded fallback.
     """
-    entity, message_id, thread_id = await self._send_entity_card(
+    entity, message_id, thread_id, card = await self._send_entity_card(
       card, anchor=anchor_message_id, chat_id=self.chat_id)
     self._register_cardkit_entity(message_id, entity, card)
     log.info(
@@ -1028,7 +1044,14 @@ class LarkChannel(Channel):
       if plan["kind"] == "none":
         return ref
       try:
-        err = await self._cardkit_apply(entity, plan)
+        try:
+          err = await self._cardkit_apply(entity, plan)
+        except lark_api.CardKitContentError as e:
+          card = _cardkit_media_fallback(card, e)
+          # An earlier op in a multi-op plan may already have applied.
+          # Replace the render in place so no append or PATCH is replayed.
+          err = await self._cardkit_apply(
+            entity, {"kind": "whole", "card": card})
       except CardKitDegradedError as e:
         # The entity's CardKit state is known-bad (sequence conflict,
         # expiry, absence, unclassified business error). Replace the card —
@@ -1538,7 +1561,7 @@ class LarkChannel(Channel):
     # plain card falls back to the chat's own threading rule.
     anchor = anchor or self._turn_card_anchor(self.chat_id)
     try:
-      entity, message_id, _ = await self._send_entity_card(
+      entity, message_id, _, card = await self._send_entity_card(
         card, anchor=anchor, chat_id=self.chat_id)
     except Exception as e:
       # The old message is NOT retired here: a "final result below" pointer

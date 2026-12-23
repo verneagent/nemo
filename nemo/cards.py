@@ -127,7 +127,8 @@ CARD_RENDERING_HINT = (
   "and renders as NOTHING. Omit both for a SOLID pie; slices need short "
   "names since labels sit outside. A horizontal bar adds "
   '"direction":"horizontal". A chart title is "title":{"text":"…"} — an '
-  "object; a bare string title fails the chart. Optional wrapper "
+  'object; a bare string title fails the chart. Use a palette array such as '
+  '"color":["#E65A50"] or omit color. Optional wrapper '
   '{"chart_spec":{...},"aspect_ratio":"4:3"}. At most 5 charts per reply.\n'
   "Two more fences render as containers:\n"
   "```panel blue\n"
@@ -148,6 +149,9 @@ CARD_RENDERING_HINT = (
   "inline tag) in backticks or a code block: inside code Lark prints the "
   "tag as literal text instead of styling it — the tag must sit bare in "
   "prose. Never let a font tag span a blank line.\n"
+  "Inline Markdown images require an uploaded Feishu image key. To show a "
+  "local image, send it with the available image tool and describe it in the "
+  "reply. Keep local paths out of Markdown image syntax.\n"
   "Markdown tables need the | --- | separator row after the header; one "
   "markdown block renders at most 4 tables (we split the rest "
   "automatically)."
@@ -344,6 +348,7 @@ def _sanitize_markdown_keep_newlines(text: str) -> str:
 
 def _sanitize_markdown(text: str) -> str:
   """Same as above but collapses newlines (for inline truncated rendering)."""
+  text = _normalize_markdown_images(text)
   return " ".join(_sanitize_markdown_keep_newlines(text).split("\n"))
 
 
@@ -679,6 +684,32 @@ def _outside_fences(text: str) -> list[tuple[bool, str]]:
   return [(kind, "\n".join(lines)) for kind, lines in segments]
 
 
+_MARKDOWN_IMAGE_RE = re.compile(
+  rf"{_INLINE_CODE_SPAN_RE.pattern}|"
+  r"(?<!\\)!\[(?P<alt>[^\]\n]*)\]"
+  r"\((?P<target><[^>\n]*>|(?:[^()\n]|\([^()\n]*\))*)\)")
+_LARK_IMAGE_KEY_RE = re.compile(r"img_[A-Za-z0-9_-]+")
+
+
+def _normalize_markdown_images(text: str, *, as_text: bool = False) -> str:
+  """Keep uploaded image keys; show other image references as captions."""
+  if "![" not in text:
+    return text
+
+  def _caption(match: re.Match[str]) -> str:
+    target = match["target"]
+    if target is None:  # inline code example
+      return match[0]
+    if not as_text and _LARK_IMAGE_KEY_RE.fullmatch(target.strip()):
+      return match[0]
+    alt = match["alt"].strip()
+    return f"{alt}（图片未嵌入）" if alt else "（图片未嵌入）"
+
+  return "\n".join(
+    chunk if inside else _MARKDOWN_IMAGE_RE.sub(_caption, chunk)
+    for inside, chunk in _outside_fences(text))
+
+
 def _panel_colour_from_tag(info: str) -> str:
   """The tint named anywhere in a tag's attributes, '' if none.
 
@@ -978,6 +1009,19 @@ def _normalize_chart_title(spec: JsonObject) -> JsonObject:
   return fixed
 
 
+def _normalize_chart_color(spec: JsonObject) -> JsonObject:
+  """A single color is a one-entry palette in a CardKit chart spec."""
+  color = spec.get("color")
+  if not isinstance(color, str):
+    return spec
+  fixed = dict(spec)
+  if color.strip():
+    fixed["color"] = [color.strip()]
+  else:
+    del fixed["color"]
+  return fixed
+
+
 # VChart's default outer radius behaves like ~0.6 of an explicit 1.0 (a pie
 # with no outerRadius measured 197px across where outerRadius:1.0 measured
 # 329px, identically on VChart 1.6.9 / 1.8.3 / 1.10.1 / 1.12.3 — the
@@ -1097,7 +1141,7 @@ def _chart_element(payload: str) -> JsonObject | None:
   spec = _normalize_pie_radii(
     _normalize_chart_title(
       _normalize_chart_fields(_normalize_bar_axes(spec))))
-  element["chart_spec"] = spec
+  element["chart_spec"] = _normalize_chart_color(spec)
   return element
 
 
@@ -1243,7 +1287,7 @@ def _container_children(payload: str, depth: int) -> list[JsonObject]:
   """Render a container's body; nested containers stop at the depth cap."""
   if depth >= _MAX_RICH_DEPTH:
     content = _balance_font_tags(
-      _normalize_inline_html(payload)).strip("\n")
+      _normalize_inline_html(_normalize_markdown_images(payload))).strip("\n")
     return [{"tag": "markdown", "content": content}] if content.strip() else []
   return rich_elements(payload, depth=depth + 1)
 
@@ -1346,7 +1390,7 @@ def rich_elements(text: str, *, depth: int = 0) -> list[JsonObject]:
   for kind, info, payload in _split_rich_fences(
       _normalize_html_containers(text)):
     if kind == "markdown":
-      payload = _normalize_inline_html(payload)
+      payload = _normalize_inline_html(_normalize_markdown_images(payload))
       foreign = _foreign_html_tags(payload)
       if foreign:
         logger.warning(
@@ -1383,6 +1427,26 @@ def rich_elements(text: str, *, depth: int = 0) -> list[JsonObject]:
       elements.append(element)
       charts += 1
   return elements
+
+
+def card_with_media_as_text(card: JsonObject) -> JsonObject:
+  """Render a rejected turn card with chart data and image captions inline."""
+  def _rewrite(node: JsonValue) -> JsonValue:
+    if isinstance(node, list):
+      return [_rewrite(item) for item in node]
+    if not isinstance(node, dict):
+      return node
+    tag = node.get("tag")
+    spec = node.get("chart_spec")
+    if tag == "chart" and isinstance(spec, dict):
+      data = json.dumps(spec, ensure_ascii=False, separators=(",", ":"))
+      return {"tag": "markdown", "content": f"```json\n{data}\n```"}
+    content = node.get("content")
+    if tag in ("markdown", "lark_md") and isinstance(content, str):
+      return {**node, "content": _normalize_markdown_images(content, as_text=True)}
+    return {key: _rewrite(value) for key, value in node.items()}
+
+  return {**card, "body": _rewrite(card.get("body", {}))}
 
 
 def _tool_type_and_detail(summary: str) -> tuple[str, str]:
@@ -2104,9 +2168,9 @@ def entity_answer_content(answer: str = "", *, elapsed: int = 0) -> str:
   All-empty returns ``" "`` — Lark rejects an empty markdown element.
   """
   # The live reveal writes the model's text straight into a markdown
-  # element, so it gets the same inline-tag downgrade the final card does —
-  # otherwise the answer shows a raw <text_tag> until Done replaces it.
-  answer = _normalize_inline_html(answer) if answer else answer
+  # element, so apply the same inline formatting as the final card.
+  if answer:
+    answer = _normalize_inline_html(_normalize_markdown_images(answer))
   if elapsed <= 0:
     return (" " + answer) if answer else " "
   time_prefix = f"<font color='grey'>⏱ {_elapsed_text(elapsed)}</font>"
