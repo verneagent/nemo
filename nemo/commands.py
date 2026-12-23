@@ -57,6 +57,14 @@ def _sidecar_dependency_version(package_json: Path, dependency: str) -> str:
 
 def format_version_report() -> str:
   """Return local Nemo/agent runtime versions without touching any LLM."""
+  from .claude_agent import resolve_claude_cli
+
+  claude_cli = resolve_claude_cli()
+  if claude_cli.path:
+    claude_version = ".".join(map(str, claude_cli.version))
+    claude_runtime = f"`{claude_version}` ({claude_cli.source}, `{claude_cli.path}`)"
+  else:
+    claude_runtime = claude_cli.source
   root = Path(__file__).resolve().parent
   codex_package = root / "codex_sidecar" / "package.json"
   opencode_package = root / "opencode_sidecar" / "package.json"
@@ -68,8 +76,9 @@ def format_version_report() -> str:
   return (
     "**Versions**\n\n"
     f"- Nemo: `{nemo_info.version}` ({nemo_info.source}{path_note}{metadata_note})\n"
-    f"- Claude: CLI `{_cli_version('claude')}`, SDK "
+    f"- Claude: SDK-selected CLI {claude_runtime}, SDK "
     f"`{_package_version('claude-agent-sdk')}`\n"
+    f"- Claude CLI mode: PATH `{_cli_version('claude')}`\n"
     f"- Codex: CLI `{_cli_version('codex')}`, sidecar SDK "
     f"`{_sidecar_dependency_version(codex_package, '@openai/codex-sdk')}`\n"
     f"- OpenCode: CLI `{_cli_version('opencode')}`, sidecar SDK "
@@ -545,7 +554,7 @@ def try_dispatch(
 
   # /version
   if t == "/version":
-    return True, format_version_report()
+    return True, "__version__"
 
   # /pid
   if t == "/pid":
@@ -608,10 +617,10 @@ def try_dispatch(
       ("/cost", "Session API cost"),
       ("/usage", "Plan usage limits"),
       ("/tokens", "Last known context token snapshot"),
-      ("/version", "Nemo and coding-agent runtime versions"),
+      ("/version", "Nemo and coding-agent versions, including Codex sidecar health"),
       ("/pid", "Current Nemo process ID"),
       ("/restart", "Restart this Nemo daemon"),
-      ("/upgrade check", "Check whether a newer Nemo is available"),
+      ("/upgrade check", "Check for a newer Nemo release and Codex sidecar drift"),
       ("/upgrade", "Run `pipx upgrade captain-nemo`, then restart"),
       ("/mention", "Toggle @mention requirement"),
       ("/name <name>", "Rename this group"),

@@ -84,6 +84,13 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
   sdk_session_id TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (chat_id, agent, endpoint_key)
 );
+CREATE TABLE IF NOT EXISTS codex_upgrade_notices (
+  chat_id TEXT NOT NULL,
+  version_pair TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  remind_at REAL NOT NULL DEFAULT 0,
+  PRIMARY KEY (chat_id, version_pair)
+);
 CREATE TABLE IF NOT EXISTS armed_monitors (
   task_id TEXT PRIMARY KEY,
   chat_id TEXT NOT NULL DEFAULT '',
@@ -341,6 +348,25 @@ class Database:
     self._conn.execute(
       "UPDATE sessions SET autoesc = ? WHERE chat_id = ?",
       (int(enabled), chat_id),
+    )
+    self._conn.commit()
+
+  def codex_upgrade_notice(
+    self, chat_id: str, version_pair: str,
+  ) -> tuple[str, float] | None:
+    row = self._conn.execute(
+      "SELECT message_id, remind_at FROM codex_upgrade_notices "
+      "WHERE chat_id = ? AND version_pair = ?", (chat_id, version_pair),
+    ).fetchone()
+    return (row["message_id"], row["remind_at"]) if row else None
+
+  def save_codex_upgrade_notice(
+    self, chat_id: str, version_pair: str, message_id: str, remind_at: float = 0,
+  ) -> None:
+    self._conn.execute(
+      "INSERT OR REPLACE INTO codex_upgrade_notices "
+      "(chat_id, version_pair, message_id, remind_at) VALUES (?, ?, ?, ?)",
+      (chat_id, version_pair, message_id, remind_at),
     )
     self._conn.commit()
 

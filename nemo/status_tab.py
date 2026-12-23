@@ -40,7 +40,7 @@ def _find_tab_by_marker(tabs: list[JsonObject], marker: str) -> JsonObject | Non
 
 
 def update_status(token: str, chat_id: str, model: str,
-                  status: str = "idle", agent: str = "") -> None:
+                  status: str = "idle", agent: str = "", badge: str = "") -> None:
   """Create or update both tabs. status: idle, working, stopped.
 
   ``agent`` is rendered next to the status emoji so the user can see
@@ -51,6 +51,8 @@ def update_status(token: str, chat_id: str, model: str,
 
   emoji = _STATUS_EMOJI.get(status, "🟢")
   status_label = f"{emoji} {agent}" if agent else emoji
+  if badge:
+    status_label += f" {badge}"
   try:
     tabs = lark_api.list_chat_tabs(token, chat_id)
 

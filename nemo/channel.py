@@ -152,6 +152,9 @@ class Channel(ABC):
     """Re-queue a message so it can be consumed again."""
     ...
 
+  async def set_codex_upgrade_badge(self, badge: str) -> None:
+    """Refresh the runtime upgrade indicator, if the channel has one."""
+
   @abstractmethod
   async def send_card(self, chat_id: str, card: JsonObject) -> str:
     """Send an interactive card. Returns message_id."""

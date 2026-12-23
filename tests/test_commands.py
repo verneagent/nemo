@@ -595,9 +595,15 @@ def test_agent_action_code_marked_needs_sdk():
   assert is_inline_safe("__agent__:codex:gpt-5.5") is False
 
 
-def test_version_command_reports_all_agent_runtimes():
+def test_version_command_reports_all_agent_runtimes(monkeypatch):
+  from nemo.claude_agent import ClaudeCliSelection
+  from nemo.commands import format_version_report
   from nemo.version import VersionInfo
 
+  monkeypatch.setattr(
+    "nemo.claude_agent.resolve_claude_cli",
+    lambda: ClaudeCliSelection("/sdk/_bundled/claude", (2, 1, 91), "SDK bundle"),
+  )
   with __import__("unittest").mock.patch(
       "nemo.commands.nemo_version_info",
       return_value=VersionInfo(
@@ -621,15 +627,17 @@ def test_version_command_reports_all_agent_runtimes():
         "@opencode-ai/sdk": "^1.4.7",
       }[dep],
   ):
-    handled, resp = try_dispatch("/version", _ctx())
+    handled, command = try_dispatch("/version", _ctx())
+    resp = format_version_report()
 
   assert handled
-  assert resp is not None
-  assert is_inline_safe(resp)
+  assert command == "__version__"
+  assert is_inline_safe(command)
   assert "Nemo" in resp and "0.4.17" in resp
   assert "source checkout" in resp and "/repo/nemo" in resp
   assert "metadata `0.4.0`" in resp
-  assert "Claude" in resp and "0.1.55" in resp
+  assert "SDK-selected CLI `2.1.91` (SDK bundle, `/sdk/_bundled/claude`)" in resp
+  assert "SDK `0.1.55`" in resp and "Claude CLI mode: PATH `claude cli 1.2.3`" in resp
   assert "Codex" in resp and "0.128.0" in resp
   assert "OpenCode" in resp and "^1.4.7" in resp
 

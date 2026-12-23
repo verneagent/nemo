@@ -1663,6 +1663,16 @@ class LarkChannel(Channel):
     release_group(self.token, self.chat_id)
     remove_pid_file(self.chat_id)
 
+  _current_status: tuple[str, str, str] | None = None
+  _codex_upgrade_badge = ""
+
+  async def set_codex_upgrade_badge(self, badge: str) -> None:
+    if badge == self._codex_upgrade_badge:
+      return
+    self._codex_upgrade_badge = badge
+    if self._current_status and self._current_status[2] == "codex":
+      await self.update_status(*self._current_status)
+
   async def update_status(self, model: str, state: str, agent: str = "") -> None:
     from . import status_tab
     from .agent_factory import model_media_vision
@@ -1672,7 +1682,9 @@ class LarkChannel(Channel):
     vision = model_media_vision(agent, model)
     self._model_sees_images = vision.image
     self._model_sees_video = vision.video
-    status_tab.update_status(self.token, self.chat_id, model, state, agent)
+    self._current_status = (model, state, agent)
+    badge = self._codex_upgrade_badge if agent == "codex" and state != "stopped" else ""
+    status_tab.update_status(self.token, self.chat_id, model, state, agent, badge)
 
   async def send_heartbeat(self, model: str) -> None:
     relay_url, _ = load_relay_config()

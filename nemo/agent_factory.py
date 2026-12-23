@@ -152,11 +152,11 @@ def _codex_model_sort_key(item: object, index: int) -> tuple[int, int]:
   return (1_000_000, index)
 
 
-def query_codex_model_catalog() -> ModelCatalog:
+def query_codex_model_catalog(executable: str = "codex") -> ModelCatalog:
   """Read Codex's live model catalog via `codex debug models`."""
   try:
     result = subprocess.run(
-      ["codex", "debug", "models"],
+      [executable, "debug", "models"],
       capture_output=True,
       text=True,
       timeout=10,

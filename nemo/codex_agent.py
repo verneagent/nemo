@@ -456,6 +456,9 @@ class CodexCodingAgent(CodingAgent):
           recovered = _codex_recovery_message(stderr_text)
           failure = recovered if recovered != stderr_text else stderr_text
       if failure is not None:
+        from .codex_upgrade import failure_hint
+
+        failure = failure_hint(failure, "\n".join(stderr_tail))
         raise _CodexTurnFailure(
           failure,
           retryable=_is_codex_backend_failure(failure),
@@ -751,7 +754,8 @@ class CodexCodingAgent(CodingAgent):
     installed = self._installed_sdk_version()
     return installed != expected
 
-  def _declared_sdk_version(self) -> str:
+  @staticmethod
+  def _declared_sdk_version() -> str:
     try:
       data = json.loads(_SIDE_CAR_PACKAGE.read_text())
     except (OSError, json.JSONDecodeError) as exc:
@@ -762,7 +766,8 @@ class CodexCodingAgent(CodingAgent):
     # Accept "0.128.0", "^0.128.0", "~0.128.0" — strip semver prefix.
     return str(raw).lstrip("^~>=< ").strip() if isinstance(raw, str) else ""
 
-  def _installed_sdk_version(self) -> str:
+  @staticmethod
+  def _installed_sdk_version() -> str:
     pkg = _SIDE_CAR_NODE_MODULES / "@openai" / "codex-sdk" / "package.json"
     try:
       data = json.loads(pkg.read_text())

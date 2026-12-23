@@ -1312,7 +1312,7 @@ def _fake_cli(path, version: str):
   return str(path)
 
 
-def test_resolve_cli_path_prefers_newer_system_cli(tmp_path, monkeypatch):
+def testresolve_claude_cli_prefers_newer_system_cli(tmp_path, monkeypatch):
   """The SDK returns its bundled CLI before ever consulting PATH, so a stale
   bundle wins even when a newer `claude` is installed — and a CLI older than
   the running model mis-names it (self-reported "Opus 4.5" on claude-opus-5,
@@ -1327,17 +1327,17 @@ def test_resolve_cli_path_prefers_newer_system_cli(tmp_path, monkeypatch):
   monkeypatch.setattr(ca.shutil, "which", lambda name: newer)
   monkeypatch.setattr(ca.Path, "home", staticmethod(lambda: tmp_path / "home"))
 
-  ca._resolve_cli_path.cache_clear()
+  ca.resolve_claude_cli.cache_clear()
   try:
-    assert ca._resolve_cli_path() == newer
+    assert ca.resolve_claude_cli() == ca.ClaudeCliSelection(newer, (2, 1, 220), "PATH")
   finally:
-    ca._resolve_cli_path.cache_clear()
+    ca.resolve_claude_cli.cache_clear()
 
   assert ca._cli_version(bundled) == (2, 1, 81)
   assert ca._cli_version(newer) == (2, 1, 220)
 
 
-def test_resolve_cli_path_keeps_bundled_when_it_is_newest(tmp_path, monkeypatch):
+def testresolve_claude_cli_keeps_bundled_when_it_is_newest(tmp_path, monkeypatch):
   """Don't downgrade: a stale system install must not beat a newer bundle."""
   import nemo.claude_agent as ca
 
@@ -1350,11 +1350,44 @@ def test_resolve_cli_path_keeps_bundled_when_it_is_newest(tmp_path, monkeypatch)
     ca.shutil, "which", lambda name: str(tmp_path / "bin" / "claude"))
   monkeypatch.setattr(ca.Path, "home", staticmethod(lambda: tmp_path / "home"))
 
-  ca._resolve_cli_path.cache_clear()
+  ca.resolve_claude_cli.cache_clear()
   try:
-    assert ca._resolve_cli_path() == bundled
+    assert ca.resolve_claude_cli() == ca.ClaudeCliSelection(bundled, (2, 1, 220), "SDK bundle")
   finally:
-    ca._resolve_cli_path.cache_clear()
+    ca.resolve_claude_cli.cache_clear()
+
+
+def test_claude_startup_version_failure_uses_stderr_without_replacing_other_errors():
+  import nemo.claude_agent as ca
+
+  agent = ca.ClaudeCodingAgent.__new__(ca.ClaudeCodingAgent)
+  agent._options = object()
+  generic = RuntimeError("Command failed with exit code 1")
+
+  async def failing_connect(_):
+    agent._record_stderr("sdk-stderr", "This operation requires a newer version of Claude Code.")
+    raise generic
+
+  agent._sdk = mock.Mock(create_client=failing_connect)
+  with pytest.raises(ca._ClaudeVersionError, match="Update your local Claude Code") as caught:
+    asyncio.run(agent._connect_with_version_hint())
+  assert caught.value.__cause__ is generic
+  assert not ca._is_resume_unrecoverable(caught.value)
+
+  agent._sdk.create_client = mock.AsyncMock(side_effect=RuntimeError("could not authenticate"))
+  with pytest.raises(RuntimeError, match="could not authenticate") as caught:
+    asyncio.run(agent._connect_with_version_hint())
+  assert type(caught.value) is RuntimeError
+
+
+def test_claude_version_failure_finds_sdk_requirement_in_exception_chain():
+  import nemo.claude_agent as ca
+
+  agent = ca.ClaudeCodingAgent.__new__(ca.ClaudeCodingAgent)
+  failure = RuntimeError("initialization failed")
+  failure.__cause__ = RuntimeError("This feature requires Claude Agent SDK 0.1.60 or later.")
+  with pytest.raises(ca._ClaudeVersionError, match=r"Nemo release with a newer SDK"):
+    agent._explain_version_error(failure)
 
 
 def test_cli_version_unparseable_is_empty(tmp_path):
@@ -1408,7 +1441,7 @@ def test_build_options_pins_resolved_cli(tmp_path, monkeypatch):
   import nemo.db
 
   pinned = str(tmp_path / "bin" / "claude")
-  monkeypatch.setattr(ca, "_resolve_cli_path", lambda: pinned)
+  monkeypatch.setattr(ca, "resolve_claude_cli", lambda: ca.ClaudeCliSelection(pinned))
   monkeypatch.setattr(nemo.db, "DB_BASE", str(tmp_path / "dbs"))
 
   agent = ClaudeCodingAgent.__new__(ClaudeCodingAgent)
@@ -2049,6 +2082,17 @@ def _host_turn_agent(tmp_path, monkeypatch):
   agent._sdk = mock.MagicMock()
   agent._sdk.run_turn_with_reconnect = fake_rwrc
   return agent
+
+
+def test_host_turn_surfaces_an_explicit_claude_version_failure(tmp_path, monkeypatch):
+  import nemo.claude_agent as ca
+
+  agent = _host_turn_agent(tmp_path, monkeypatch)
+  agent._sdk.run_turn_with_reconnect = mock.AsyncMock(
+    side_effect=RuntimeError("This model requires a newer version of Claude Code."))
+
+  with pytest.raises(ca._ClaudeVersionError, match="Update your local Claude Code"):
+    asyncio.run(agent.run_turn("hi", on_event=lambda _event: None))
 
 
 def test_a_host_turn_discards_rows_the_idle_drainer_never_saw(

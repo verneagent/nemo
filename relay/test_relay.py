@@ -775,6 +775,22 @@ class RelayTestCase(unittest.TestCase):
   #  9. Card actions — response shape
   # =====================================================
 
+  def test_codex_upgrade_button_keeps_the_card_for_the_daemon(self):
+    action = "codex_upgrade:review"
+    result = self._webhook({
+      "header": {"token": "tok1", "event_type": "card.action.trigger"},
+      "event": {
+        "action": {"value": {"action": action, "chat_id": "oc_codex_upgrade"}},
+        "operator": {"open_id": "ou_owner"},
+        "context": {"open_chat_id": "oc_codex_upgrade",
+                    "open_message_id": "om_codex_upgrade"},
+      },
+    })
+    self.assertNotIn("card", result)
+    reply = self._get("/replies/chat:oc_codex_upgrade?since=")["replies"][0]
+    self.assertEqual(reply["text"], action)
+    self.assertEqual(reply["message_id"], "om_codex_upgrade")
+
   def test_card_approve_response(self):
     """Worker: approve → green card, success toast."""
     result = self._webhook({

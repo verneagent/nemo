@@ -108,9 +108,16 @@ def _cli_version(path: str) -> tuple[int, ...]:
   return tuple(int(g) for g in m.groups())
 
 
+@dataclass(frozen=True)
+class ClaudeCliSelection:
+  path: str = ""
+  version: tuple[int, ...] = ()
+  source: str = "SDK auto-discovery"
+
+
 @functools.lru_cache(maxsize=1)
-def _resolve_cli_path() -> str:
-  """Pick the NEWEST available Claude Code CLI, or "" to let the SDK choose.
+def resolve_claude_cli() -> ClaudeCliSelection:
+  """Pick the newest available Claude Code CLI, or let the SDK choose.
 
   claude-agent-sdk's ``_find_cli`` returns its own bundled binary
   unconditionally, before it ever looks at PATH. That bundle only refreshes
@@ -125,7 +132,7 @@ def _resolve_cli_path() -> str:
   """
   import claude_agent_sdk
 
-  candidates: list[str] = []
+  candidates: list[tuple[str, str]] = []
   # A namespace/synthetic module has no __file__ — then there is no bundle to
   # consider and only the installed CLIs are candidates.
   sdk_file = getattr(claude_agent_sdk, "__file__", None)
@@ -133,33 +140,60 @@ def _resolve_cli_path() -> str:
     bundled = Path(sdk_file).parent / "_bundled" / (
       "claude.exe" if sys.platform == "win32" else "claude")
     if bundled.is_file():
-      candidates.append(str(bundled))
+      candidates.append((str(bundled), "SDK bundle"))
   # PATH first, then the locations the SDK itself falls back to — a daemon
   # launched from a non-interactive shell can have ~/.local/bin missing from
   # PATH even though the newest CLI lives there.
   if which := shutil.which("claude"):
-    candidates.append(which)
+    candidates.append((which, "PATH"))
   for p in (Path.home() / ".local/bin/claude", Path.home() / ".claude/local/claude"):
     if p.is_file():
-      candidates.append(str(p))
+      candidates.append((str(p), "local install"))
 
-  best_path = ""
-  best_ver: tuple[int, ...] = ()
+  selected = ClaudeCliSelection()
   seen: set[str] = set()
-  for path in candidates:
+  for path, source in candidates:
     real = os.path.realpath(path)
     if real in seen:
       continue
     seen.add(real)
     ver = _cli_version(path)
-    if ver > best_ver:
-      best_path, best_ver = path, ver
-  if not best_path:
-    return ""
-  log.info(
-    "Claude CLI selected: %s (v%s)",
-    best_path, ".".join(str(n) for n in best_ver))
-  return best_path
+    if ver > selected.version:
+      selected = ClaudeCliSelection(path, ver, source)
+  if selected.path:
+    log.info("Claude CLI selected: %s (v%s, %s)", selected.path,
+             ".".join(map(str, selected.version)), selected.source)
+  return selected
+
+
+_CLI_VERSION_ERROR = re.compile(
+  r"requires? (?:a )?newer version of Claude Code"
+  r"|Claude Code version [^\n]+ (?:is unsupported in the Agent SDK|is too old)"
+  r"|requires? Claude Code(?: version)? v?\d[\d.]* or (?:later|newer|higher)",
+  re.IGNORECASE,
+)
+_SDK_VERSION_ERROR = re.compile(
+  r"requires? (?:a )?newer version of (?:the )?Claude Agent SDK"
+  r"|(?:Claude Agent SDK|claude-agent-sdk)(?: version)? [^\n]+ is too old"
+  r"|requires? (?:the )?(?:Claude Agent SDK|claude-agent-sdk)"
+  r"(?: version)? v?\d[\d.]* or (?:later|newer|higher)",
+  re.IGNORECASE,
+)
+
+
+def _version_recovery(message: str) -> str:
+  if _SDK_VERSION_ERROR.search(message):
+    return ("This operation requires a newer Claude Agent SDK. Run "
+            "`/upgrade check` to check for a Nemo release with a newer SDK.")
+  if _CLI_VERSION_ERROR.search(message):
+    return ("This operation requires a newer Claude Code CLI. Update your "
+            "local Claude Code installation, then restart Nemo. If Nemo uses "
+            "the SDK bundle, run `/upgrade check` for a newer Nemo release.")
+  return ""
+
+
+class _ClaudeVersionError(RuntimeError):
+  """An explicit CLI or SDK version requirement reported by Claude."""
 
 
 # claude-agent-sdk exposes a native `effort` literal on ClaudeAgentOptions.
@@ -723,6 +757,8 @@ def _is_resume_unrecoverable(exc: BaseException) -> bool:
   etc.). When we can't decide, return False — better to surface a
   genuine bug than to silently lose conversation context.
   """
+  if isinstance(exc, _ClaudeVersionError):
+    return False
   cur: BaseException | None = exc
   while cur is not None:
     name = type(cur).__name__
@@ -887,6 +923,33 @@ class ClaudeCodingAgent(CodingAgent):
     self._sdk.start_idle_drain(
       self._idle_sink, task_id_source=self._next_idle_fire_task_id)
 
+  _version_stderr = ""
+
+  def _record_stderr(self, label: str, line: str) -> None:
+    log.info("[%s] %s", label, line.rstrip())
+    if _version_recovery(line):
+      self._version_stderr = line.strip()
+
+  def _explain_version_error(self, exc: Exception) -> None:
+    cause: BaseException | None = exc
+    seen: set[int] = set()
+    while cause is not None and id(cause) not in seen:
+      seen.add(id(cause))
+      for evidence in (str(cause), getattr(cause, "stderr", ""), self._version_stderr):
+        if isinstance(evidence, str) and (hint := _version_recovery(evidence)):
+          detail = f"\n\n{evidence}" if evidence != str(exc) else ""
+          raise _ClaudeVersionError(f"{exc}{detail}\n\n{hint}") from exc
+      cause = cause.__cause__ or cause.__context__
+
+  async def _connect_with_version_hint(self, *, reconnect: bool = False) -> None:
+    self._version_stderr = ""
+    connect = self._sdk.reconnect if reconnect else self._sdk.create_client
+    try:
+      await connect(self._options)
+    except Exception as exc:
+      self._explain_version_error(exc)
+      raise
+
   async def start(
     self, project_dir: str, model: str, resume: str = "",
     fork_session: bool = False,
@@ -915,7 +978,7 @@ class ClaudeCodingAgent(CodingAgent):
       self._seed_fork_transcript(project_dir, self._fork_parent_id)
     self._options = self._build_options(project_dir, model, resume=resume)
     try:
-      await self._sdk.create_client(self._options)
+      await self._connect_with_version_hint()
     except Exception as exc:
       # Resume-id can become unusable between daemon runs: the bundled
       # claude CLI hard-exits 1 if the local session jsonl is missing
@@ -941,7 +1004,7 @@ class ClaudeCodingAgent(CodingAgent):
       # the fresh session when its first DoneEvent names it.
       self._reset_idle_fire_cursor()
       self._options = self._build_options(project_dir, model, resume="")
-      await self._sdk.create_client(self._options)
+      await self._connect_with_version_hint()
     self._reset_idle_fire_cursor()
     # Arm the between-turn idle drainer (if the host registered a notifier
     # before start — otherwise set_idle_notifier arms it on its own).
@@ -1011,6 +1074,7 @@ class ClaudeCodingAgent(CodingAgent):
         log.debug("auto-compact turn event suppressed: %s", type(ev).__name__)
 
     self._current_on_event = _wrapped
+    self._version_stderr = ""
     auto_compacted = False
     try:
       while True:
@@ -1045,6 +1109,9 @@ class ClaudeCodingAgent(CodingAgent):
             # original prompt after their stop.
             raise asyncio.CancelledError("SDK turn cancelled")
           # Loop retries the original prompt once with the shrunken context.
+    except Exception as exc:
+      self._explain_version_error(exc)
+      raise
     finally:
       self._current_on_event = None
       # A host-driven turn swallows notification rows the idle drainer will
@@ -1433,7 +1500,7 @@ class ClaudeCodingAgent(CodingAgent):
     self._latest_session_id = resume
     self._options = self._build_options(project_dir, model, resume=resume)
     try:
-      await self._sdk.reconnect(self._options)
+      await self._connect_with_version_hint(reconnect=True)
     except Exception as exc:
       if not resume or not _is_resume_unrecoverable(exc):
         raise
@@ -1444,7 +1511,7 @@ class ClaudeCodingAgent(CodingAgent):
       self._latest_session_id = ""
       self._reset_idle_fire_cursor()
       self._options = self._build_options(project_dir, model, resume="")
-      await self._sdk.reconnect(self._options)
+      await self._connect_with_version_hint(reconnect=True)
     # Re-arm the idle drainer against the freshly connected client. restart=
     # True is required: the old drain task may be parked on a receive future
     # from the client that was just closed, and the lazy path would leave it
@@ -1519,7 +1586,7 @@ class ClaudeCodingAgent(CodingAgent):
       cwd=self._project_dir,
       model=self._model,
       env=self._build_env(self._project_dir, self._model),
-      cli_path=_resolve_cli_path() or None,
+      cli_path=resolve_claude_cli().path or None,
       system_prompt={
         "type": "preset",
         "preset": "claude_code",
@@ -1689,7 +1756,7 @@ class ClaudeCodingAgent(CodingAgent):
       cwd=self._project_dir,
       model=self._model,
       env=self._build_env(self._project_dir, self._model),
-      cli_path=_resolve_cli_path() or None,
+      cli_path=resolve_claude_cli().path or None,
       system_prompt=_DIGEST_DIRECTIVE,
       max_buffer_size=16 * 1024 * 1024,
     )
@@ -2073,7 +2140,7 @@ class ClaudeCodingAgent(CodingAgent):
     agent_prompt = f"{self._build_agent_prompt()}\n\n{fork_note}"
 
     def _stderr_handler(line: str) -> None:
-      log.info("[fork-stderr] %s", line.rstrip())
+      self._record_stderr("fork-stderr", line)
 
     allowed = list(_FORK_ALLOWED_TOOLS)
     if full_access:
@@ -2112,7 +2179,7 @@ class ClaudeCodingAgent(CodingAgent):
       cwd=self._fork_cwd(),
       model=model,
       env=self._build_env(project_dir, model),
-      cli_path=_resolve_cli_path() or None,
+      cli_path=resolve_claude_cli().path or None,
       stderr=_stderr_handler,
       hooks={
         # Every fork needs these matchers: without the WebSearch one the
@@ -2211,7 +2278,7 @@ class ClaudeCodingAgent(CodingAgent):
       return PermissionResultAllow()
 
     def _stderr_handler(line: str) -> None:
-      log.info("[sdk-stderr] %s", line.rstrip())
+      self._record_stderr("sdk-stderr", line)
 
     opts: dict[str, object] = dict(
       allowed_tools=[
@@ -2232,7 +2299,7 @@ class ClaudeCodingAgent(CodingAgent):
       cwd=project_dir,
       model=model,
       env=env,
-      cli_path=_resolve_cli_path() or None,
+      cli_path=resolve_claude_cli().path or None,
       stderr=_stderr_handler,
       # PreCompact fires before the CLI starts summarising context. Without
       # it, the user sees a silent 10-60s working-card stall mid-turn; with

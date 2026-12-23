@@ -1346,10 +1346,11 @@ async def _handle_turn_error(
   turn_card: CardRef | None,
   steps: list,
   turn_start: float,
-) -> None:
+) -> bool:
   """Display a red error card for SDK turn errors (timeout, rate limit, etc.)."""
   log.error("Turn error: %s", exc)
   display_message = _format_turn_error_message(message)
+  error_body = display_message if "\n\n" in display_message else f"**{display_message}**"
   try:
     if turn_card is not None:
       # A live answer reveal may still be armed for this card; release it so
@@ -1358,17 +1359,19 @@ async def _handle_turn_error(
       await channel.stop_turn_answer_stream(turn_card)
       elapsed = int(time.time() - turn_start)
       err_card = cards.build_turn_card(
-        "error", body=f"**{display_message}**",
+        "error", body=error_body,
         steps=steps, elapsed=elapsed,
       )
       await channel.update_turn_card(turn_card, err_card, force=True)
       db.clear_working(session_id)
     else:
-      err_card = cards.build_card("Error", body=f"**{display_message}**", color="red")
+      err_card = cards.build_card("Error", body=error_body, color="red")
       msg_id = await channel.send_card(chat_id, err_card)
       db.record_sent(msg_id, text=display_message, chat_id=chat_id)
   except Exception as e:
     log.warning("Failed to send error card: %s", e)
+    return False
+  return True
 
 
 async def _handle_diag(
@@ -2663,7 +2666,7 @@ async def main_loop(
   except Exception as e:
     log.error("SDK startup failed: %s", e)
     err_card = cards.build_card(
-      "Error", body=f"Startup failed:\n```\n{e}\n```", color="red"
+      "Error", body=f"Startup failed:\n\n{e}", color="red"
     )
     try:
       await channel.send_card(chat_id, err_card)
@@ -2997,6 +3000,47 @@ async def main_loop(
   except Exception as e:
     log.warning("Failed to load member roles: %s", e)
 
+  from .codex_upgrade import ACTION_PREFIX, CodexUpgradeMonitor, repair_guidance
+
+  codex_upgrade = CodexUpgradeMonitor(channel, db, chat_id, lambda: agent == "codex")
+  codex_upgrade_task = asyncio.create_task(codex_upgrade.run())
+
+  diagnostic_tasks: set[asyncio.Task[None]] = set()
+
+  async def _send_runtime_diagnostic(response: str) -> None:
+    from .lifecycle import check_pypi_upgrade
+
+    try:
+      if response == "__version__":
+        report, health = await asyncio.gather(
+          asyncio.to_thread(commands.format_version_report),
+          codex_upgrade.check(force=True))
+      else:
+        result, health = await asyncio.gather(
+          asyncio.to_thread(check_pypi_upgrade), codex_upgrade.check(force=True))
+        report = result.output
+
+      diagnostic = health.report()
+      if response == "__upgrade_check__" and health.state == "drift":
+        diagnostic += "\n\n" + repair_guidance()
+      await _send_response(channel, chat_id, f"{report}\n\n{diagnostic}", db)
+    except Exception:
+      log.warning("Runtime diagnostic failed", exc_info=True)
+
+  async def _codex_upgrade_action(msg: IncomingMessage, action: str) -> None:
+    if not monitor.is_privileged(msg.operator_id, operator_open_id, _member_roles):
+      return
+    try:
+      text = await codex_upgrade.action(action.removeprefix(ACTION_PREFIX), msg.message_id)
+      if text:
+        channel.push_back(dataclasses.replace(
+          msg, event_type="im.message.receive_v1", msg_type="text", text=text,
+          sender_id=msg.operator_id, is_internal=True, action_value={},
+          action_tag="", thread_id="",
+        ))
+    except Exception:
+      log.warning("Codex upgrade card action failed", exc_info=True)
+
   # ---- Main loop: event-driven ----
   while running:
     try:
@@ -3025,6 +3069,9 @@ async def main_loop(
             log.info("Ignoring unauthorized shell abort by %s", reply.operator_id)
           continue
         action_str = str(reply.action_value.get("action", ""))
+        if action_str.startswith(ACTION_PREFIX):
+          await _codex_upgrade_action(reply, action_str)
+          continue
         if action_str == "model_picker_submit":
           # Submit clicked but the dropdown was empty — Lark falls back
           # to the button's own action value when form_value carries no
@@ -3567,8 +3614,8 @@ async def main_loop(
             log.error("Failed to start %s agent: %s", agent, exc, exc_info=True)
             await _send_response(
               channel, chat_id,
-              f"Agent switch to **{agent}** failed: `{exc}`. "
-              f"Daemon is in a broken state — restart it.",
+              f"Agent switch to **{agent}** failed.\n\n{exc}\n\n"
+              "Restart Nemo after resolving the error.",
               db,
             )
             await _lock_agent_picker(
@@ -3580,6 +3627,7 @@ async def main_loop(
             continue
           await channel.update_status(
             _display_model(model, _endpoint_key, agent), "idle", agent)
+          codex_upgrade.wake()
           # Tell the user explicitly what happened to their context.
           # Each agent keeps its own session id (per-agent DB columns),
           # so the new agent either resumes its OWN prior history on
@@ -3934,11 +3982,8 @@ async def main_loop(
           running = False
           await _clear_ack()
           break
-        elif response == "__upgrade_check__":
-          from .lifecycle import check_pypi_upgrade
-
-          result = await asyncio.to_thread(check_pypi_upgrade)
-          await _send_response(channel, chat_id, result.output, db)
+        elif response in ("__version__", "__upgrade_check__"):
+          await _send_runtime_diagnostic(response)
           await _clear_ack()
           continue
         elif response and response.startswith("__btw__:"):
@@ -4827,6 +4872,10 @@ async def main_loop(
             # Same reasoning as __model_picker__: only displays the dropdown;
             # submit's actual switch is queued behind the in-flight turn.
             await _send_agent_picker(channel, chat_id, ctx, db)
+          elif response in ("__version__", "__upgrade_check__"):
+            task = asyncio.create_task(_send_runtime_diagnostic(response))
+            diagnostic_tasks.add(task)
+            task.add_done_callback(diagnostic_tasks.discard)
           elif response == "__session_picker__":
             # Same reasoning: only displays the session list; the recall fires
             # when a Recall button is clicked (queued behind the in-flight turn
@@ -5024,12 +5073,17 @@ async def main_loop(
             continue
           # Handle Stop button card action (check authorization)
           if msg.event_type == "card.action.trigger":
+            action = str(msg.action_value.get("action", ""))
+            if action.startswith(ACTION_PREFIX):
+              # Preserve the action as a separate event. Its confirmation may
+              # queue an upgrade or a new turn, neither of which may steer.
+              _pending_msgs.append(msg)
+              continue
             # §3.3 invariant 4: an open answer stream must be closed before
             # the interaction is handled, or the platform keeps animating the
             # old update while the user's Stop/picker click is processed.
             # Never raises (best-effort, see Channel.stop_turn_answer_stream).
             await channel.stop_turn_answer_stream(_turn_card_ref)
-            action = msg.action_value.get("action", "")
             if action == "shell_abort":
               job_id = str(msg.action_value.get("job_id", ""))
               if monitor.is_privileged(
@@ -5353,10 +5407,11 @@ async def main_loop(
             await coding_agent.interrupt()
           except Exception as interrupt_exc:
             log.warning("SDK cleanup after turn error failed: %s", interrupt_exc)
-          await _handle_turn_error(
+          if await _handle_turn_error(
             str(exc), exc, channel, chat_id, db, session_id,
             _turn_card_ref, _turn_steps[_turn_active_start:], _turn_start,
-          )
+          ):
+            codex_upgrade.note_rendered_failure(exc)
           await _clear_ack()
           _drain_deferred_to_pending()
           await _clear_pending_ack()
@@ -5388,6 +5443,10 @@ async def main_loop(
         log.warning("Failed to send loop error card: %s", e2)
       await asyncio.sleep(5)
 
+  codex_upgrade_task.cancel()
+  for task in diagnostic_tasks:
+    task.cancel()
+  await asyncio.gather(codex_upgrade_task, *diagnostic_tasks, return_exceptions=True)
   # Cleanup — all threads are daemon, so fire-and-forget is safe.
   if _heartbeat_task:
     _heartbeat_task.cancel()

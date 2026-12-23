@@ -199,6 +199,9 @@ class _FakeChannel:
   async def update_status(self, _model, _state, _agent=""):
     pass
 
+  async def set_codex_upgrade_badge(self, _badge):
+    pass
+
   async def receive(self, timeout=300):
     del timeout
     if self._count == 0:
@@ -586,6 +589,39 @@ def test_upgrade_editable_does_not_restart(tmp_path):
   assert result == 0
   spawn.assert_not_called()
   assert "editable" in send_response.await_args_list[0].args[2]
+
+
+def test_runtime_commands_report_codex_catalog_drift(tmp_path):
+  from nemo.codex_upgrade import CodexHealth
+  from nemo.lifecycle import UpgradeCheckResult
+
+  channel = _QueuedChannel("oc_test", [
+    IncomingMessage(event_type="im.message.receive_v1", chat_id="oc_test",
+                    sender_id="ou_user", message_id=f"om_{index}",
+                    msg_type="text", text=text, create_time=str(index))
+    for index, text in enumerate(("/version", "/upgrade check", "/exit"), start=1)
+  ])
+  send_response = mock.AsyncMock()
+  health = CodexHealth("drift", "0.100", "0.101", ("new-model",))
+  with mock.patch("nemo.agent.load_credentials", return_value={
+    "app_id": "app_id", "app_secret": "app_secret", "email": "user@example.com",
+  }), \
+       mock.patch("nemo.agent.Database", _FakeDB), \
+       mock.patch("nemo.agent.LarkChannel", return_value=channel), \
+       mock.patch("nemo.agent.build_coding_agent", return_value=_FakeAgent()), \
+       mock.patch("nemo.agent._send_response", new=send_response), \
+       mock.patch("nemo.codex_upgrade.probe", return_value=health), \
+       mock.patch("nemo.commands.format_version_report", return_value="Runtime versions"), \
+       mock.patch("nemo.lifecycle.check_pypi_upgrade", return_value=UpgradeCheckResult(
+         0, "1.0", "1.0", False, "Nemo is up to date")), \
+       mock.patch("nemo.group_config.load_config", return_value={}), \
+       mock.patch("nemo.config.load_relay_config", return_value=("", "")), \
+       mock.patch("signal.signal"):
+    assert asyncio.run(main_loop("oc_test", str(tmp_path), "claude-opus-4-6")) == 0
+
+  version_report, upgrade_report = [call.args[2] for call in send_response.await_args_list]
+  assert "Runtime versions" in version_report and "new-model" in version_report
+  assert "Nemo is up to date" in upgrade_report and "new-model" in upgrade_report
 
 
 class _ForkManagerStub:
