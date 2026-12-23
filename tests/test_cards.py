@@ -923,18 +923,17 @@ def test_model_picker_card_info_and_hint():
     current_model="claude-opus-4-7",
     current_agent="claude",
     chat_id="",
-    info="Available: opus, sonnet, haiku\n\nAliases: `o` → `opus`",
-    hint="Pick a model and click Submit. Or type `/model NAME` directly.",
+    info="Models from the CLI.\n\nConfig default: `opus`.",
+    hint="Pick a model and click Submit. Or type `/model FILTER` to narrow it.",
   )
   elements = card["body"]["elements"]
   blob = json.dumps(elements, ensure_ascii=False)
-  # Catalog info present, AND rendered as a plain markdown element
+  # Picker details render as a plain markdown element
   # (NOT wrapped in <font>) so a \n\n paragraph break can't split the
   # span and leak a bare </font>.
-  assert "Available" in blob
   info_el = next(
     e for e in elements
-    if e.get("tag") == "markdown" and "Available" in e.get("content", ""))
+    if e.get("tag") == "markdown" and "Config default" in e.get("content", ""))
   assert "<font" not in info_el["content"]
   # Hint present and single-line (no \n\n), so its <font> wrapper is safe.
   assert "Pick a model" in blob
@@ -956,8 +955,8 @@ def test_model_picker_card_note_never_leaks_unbalanced_font():
     current_model="claude-opus-4-7",
     current_agent="claude",
     chat_id="oc_x",
-    info="Available: `claude-opus-4-7`\n\nAliases: `opus`",
-    hint="Pick a model and click Submit. Or type `/model NAME` directly.",
+    info="Models from the CLI.\n\nConfig default: `opus`.",
+    hint="Pick a model and click Submit. Or type `/model FILTER` to narrow it.",
   )
   for el in card["body"]["elements"]:
     content = el.get("content", "") if isinstance(el, dict) else ""
@@ -1014,21 +1013,6 @@ def test_model_switched_card_error_state():
   assert "claude-sonnet-4-6" in blob  # attempted
   assert "gpt-5.5" in blob            # unchanged current
   assert "codex" in blob
-
-
-def test_model_switched_card_keeps_available_catalog():
-  """After the switch the locked card must NOT wipe content down to bare
-  agent+model — it keeps the available-model catalog (passed as ``info``)
-  so the user can still see what else they can switch to. Still no form, so
-  it can't be re-submitted."""
-  listing = ("Available: `claude-opus-4-7`, `claude-sonnet-4-6`, "
-             "`claude-haiku-4-5`")
-  card = build_model_switched_card(
-    agent="claude", model="claude-haiku-4-5", ok=True, info=listing)
-  blob = json.dumps(card, ensure_ascii=False)
-  assert "claude-opus-4-7" in blob and "claude-sonnet-4-6" in blob
-  # The catalog stays as plain markdown; the card is still locked (no form).
-  assert "select_static" not in blob and "form_action_type" not in blob
 
 
 # ---------------------------------------------------------------------------

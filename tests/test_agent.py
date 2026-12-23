@@ -4145,6 +4145,8 @@ def test_model_picker_submit_switches_model(tmp_path):
   blob = _json.dumps(locked_card, ensure_ascii=False)
   assert "select_static" not in blob and "form_action_type" not in blob
   assert "claude-sonnet-4-6" in blob
+  assert "claude-opus-5" not in blob
+  assert "Run `/model` for a fresh picker." in blob
 
 
 @pytest.mark.parametrize("switch_before_submit", [False, True])
@@ -4230,10 +4232,12 @@ def test_model_filter_narrows_the_picker_options():
   picker), and matching is a case-insensitive substring over both the
   label and the canonical name."""
   from nemo.agent import _model_picker_options
+  from nemo.agent_factory import model_catalog_for_agent
 
   with mock.patch("nemo.presets.load_presets", return_value={}):
-    narrowed = _model_picker_options("claude", "", "OPUS")
-    everything = _model_picker_options("claude", "", "")
+    catalog = model_catalog_for_agent("claude")
+  narrowed = _model_picker_options(catalog, "OPUS")
+  everything = _model_picker_options(catalog)
 
   names = [name for _label, name in narrowed]
   assert names, narrowed
@@ -4257,9 +4261,8 @@ def test_model_filter_label_neutralizes_card_markup():
   assert len(_model_filter_label("x" * 100)) == 61  # 60 + ellipsis
 
 
-def test_send_model_picker_narrows_the_dropdown():
-  """`_send_model_picker(filter_text=…)` renders a card whose dropdown
-  holds only the matches, and says so in the footer hint."""
+@pytest.mark.parametrize("filter_text", ["", "haiku"])
+def test_send_model_picker_lists_models_only_in_the_dropdown(filter_text):
   from nemo.agent import _send_model_picker
   from nemo.commands import AgentContext
 
@@ -4279,23 +4282,31 @@ def test_send_model_picker_narrows_the_dropdown():
   db = _FakeDB("")
   with mock.patch("nemo.presets.load_presets", return_value={}):
     asyncio.run(_send_model_picker(
-      ch, "oc_test", "", ctx, db, filter_text="haiku"))
+      ch, "oc_test", "", ctx, db, filter_text=filter_text))
 
   assert len(ch.cards) == 1
   card = ch.cards[0]
   form = next(e for e in card["body"]["elements"] if e["tag"] == "form")
   select = next(e for e in form["elements"] if e["tag"] == "select_static")
   values = {o["value"] for o in select["options"]}
-  assert values == {
-    "model_switch:claude-haiku-4-5", "model_switch:claude-haiku-5-5", "model_switch:haiku",
-  }
-  blob = json.dumps(card)
-  assert "matching `haiku`" in blob
+  body = "\n".join(
+    e["content"] for e in card["body"]["elements"] if e["tag"] == "markdown"
+  )
+  assert "Current model: **claude-opus-5**" in body
+  assert "claude-haiku-5-5" not in body
+  if filter_text:
+    assert values == {
+      "model_switch:claude-haiku-4-5", "model_switch:claude-haiku-5-5", "model_switch:haiku",
+    }
+    assert "matching `haiku`" in body
+  else:
+    assert "model_switch:claude-opus-5" in values
+    assert "model_switch:claude-haiku-5-5" in values
+    assert "`/model FILTER`" in body
 
 
 def test_send_model_picker_reports_a_filter_with_no_matches():
-  """A filter that matches nothing must say so and list the catalog —
-  never send an empty dropdown."""
+  """A filter with no matches points the user back to the picker."""
   from nemo.agent import _send_model_picker
   from nemo.commands import AgentContext
 
@@ -4323,7 +4334,8 @@ def test_send_model_picker_reports_a_filter_with_no_matches():
   send.assert_awaited_once()
   body = send.await_args.args[2]
   assert "No model matches `no-such-model`" in body
-  assert "claude-opus-5" in body  # catalog listing still shown
+  assert "Run `/model`" in body
+  assert "claude-opus-5" not in body
 
 
 def test_model_picker_submit_unauthorized_is_ignored(tmp_path):
@@ -4514,12 +4526,8 @@ def test_codex_agent_rejects_claude_model_switch(tmp_path):
   body = call.args[2]
   assert "Unknown model" in body
   assert "codex" in body
-  # The available list comes from the live `codex debug models` catalog, so
-  # key on whatever slug that CLI reports (the model roster changes).
-  from nemo.agent_factory import query_codex_model_catalog
-  catalog = query_codex_model_catalog()
-  assert "Available:" in body
-  assert any(slug in body for slug in catalog.visible)
+  assert "Run `/model`" in body
+  assert "Available:" not in body
 
 
 # ---------------------------------------------------------------------------

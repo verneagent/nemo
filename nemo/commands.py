@@ -85,26 +85,6 @@ def format_version_report() -> str:
   )
 
 
-def _format_model_catalog(catalog) -> str:
-  """Render a ModelCatalog as a markdown block grouped by visibility + aliases."""
-  lines: list[str] = []
-  if catalog.visible:
-    lines.append("Available: " + ", ".join(f"`{m}`" for m in catalog.visible))
-  if getattr(catalog, "api_only", ()):
-    lines.append(
-      "API-only (ChatGPT account rejects these): "
-      + ", ".join(f"`{m}`" for m in catalog.api_only)
-    )
-  if catalog.hidden:
-    lines.append("Legacy: " + ", ".join(f"`{m}`" for m in catalog.hidden))
-  if catalog.aliases:
-    pairs = ", ".join(f"`{a}`" if a == full else f"`{a}` → `{full}`"
-                      for a, full in catalog.aliases.items())
-    lines.append("Aliases: " + pairs)
-  if getattr(catalog, "note", ""):
-    lines.append("Note: " + catalog.note)
-  return "\n".join(lines) if lines else "(no models configured)"
-
 class AgentContext:
   """Minimal context for command handlers."""
 
@@ -275,7 +255,7 @@ def try_dispatch(
 
   # /model
   if t.startswith("/model"):
-    from .agent_factory import is_model_compatible, model_catalog_for_agent
+    from .agent_factory import is_model_compatible
     parts = text.strip().split(None, 1)
     if len(parts) >= 2:
       arg = parts[1].strip()
@@ -288,11 +268,9 @@ def try_dispatch(
       # Internal synthetic message from the picker's Submit handler —
       # this one really is a selection.
       if not is_model_compatible(ctx.agent, arg, ctx.project_dir):
-        catalog = model_catalog_for_agent(ctx.agent, ctx.project_dir)
-        listing = _format_model_catalog(catalog)
         return True, (
-          f"Unknown model `{arg}` for agent **{ctx.agent}**.\n\n"
-          f"{listing}"
+          f"Unknown model `{arg}` for agent **{ctx.agent}**. "
+          "Run `/model` to see the available options."
         )
       return True, f"__model__:{arg}"
     # No argument — emit an interactive picker card. The main loop

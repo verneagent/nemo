@@ -26,7 +26,8 @@ from typing import TYPE_CHECKING, Awaitable, Callable
 
 from . import cards, commands, messages, monitor, shell_command, turn_cards
 from .agent_factory import (
-  AGENT_KINDS, AgentKind, build_coding_agent, is_model_compatible,
+  AGENT_KINDS, AgentKind, ModelCatalog, build_coding_agent, is_model_compatible,
+  model_catalog_for_agent,
 )
 from .coding_agent import CodingAgent, EffortOptions, EndpointConfig
 from .channel import CardRef, Channel, IncomingMessage, TurnCardCtx
@@ -2005,7 +2006,7 @@ def _model_filter_label(filter_text: str) -> str:
 
 
 def _model_picker_options(
-  agent: AgentKind, project_dir: str, filter_text: str = "",
+  catalog: ModelCatalog, filter_text: str = "",
 ) -> list[tuple[str, str]]:
   """Flatten the model catalog into ``(display_label, model_name)``
   pairs for the picker dropdown.
@@ -2021,8 +2022,6 @@ def _model_picker_options(
   the display label and the canonical model name, so ``opus`` finds the
   ``claude-opus-*`` family and the native alias.
   """
-  from .agent_factory import model_catalog_for_agent
-  catalog = model_catalog_for_agent(agent, project_dir)
   options: list[tuple[str, str]] = []
   seen: set[str] = set()
   for name in catalog.visible:
@@ -2066,58 +2065,40 @@ async def _send_model_picker(
   after ``/model`` is a filter, never a direct selection, so an exact
   slug still needs a Submit click.
 
-  Falls back to a plain-text listing when there are no models to pick
-  (e.g. opencode with no configured catalog, or a filter that matches
-  nothing) so the user still gets a helpful response instead of an empty
-  dropdown.
+  If there are no options, send a short explanation without a dropdown.
   """
-  from .agent_factory import model_catalog_for_agent
   filter_text = filter_text.strip()
-  options = _model_picker_options(ctx.agent, project_dir, filter_text)
   catalog = model_catalog_for_agent(ctx.agent, project_dir)
+  options = _model_picker_options(catalog, filter_text)
   if not options and filter_text:
-    listing = commands._format_model_catalog(catalog)
     await _send_response(
       channel, chat_id,
       f"No model matches `{_model_filter_label(filter_text)}` for agent "
-      f"**{ctx.agent}**.\n\n{listing}",
+      f"**{ctx.agent}**. Run `/model` to see the available options.",
       db,
     )
     return
   if not options:
-    listing = commands._format_model_catalog(catalog)
     await _send_response(
       channel, chat_id,
       f"Current model: **{ctx.model}** (agent **{ctx.agent}**)\n\n"
-      f"{listing}\n\nUsage: `/model [filter]`",
+      f"{catalog.note or 'No models available.'}",
       db,
     )
     return
-  # The catalog listing (multi-line: Available / API-only / aliases /
-  # opencode dynamic-models note) renders as plain markdown so its
-  # nuances stay visible — the bare dropdown labels can't carry them.
-  # The one-line usage hint renders as a small grey footer note. They
-  # MUST stay separate: a <font>-wrapped note can't span a \n\n
-  # paragraph break without leaking a bare </font> (see
-  # build_model_picker_card). The hint also avoids raw `<...>` tags so a
-  # literal `<name>` can't open a stray tag.
   if filter_text:
-    # A filtered card shows only the matches, so the full catalog
-    # listing would contradict the narrowing. The dropdown carries it.
-    listing = ""
     hint = (
       f"Showing {len(options)} model(s) matching "
       f"`{_model_filter_label(filter_text)}`. Pick one and click Submit."
     )
   else:
-    listing = commands._format_model_catalog(catalog)
     hint = "Pick a model and click Submit. Or type `/model FILTER` to narrow it."
   card = cards.build_model_picker_card(
     options,
     current_model=ctx.model,
     current_agent=ctx.agent,
     chat_id=chat_id,
-    info=listing,
+    info=catalog.note if not filter_text else "",
     hint=hint,
   )
   try:
@@ -2126,11 +2107,9 @@ async def _send_model_picker(
     _register_msg(msg_id, chat_id)
   except Exception as e:
     log.error("Model picker send failed: %s", e)
-    listing = commands._format_model_catalog(catalog)
     await _send_response(
       channel, chat_id,
-      f"Current model: **{ctx.model}** (agent **{ctx.agent}**)\n\n"
-      f"{listing}\n\nUsage: `/model [filter]`",
+      "Couldn't open the model picker. Run `/model` to try again.",
       db,
     )
 
@@ -2141,7 +2120,6 @@ async def _lock_model_picker(
   *,
   agent: str,
   model: str,
-  project_dir: str,
   ok: bool = True,
   attempted: str = "",
   reason: str = "",
@@ -2150,22 +2128,14 @@ async def _lock_model_picker(
 
   Removes the dropdown + Submit button (the card is rebuilt without a
   form) so the picker can't be re-submitted with a now-stale model
-  list, and prominently shows the current agent + model. Keeps the
-  available-model catalog visible so the locked card still tells the user
-  what else they can switch to (via ``/model``) instead of wiping it
-  down to bare agent+model. No-op when there is no picker card to lock
-  (e.g. the submit came from the standalone fallback card, or the card id
-  wasn't propagated).
+  list, and shows the current agent + model. No-op when the card id
+  wasn't propagated.
   """
   if not picker_msg_id:
     return
   try:
-    from .agent_factory import model_catalog_for_agent
-    listing = commands._format_model_catalog(
-      model_catalog_for_agent(agent, project_dir))
     card = cards.build_model_switched_card(
-      agent=agent, model=model, ok=ok, attempted=attempted, reason=reason,
-      info=listing)
+      agent=agent, model=model, ok=ok, attempted=attempted, reason=reason)
     await channel.update_card(picker_msg_id, card)
     log.info("Locked /model picker %s (ok=%s agent=%s model=%s)",
              picker_msg_id, ok, agent, model)
@@ -3258,7 +3228,7 @@ async def main_loop(
           if not is_model_compatible(agent, model_name):
             await _lock_model_picker(
               channel, reply.message_id, agent=agent, model=ctx.model,
-              project_dir=project_dir, ok=False, attempted=model_name,
+              ok=False, attempted=model_name,
               reason=(
                 f"`{model_name}` isn't available for agent **{agent}** "
                 f"(the picker may be from before an /agent switch)."
@@ -3614,8 +3584,7 @@ async def main_loop(
               )
               await _lock_model_picker(
                 channel, _pending_picker_msg_id,
-                agent=agent, model=ctx.model, project_dir=project_dir,
-              ok=False, attempted=new_model,
+                agent=agent, model=ctx.model, ok=False, attempted=new_model,
                 reason=f"Preset **{new_model}** has no endpoint for "
                        f"agent **{agent}**.")
               _pending_picker_msg_id = ""
@@ -3630,7 +3599,7 @@ async def main_loop(
               )
               await _lock_model_picker(
                 channel, _pending_picker_msg_id,
-                agent=agent, model=ctx.model, project_dir=project_dir,
+                agent=agent, model=ctx.model,
               ok=False, attempted=new_model,
                 reason=f"Preset **{new_model}** needs "
                        f"`${preset.api_key_env}` in the daemon env.")
@@ -3668,7 +3637,7 @@ async def main_loop(
             )
             await _lock_model_picker(
               channel, _pending_picker_msg_id,
-              agent=agent, model=ctx.model, project_dir=project_dir, ok=True)
+              agent=agent, model=ctx.model)
             _pending_picker_msg_id = ""
             continue
           if not is_model_compatible(agent, new_model):
@@ -3680,7 +3649,7 @@ async def main_loop(
             )
             await _lock_model_picker(
               channel, _pending_picker_msg_id,
-              agent=agent, model=ctx.model, project_dir=project_dir,
+              agent=agent, model=ctx.model,
               ok=False, attempted=new_model,
               reason=f"`{new_model}` isn't available for agent **{agent}**.")
             _pending_picker_msg_id = ""
@@ -3711,7 +3680,7 @@ async def main_loop(
           )
           await _lock_model_picker(
             channel, _pending_picker_msg_id,
-            agent=agent, model=ctx.model, project_dir=project_dir, ok=True)
+            agent=agent, model=ctx.model)
           _pending_picker_msg_id = ""
         elif response and response.startswith("__agent__:"):
           # Format: "__agent__:<name>:<default_model>"

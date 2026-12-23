@@ -527,7 +527,8 @@ def test_internal_unknown_model_is_rejected():
   assert handled
   assert resp is not None and not resp.startswith("__model__:")
   assert "Unknown model" in resp
-  assert "gpt-5.5" in resp
+  assert "Run `/model`" in resp
+  assert "gpt-5.5" not in resp
 
 
 def test_agent_show_emits_picker_action():
@@ -657,10 +658,9 @@ def test_model_text_for_codex_filters_the_picker():
   assert resp == "__model_picker__:claude-sonnet-4-6"
 
 
-def test_model_list_for_codex_uses_dynamic_catalog():
+def test_model_catalog_for_codex_uses_live_models():
   """Codex model listing comes from `codex debug models`, not a static Nemo list."""
   from nemo.agent_factory import ModelCatalog, model_catalog_for_agent
-  from nemo.commands import _format_model_catalog
   with patch(
     "nemo.agent_factory.query_codex_model_catalog",
     return_value=ModelCatalog(
@@ -670,26 +670,20 @@ def test_model_list_for_codex_uses_dynamic_catalog():
     ),
   ):
     catalog = model_catalog_for_agent("codex")
-  listing = _format_model_catalog(catalog)
-
-  assert "Available: `default`, `gpt-5.5`, `gpt-5.3-codex-spark`" in listing
-  assert "Legacy: `gpt-5-hidden`" in listing
-  assert "codex debug models" in listing
+  assert catalog.visible[:3] == ("default", "gpt-5.5", "gpt-5.3-codex-spark")
+  assert catalog.hidden == ("gpt-5-hidden",)
+  assert "codex debug models" in catalog.note
 
 
-def test_model_list_for_opencode_shows_dynamic_note():
-  """Opencode's dynamic-models note must be visible in the picker note
-  block — the dropdown can't surface that nuance on its own."""
+def test_model_catalog_for_opencode_includes_the_config_default_note():
   from nemo.agent_factory import model_catalog_for_agent
-  from nemo.commands import _format_model_catalog
   with patch(
       "nemo.opencode_agent.query_opencode_model_catalog_data",
       return_value=(("anthropic/claude-sonnet-4-5",), "Config default: `anthropic/claude-sonnet-4-5`."),
   ):
     catalog = model_catalog_for_agent("opencode")
-    listing = _format_model_catalog(catalog)
-    assert "anthropic/claude-sonnet-4-5" in listing
-    assert "Config default" in listing
+    assert "anthropic/claude-sonnet-4-5" in catalog.visible
+    assert "Config default: `anthropic/claude-sonnet-4-5`." in catalog.note
 
 
 def test_model_switch_for_opencode_accepts_provider_slug_model():

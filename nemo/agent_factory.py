@@ -54,8 +54,8 @@ class ModelCatalog:
 
   - ``visible``: full slugs shown in the picker.
   - ``api_only``: full slugs that require API auth (ChatGPT subscribers
-    can't use these — e.g. codex-specialized variants). Still accepted
-    by the picker; rendered in a separate help section.
+    can't use these — e.g. codex-specialized variants). The picker labels
+    these options ``(API-only)``.
   - ``hidden``: full slugs accepted but not shown (legacy / experimental).
   - ``aliases``: short name → canonical full slug (e.g. ``opus`` → ``claude-opus-5``).
   """
