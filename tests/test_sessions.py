@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import time
 from unittest import mock
@@ -238,6 +239,62 @@ def test_list_codex_sessions_skips_environment_context_preview(tmp_path):
   with mock.patch.dict(os.environ, {"HOME": home}):
     out = sessions.list_codex_sessions(project)
   assert out[0].first_user_text == "Actual user question here"
+
+
+@pytest.fixture
+def codex_session_with_system_instructions(tmp_path, monkeypatch):
+  home = str(tmp_path / "home")
+  project = str(tmp_path / "p")
+  uuid = "fadefade-1111-2222-3333-444444444444"
+  instructions = (
+    "<system_instructions>\n"
+    "Use the project's terminology.\n\n"
+    "Your reply renders as a Lark Card V2.\n"
+    "</system_instructions>"
+  )
+  _codex_session(home, "2026", "12", "23", uuid, [
+    {"type": "session_meta", "payload": {"id": uuid, "cwd": project}},
+    *[
+      {"type": "response_item", "payload": {
+        "type": "message", "role": "user",
+        "content": [{"type": "input_text", "text": prompt}],
+      }}
+      for prompt in (
+        instructions,
+        instructions + "\n\n修复会话预览",
+        "检查正文里的 <system_instructions>示例</system_instructions>",
+      )
+    ],
+  ])
+  monkeypatch.setenv("HOME", home)
+  return project, uuid
+
+
+def test_codex_session_previews_keep_the_prompt_after_system_instructions(
+  codex_session_with_system_instructions,
+):
+  project, uuid = codex_session_with_system_instructions
+  detail = sessions.session_detail(project, uuid).detail
+  assert detail is not None
+  assert detail.session.first_user_text == "修复会话预览"
+  assert detail.session.last_user_texts == [
+    "修复会话预览", "检查正文里的 <system_instructions>示例</system_instructions>",
+  ]
+  assert detail.message_count == 2
+  assert detail.first_message is not None
+  assert detail.first_message.text == "修复会话预览"
+
+
+def test_control_without_wrapper_cleanup_codex_previews_start_with_instructions(
+  codex_session_with_system_instructions,
+):
+  project, _ = codex_session_with_system_instructions
+  with mock.patch.object(
+    sessions, "_CODEX_SYSTEM_INSTRUCTIONS_RE", re.compile(r"(?!)"),
+  ):
+    info = sessions.list_codex_sessions(project)[0]
+  assert info.first_user_text.startswith("<system_instructions>")
+  assert info.last_user_texts[1].startswith("<system_instructions>")
 
 
 def test_list_codex_sessions_scopes_to_project_cwd(tmp_path):

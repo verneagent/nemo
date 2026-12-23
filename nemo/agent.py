@@ -1604,8 +1604,9 @@ def _transcript_format_hint(agent: str) -> str:
       "(payload.cwd, payload.model). Real turns are "
       "``type:\"response_item\"`` with ``payload.role`` of user/"
       "assistant and ``payload.content[].text`` or ``input_text``. "
-      "The first user message is usually injected AGENTS.md "
-      "boilerplate — skip past it."
+      "Skip injected AGENTS.md and environment context. When a user "
+      "message starts with a <system_instructions> block, skip the block "
+      "and keep the prompt after </system_instructions>."
     ),
   }.get(agent, "")
 

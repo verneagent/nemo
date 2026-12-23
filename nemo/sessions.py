@@ -219,7 +219,7 @@ def _codex_user_text(ev: dict) -> str:
     return ""
   if p.get("type") != "message" or p.get("role") != "user":
     return ""
-  return _clean_preview(_extract_text_blocks(p.get("content")))
+  return _clean_codex_user_text(p.get("content"))
 
 
 def _event_timestamp(ev: dict, fallback_mtime: float) -> str:
@@ -261,10 +261,12 @@ def _codex_message(ev: dict, fallback_mtime: float) -> SessionMessage | None:
   role = p.get("role")
   if not isinstance(role, str) or role not in ("user", "assistant"):
     return None
-  text = _clean_preview(_extract_text_blocks(p.get("content")))
+  content = p.get("content")
+  if role == "user":
+    text = _clean_codex_user_text(content)
+  else:
+    text = _clean_preview(_extract_text_blocks(content))
   if not text:
-    return None
-  if role == "user" and _looks_like_injected_context(text):
     return None
   return SessionMessage(
     role=role,
@@ -375,11 +377,21 @@ _CODEX_INJECTED_PREFIXES = (
   "<INSTRUCTIONS>",
   "<environment_context>",
 )
+# CodexCodingAgent prepends this wrapper to the first turn's user text.
+# Strip the leading block before truncation so the prompt after it survives.
+_CODEX_SYSTEM_INSTRUCTIONS_RE = re.compile(
+  r"\A\s*<system_instructions>\n.*?\n</system_instructions>(?:\n\n|\s*\Z)",
+  re.DOTALL,
+)
 
 
-def _looks_like_injected_context(text: str) -> bool:
-  stripped = text.lstrip()
-  return stripped.startswith(_CODEX_INJECTED_PREFIXES)
+def _clean_codex_user_text(content: object) -> str:
+  text = _extract_text_blocks(content)
+  text = _CODEX_SYSTEM_INSTRUCTIONS_RE.sub("", text, count=1)
+  text = _clean_preview(text)
+  if text.startswith(_CODEX_INJECTED_PREFIXES):
+    return ""
+  return text
 
 
 def _scan_codex_session(path: str, want_cwd: str) -> SessionInfo | None:
@@ -424,7 +436,7 @@ def _scan_codex_session(path: str, want_cwd: str) -> SessionInfo | None:
               model = m
         elif etype == "response_item" and not first_user:
           text = _codex_user_text(ev)
-          if text and not _looks_like_injected_context(text):
+          if text:
             snippet = text[:_PREVIEW_LIMIT]
             if not first_any:
               first_any = snippet
@@ -439,8 +451,7 @@ def _scan_codex_session(path: str, want_cwd: str) -> SessionInfo | None:
   if not first_user:
     first_user = first_any
 
-  # Tail pass for recent user prompts. Skip the AGENTS.md auto-
-  # injection so the recent-prompts column also lands on real prompts.
+  # Tail pass uses the same cleanup for the recent-prompts column.
   recent: list[str] = []
   for line in _read_tail_lines(path):
     try:
@@ -448,7 +459,7 @@ def _scan_codex_session(path: str, want_cwd: str) -> SessionInfo | None:
     except json.JSONDecodeError:
       continue
     text = _codex_user_text(ev)
-    if text and not _looks_like_injected_context(text):
+    if text:
       recent.append(text[:_PREVIEW_LIMIT])
       if len(recent) > _RECENT_USER_COUNT:
         recent.pop(0)
