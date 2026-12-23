@@ -12,6 +12,7 @@ _BASE_URL = "https://github.com/verneagent/nemo"
 _STATUS_MARKER = "type=nemo-status"
 _MODEL_MARKER = "type=nemo-model"
 _EFFORT_MARKER = "type=nemo-effort"
+_TAB_MARKERS = (_STATUS_MARKER, _MODEL_MARKER, _EFFORT_MARKER)
 TAB_URL = f"{_BASE_URL}?{_STATUS_MARKER}"
 MODEL_TAB_URL = f"{_BASE_URL}?{_MODEL_MARKER}"
 EFFORT_TAB_URL = f"{_BASE_URL}?{_EFFORT_MARKER}"
@@ -63,22 +64,27 @@ def update_status(token: str, chat_id: str, model: str,
       elif tab.get("tab_name") != label and (tab_id := tab.get("tab_id")):
         lark_api.update_chat_tab(token, chat_id, tab_id, label, url)
 
-    # Move pin tab to the end
-    _sort_pin_last(token, chat_id)
+    _sort_status_tabs(token, chat_id)
 
   except Exception as e:
     log.warning("Status tab update failed: %s", e)
 
 
-def _sort_pin_last(token: str, chat_id: str) -> None:
-  """Re-order tabs so pin is last."""
+def _sort_status_tabs(token: str, chat_id: str) -> None:
+  """Group Nemo's tabs immediately after Lark's fixed message tab."""
   from .lark import api as lark_api
 
   tabs = lark_api.list_chat_tabs(token, chat_id)
-  non_pin = [t["tab_id"] for t in tabs if t.get("tab_type") != "pin"]
-  pin = [t["tab_id"] for t in tabs if t.get("tab_type") == "pin"]
-  if pin and tabs[-1].get("tab_type") != "pin":
-    lark_api.sort_chat_tabs(token, chat_id, non_pin + pin)
+  current_ids = [tab["tab_id"] for tab in tabs]
+  message_ids = [tab["tab_id"] for tab in tabs if tab.get("tab_type") == "message"]
+  nemo_ids = [tab["tab_id"] for marker in _TAB_MARKERS
+              if (tab := _find_tab_by_marker(tabs, marker)) is not None]
+  pin_ids = [tab["tab_id"] for tab in tabs if tab.get("tab_type") == "pin"]
+  placed_ids = set(message_ids + nemo_ids + pin_ids)
+  other_ids = [tab_id for tab_id in current_ids if tab_id not in placed_ids]
+  ordered_ids = message_ids + nemo_ids + other_ids + pin_ids
+  if ordered_ids != current_ids:
+    lark_api.sort_chat_tabs(token, chat_id, ordered_ids)
 
 
 def remove_tab(token: str, chat_id: str) -> None:
@@ -88,7 +94,7 @@ def remove_tab(token: str, chat_id: str) -> None:
   try:
     tabs = lark_api.list_chat_tabs(token, chat_id)
     tab_ids = []
-    for marker in (_STATUS_MARKER, _MODEL_MARKER, _EFFORT_MARKER):
+    for marker in _TAB_MARKERS:
       tab = _find_tab_by_marker(tabs, marker)
       if tab and tab.get("tab_id"):
         tab_ids.append(tab["tab_id"])

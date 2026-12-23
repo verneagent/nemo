@@ -2,6 +2,9 @@
 
 from unittest import mock
 
+import pytest
+
+from nemo import status_tab
 from nemo.status_tab import (
   _find_tab_by_marker, update_status, remove_tab,
   TAB_URL, MODEL_TAB_URL, EFFORT_TAB_URL, _STATUS_MARKER, _MODEL_MARKER,
@@ -126,6 +129,56 @@ def test_update_model_name():
   # Only model tab updated (status emoji same)
   mock_update.assert_called_once()
   assert mock_update.call_args[0][3] == "new-model"
+
+
+# --- update_status: keeps Nemo tabs together at the front ---
+
+@pytest.fixture
+def split_tabs():
+  return [
+    {"tab_id": "chat", "tab_type": "message"},
+    _make_tab("status", "🟢 codex", TAB_URL),
+    _make_tab("model", "gpt-6.2-sol", MODEL_TAB_URL),
+    {"tab_id": "files", "tab_type": "file"},
+    _make_tab("effort", "⚡ medium", EFFORT_TAB_URL),
+    _make_tab("link", "Docs", "https://example.com"),
+    {"tab_id": "pin", "tab_type": "pin"},
+  ]
+
+
+def test_update_status_moves_all_nemo_tabs_after_chat(split_tabs):
+  ordered_ids = ["chat", "status", "model", "effort", "files", "link", "pin"]
+  with mock.patch("nemo.lark.api.list_chat_tabs", return_value=split_tabs), \
+       mock.patch("nemo.lark.api.sort_chat_tabs") as sort:
+    update_status("tok", "oc_1", "gpt-6.2-sol", agent="codex", effort="medium")
+    sort.assert_called_once_with("tok", "oc_1", ordered_ids)
+
+    tabs_by_id = {tab["tab_id"]: tab for tab in split_tabs}
+    split_tabs[:] = [tabs_by_id[tab_id] for tab_id in ordered_ids]
+    update_status("tok", "oc_1", "gpt-6.2-sol", agent="codex", effort="medium")
+    sort.assert_called_once()
+
+
+def test_control_with_only_pin_last_the_file_tab_still_splits_nemo_tabs(split_tabs):
+  # The old sorter did nothing for this layout because Pinned was already last.
+  with mock.patch.object(status_tab, "_sort_status_tabs"), \
+       mock.patch("nemo.lark.api.list_chat_tabs", return_value=split_tabs), \
+       mock.patch("nemo.lark.api.sort_chat_tabs") as sort:
+    update_status("tok", "oc_1", "gpt-6.2-sol", agent="codex", effort="medium")
+    sort.assert_not_called()
+
+
+def test_update_status_orders_new_effort_tab_with_the_existing_tabs(split_tabs):
+  effort_tab = split_tabs.pop(4)
+  tabs_after_create = [*split_tabs, effort_tab]
+  with mock.patch("nemo.lark.api.list_chat_tabs", side_effect=[split_tabs, tabs_after_create]), \
+       mock.patch("nemo.lark.api.create_chat_tab", return_value="effort") as create, \
+       mock.patch("nemo.lark.api.sort_chat_tabs") as sort:
+    update_status("tok", "oc_1", "gpt-6.2-sol", agent="codex", effort="medium")
+    create.assert_called_once_with("tok", "oc_1", "⚡ medium", EFFORT_TAB_URL)
+    sort.assert_called_once_with(
+      "tok", "oc_1", ["chat", "status", "model", "effort", "files", "link", "pin"],
+    )
 
 
 # --- remove_tab: removes both tabs ---
