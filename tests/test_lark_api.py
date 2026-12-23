@@ -123,6 +123,26 @@ def test_send_text_success():
   assert msg_id == "om_text1"
 
 
+def test_markdown_post_uses_the_same_fenced_content_in_chat_and_thread():
+  markdown = "```diff\n-old\n+new\n```"
+  data = {"code": 0, "data": {"message_id": "om_post"}}
+  with mock.patch("urllib.request.urlopen", return_value=_mock_response(data)) as call:
+    assert api.send_post("tok", "oc_chat", markdown) == "om_post"
+    chat = call.call_args.args[0]
+    assert api.reply_post("tok", "om_anchor", markdown) == "om_post"
+    reply = call.call_args.args[0]
+  assert chat.full_url.endswith("/im/v1/messages?receive_id_type=chat_id")
+  assert json.loads(chat.data)["receive_id"] == "oc_chat"
+  assert reply.full_url.endswith("/im/v1/messages/om_anchor/reply")
+  assert json.loads(reply.data)["reply_in_thread"] is True
+  for request in (chat, reply):
+    body = json.loads(request.data)
+    assert request.method == "POST"
+    assert body["msg_type"] == "post"
+    assert json.loads(body["content"])["zh_cn"]["content"] == [
+      [{"tag": "md", "text": markdown}]]
+
+
 def test_get_bot_info():
   data = {"code": 0, "bot": {"open_id": "ou_bot"}}
   with mock.patch("urllib.request.urlopen", return_value=_mock_response(data)):

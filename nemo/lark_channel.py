@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 import urllib.error
 from dataclasses import dataclass, field
@@ -40,6 +41,13 @@ from .types import JsonObject
 from . import vision_cli
 
 ParentLookup = Callable[[str], str | None]
+
+_CODE_FENCE = re.compile(
+  r"^(?P<indent> {0,3})(?P<fence>`{3,}|~{3,})(?![`~])(?P<info>[^\r\n]*)\r?\n"
+  r"(?P<body>.*?)^(?P=indent)(?P=fence)[ \t]*\r?$", re.MULTILINE | re.DOTALL,
+)
+_POST_FENCE_INFO = re.compile(r"(?P<language>[-\w.+#]+)[ \t]+post")
+_CODE_FENCE_CLOSER = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*\r?$", re.MULTILINE)
 
 # Backoff (seconds) for retrying a card PATCH against the SAME message id when
 # an edge/CDN/WAF 403 (no Lark X-Request-Id) blocks it. The observed volc-dcdn
@@ -521,6 +529,17 @@ def _expand_merge_forward(token: str, message_id: str,
 
 class LarkChannel(Channel):
   """Channel implementation backed by Lark IM APIs and event streams."""
+
+  reply_format_hint = (
+    "Use the reply card by default. When the user asks to see a code diff, "
+    "put the complete diff in a top-level code fence with the opening line "
+    "```diff post and put any explanation outside the fence. For a long "
+    "standalone code listing, you can use the same form with its language "
+    "(for example, ```python post). Nemo sends these marked blocks as a "
+    "separate Markdown post in the current conversation and retains the "
+    "code in the reply card if delivery fails. Return the marked block in "
+    "your answer so Nemo can deliver it."
+  )
 
   # Class-level defaults so receive() is safe even when a test builds the
   # channel via __new__ (bypassing __init__). update_status keeps them
@@ -1601,6 +1620,67 @@ class LarkChannel(Channel):
       return self._retry_on_auth_error(
         lark_api.reply_message, self._reply_anchor, text, True)
     return self._retry_on_auth_error(lark_api.send_text, chat_id, text)
+
+  async def deliver_reply_posts(
+    self, chat_id: str, parts: list[str], *, thread_anchor: str = "",
+    source_message_id: str = "",
+  ) -> list[str]:
+    """Post marked code once, then keep the explanation on the reply card."""
+    marked: list[list[tuple[re.Match[str], str]]] = []
+    for text in parts:
+      blocks = []
+      for block in _CODE_FENCE.finditer(text):
+        info = _POST_FENCE_INFO.fullmatch(block["info"].strip())
+        if info and not block["indent"] and block["body"].strip():
+          fence = block["fence"]
+          body = block["body"]
+          # An unchanged line in a diff starts with a space, so a Markdown
+          # file's fence on that line can close the post's outer fence.
+          inner = max((len(run) for run in _CODE_FENCE_CLOSER.findall(body)
+                       if run[0] == fence[0]), default=0)
+          fence = fence[0] * max(len(fence), inner + 1)
+          code = f"{fence}{info['language']}\n{body}{fence}"
+          blocks.append((block, code))
+      marked.append(blocks)
+    markdown = "\n\n".join(code for blocks in marked for _, code in blocks)
+    if not markdown:
+      return parts
+
+    sent = False
+    try:
+      if not thread_anchor and self._chat_mode == "topic" and chat_id == self.chat_id:
+        thread_anchor = source_message_id
+        if not thread_anchor:
+          raise ValueError("no source message for the topic reply")
+      if thread_anchor:
+        await asyncio.to_thread(
+          self._retry_on_auth_error, lark_api.reply_post, thread_anchor, markdown)
+      else:
+        await asyncio.to_thread(
+          self._retry_on_auth_error, lark_api.send_post, chat_id, markdown)
+      sent = True
+    except Exception as e:
+      log.warning("Markdown post failed, retaining code in the reply (%s)", e)
+
+    rendered = []
+    for text, blocks in zip(parts, marked, strict=True):
+      if not blocks:
+        rendered.append(text)
+        continue
+      chunks = []
+      cursor = 0
+      for block, code in blocks:
+        chunks.append(text[cursor:block.start()])
+        if not sent:
+          chunks.append(code)
+        cursor = block.end()
+      chunks.append(text[cursor:])
+      reply = "".join(chunks).strip()
+      if sent:
+        note = "_Code sent in a separate message._"
+        reply = f"{reply}\n\n{note}" if reply else note
+      rendered.append(reply)
+    return rendered
 
   def supports_threads(self) -> bool:
     # Lark message threads work in group chats (and topic groups). p2p has no

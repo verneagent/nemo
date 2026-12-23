@@ -451,6 +451,7 @@ class AntigravityCodingAgent(CodingAgent):
     del credentials, chat_id, db, channel
     self._permission_mode = permission_mode
     self._system_prompt = system_prompt
+    self._system_prompt_pending = bool(system_prompt)
     if endpoint and (endpoint.base_url or endpoint.api_key):
       log.info(
         "antigravity ignores the supplied endpoint override (base_url=%s, "
@@ -785,11 +786,12 @@ class AntigravityCodingAgent(CodingAgent):
     """Inject instructions on the first turn of a conversation.
 
     agy has no system-prompt flag, so (like the Codex adapter) the card
-    rendering hint and the configured system prompt ride the first prompt and
-    stay in the conversation thereafter.
+    rendering hint and configured instructions go in the first prompt.
+    On resume, refresh configured instructions once for the new adapter.
     """
-    if self._session_id:
+    if self._session_id and not self._system_prompt_pending:
       return prompt
+    self._system_prompt_pending = False
     instructions = CARD_RENDERING_HINT
     if self._system_prompt:
       instructions = f"{self._system_prompt}\n\n{instructions}"

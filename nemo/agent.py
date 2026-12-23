@@ -2480,6 +2480,7 @@ async def main_loop(
 
   channel = LarkChannel(chat_id)
   await channel.start()
+  system_prompt = "\n\n".join(filter(None, (system_prompt, channel.reply_format_hint)))
 
   # Resolve operator & bot
   operator_open_id = ""
@@ -4729,6 +4730,17 @@ async def main_loop(
           # answer in the body instead of letting the Done card show only the
           # last one (the other would be buried in the Thinking panel).
           body_segments = _done_body_segments(_steer_answers, final_text)
+          original_parts = body_segments or [final_text]
+          rendered_parts = _await_channel(channel.deliver_reply_posts(
+            chat_id, original_parts,
+            thread_anchor=_turn_card_ref.anchor if _turn_card_ref else "",
+            source_message_id=reply.message_id if not reply.is_internal else "",
+          ))
+          rendered_answers = dict(zip(original_parts, rendered_parts, strict=True))
+          recorded_text = final_text
+          final_text = rendered_parts[-1]
+          if body_segments is not None:
+            body_segments = rendered_parts
           # Ask the active coding agent for any agent-specific note to tack
           # onto the response (e.g. Claude warns when the session jsonl is
           # getting large so the user remembers to /clear).
@@ -4736,11 +4748,16 @@ async def main_loop(
             trailing = coding_agent.trailing_note(_sdk_session_id)
             if trailing:
               final_text = final_text + trailing
+              recorded_text = recorded_text + trailing
           # Preserve the same timeline the user saw while the card was
           # working. The final answer is still rendered inline as the done
           # body, but keeping answer steps here preserves the working-phase
           # grouping inside the collapsible Thinking panel.
-          thinking = list(_turn_steps[_turn_active_start:])
+          thinking = [
+            dataclasses.replace(step, content=rendered_answers[step.content])
+            if step.kind == "answer" and step.content in rendered_answers else step
+            for step in _turn_steps[_turn_active_start:]
+          ]
           # Stage C (CARDKIT_PLAN.md): put the COMPLETE answer on the entity
           # card right before the Done PUT. With a real token stream the user
           # has already watched it grow (live_turn_answer); without one this
@@ -4779,8 +4796,8 @@ async def main_loop(
             if _turn_card_id != prev_id and _turn_card_segments:
               _turn_card_segments[-1].message_id = _turn_card_id
             db.clear_working(session_id)
-            if final_text:
-              db.record_sent(_turn_card_id, text=final_text, chat_id=chat_id)
+            if recorded_text:
+              db.record_sent(_turn_card_id, text=recorded_text, chat_id=chat_id)
           else:
             # Pure text response with no tools and no card created
             if final_text:

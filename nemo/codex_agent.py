@@ -285,6 +285,7 @@ class CodexCodingAgent(CodingAgent):
     del credentials, chat_id, db, channel
     self._permission_mode = permission_mode
     self._system_prompt = system_prompt
+    self._system_prompt_pending = bool(system_prompt)
     self._endpoint = endpoint or EndpointConfig()
     self._project_dir = ""
     self._model = ""
@@ -708,12 +709,14 @@ class CodexCodingAgent(CodingAgent):
       else:
         note = _CODEX_FORK_DIRECTIVE.format(
           project=self._project_dir, context=context)
-      return f"{note}\n\n{prompt}"
+      prompt = f"{note}\n\n{prompt}"
+      if not self._system_prompt_pending:
+        return prompt
     # Codex SDK has no system-prompt field, so inject instructions by
-    # prepending to the first turn of a thread. Subsequent turns inherit them
-    # via the persisted thread context. The card hint always goes in: without
-    # it the model has no idea a ```chart / ```panel / ```fold block renders.
-    if not self._session_id:
+    # prepending to the first turn. Also send configured instructions once
+    # on resume so a saved thread picks up the daemon's current capabilities.
+    if not self._session_id or self._system_prompt_pending:
+      self._system_prompt_pending = False
       instructions = CARD_RENDERING_HINT
       if self._system_prompt:
         instructions = f"{self._system_prompt}\n\n{instructions}"

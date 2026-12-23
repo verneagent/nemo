@@ -17,7 +17,7 @@ from unittest import mock
 import pytest
 
 from nemo import cards, fork_workspace
-from nemo.channel import CardRef
+from nemo.channel import CardRef, Channel
 from nemo.fork import ForkManager
 from nemo.turn import AnswerEvent, DoneEvent, ProgressEvent
 
@@ -100,6 +100,8 @@ class _FakeMainAgent:
 
 
 class _ThreadChannel:
+  deliver_reply_posts = Channel.deliver_reply_posts
+
   def __init__(self, threads=True):
     self._threads = threads
     self.thread_cards = []   # (anchor, card)
