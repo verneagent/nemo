@@ -574,6 +574,7 @@ def _synced_presets_for_provider(
   ant_disable_caching = _protocol_flag(
     pdata, "anthropic", "disablePromptCaching")
   prov_agents = _parse_agents(pdata.get("agents"), ())
+  prov_image, prov_video = _parse_vision(pdata.get("vision"), False, False)
   out: dict[str, Preset] = {}
   for mid in ids:
     out[prefix + mid] = Preset(
@@ -586,6 +587,8 @@ def _synced_presets_for_provider(
       disable_prompt_caching=ant_disable_caching,
       openai_url=openai_url,
       openai_remote=mid,
+      sees_image=prov_image,
+      sees_video=prov_video,
       agents=prov_agents,
     )
   return out

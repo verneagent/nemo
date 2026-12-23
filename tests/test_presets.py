@@ -6,6 +6,7 @@ import json
 import os
 from unittest import mock
 
+import nemo.presets
 from nemo.presets import (
   Preset, _flatten_providers, _parse_api_key, _parse_sync,
   _fetch_openai_models, _synthesize_synced_presets,
@@ -669,6 +670,53 @@ def test_synthesize_synced_presets_builds_prefixed_inherited_presets():
   assert p.agents == ("opencode", "codex", "claude")
   assert p.supports("opencode") is True
   assert p.supports("codex") is True
+
+
+def test_synthesize_inherits_provider_vision_block():
+  # A synced provider declares media input ONCE at the provider level; its
+  # synthesized oc-* presets must carry it, or every synced model is treated
+  # as text-only regardless of what the endpoint actually accepts.
+  providers = {
+    "opencode-go": {
+      "anthropic": {
+        "baseURL": "https://opencode.ai/inference/anthropic",
+        "apiKey": "{env:OPENCODE_GO_API_KEY}",
+      },
+      "openai": {
+        "baseURL": "https://opencode.ai/inference/openai/v1",
+        "apiKey": "{env:OPENCODE_GO_API_KEY}",
+      },
+      "sync": {"prefix": "oc-"},
+      "vision": {"image": True, "video": False},
+    },
+  }
+  with mock.patch.dict(os.environ, {"OPENCODE_GO_API_KEY": "sk-go"}):
+    out = _synthesize_synced_presets(
+      providers, lambda *_a: ["deepseek-v4.1-flash"], 5.0)
+  p = out["oc-deepseek-v4.1-flash"]
+  assert (p.sees_image, p.sees_video) == (True, False)
+
+
+def test_control_without_synced_vision_inheritance_synced_presets_stay_text_only():
+  # Permanent control: the old code built synced Presets without the vision
+  # fields, so a vision-enabled provider still read as text-only.
+  providers = {
+    "opencode-go": {
+      "openai": {
+        "baseURL": "https://opencode.ai/inference/openai/v1",
+        "apiKey": "{env:OPENCODE_GO_API_KEY}",
+      },
+      "sync": {"prefix": "oc-"},
+      "vision": {"image": True},
+    },
+  }
+  with mock.patch.dict(os.environ, {"OPENCODE_GO_API_KEY": "sk-go"}):
+    with mock.patch.object(
+      nemo.presets, "_parse_vision", lambda _raw, di, dv: (di, dv),
+    ):
+      out = _synthesize_synced_presets(
+        providers, lambda *_a: ["deepseek-v4.1-flash"], 5.0)
+  assert out["oc-deepseek-v4.1-flash"].sees_image is False
 
 
 def test_synthesize_carries_disable_prompt_caching():
