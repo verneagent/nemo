@@ -60,7 +60,7 @@ _CLOSE_CARD_MAX_FILES = 15
 # list the files" one — cannot say different things.
 _DEFERRED_CLOSE_NOTE = (
   "The worktree stays at `{path}` until you merge or discard (a daemon "
-  "restart reclaims it; the branch survives). A failed merge changes nothing.")
+  "restart reclaims it; the branch survives). You can retry a failed merge.")
 
 
 # Host-supplied hooks for daemon-owned watches (nemo/watches.py). A DEFAULT
@@ -1029,6 +1029,8 @@ class ForkManager:
     # live button behind. Memory-only: an old card whose note is gone still
     # works, it just gets a result card posted under it instead.
     self._close_notes: dict[str, str] = {}
+    # Close and decision clicks share the worktree and may arrive together.
+    self._close_lock = asyncio.Lock()
     # Reclaim worktrees a previous daemon process left behind. Once per
     # process, so a re-entered main loop never reaps a live fork.
     try:
@@ -1472,9 +1474,8 @@ class ForkManager:
       log.info("fork route refused: fork is closing (thread=%s)", thread_id)
       self._spawn_notice(
         thread_id,
-        "🍴 This fork is closed and waiting on the Merge / Discard card "
-        "above. Use its buttons to land or drop the work — or `/fork close` "
-        "again to re-post the card.")
+        "🍴 This fork is waiting on the Merge / Discard card above. "
+        "Use its buttons, or send `/fork close` again to refresh the card.")
       return True
     log.info("fork route: thread=%s", thread_id)
     # A real user message resets the watch wake-up budget (mirrors the main
@@ -1590,8 +1591,7 @@ class ForkManager:
       # The model process is gone; there is no conversation left to clear.
       await self.notice(
         thread_id,
-        "🍴 This fork is closed — its Merge / Discard card is what is left "
-        "to act on.")
+        "🍴 This fork is waiting for a decision on its Merge / Discard card.")
       return False
     if sess.lock.locked():
       # Say it landed after the turn, so it doesn't look ignored for minutes.
@@ -1762,7 +1762,7 @@ class ForkManager:
   def _thread_busy_text(existing: "ForkSession") -> str:
     if existing.closing:
       return (
-        "This thread's branch is closed and waiting on its Merge / Discard "
+        "This thread's branch is waiting on its Merge / Discard "
         "card — answer that card (or send `/fork close` again to re-post "
         "it) before opening another branch here.")
     return (
@@ -1831,6 +1831,10 @@ class ForkManager:
     into the repo's git dir. Nothing is merged automatically: the branch
     survives and the user decides what to do with it.
     """
+    async with self._close_lock:
+      return await self._close(thread_id)
+
+  async def _close(self, thread_id: str) -> bool:
     sess = self._forks.get(thread_id)
     if sess is None:
       return False
@@ -1902,13 +1906,14 @@ class ForkManager:
                 fork_workspace.branch_exists, ws.project, ws.branch)
               if branch_present:
                 files = await asyncio.to_thread(ws.changed_files)
+                committed = await asyncio.to_thread(ws.has_commits)
                 target = await asyncio.to_thread(
                   fork_workspace.head_target, ws.project)
                 deferred = False
                 kept = await asyncio.to_thread(ws.cleanup)
                 note = self._close_card_text(
-                  ws, files, kept, False, target, isolated=sess.isolated)
-                if not kept:
+                  ws, files, kept, committed, target, isolated=sess.isolated)
+                if ws.branch and not kept:
                   note += (
                     "\n\nIts worktree had already been removed outside "
                     f"Nemo; only branch `{ws.branch}` remains.")
@@ -1927,6 +1932,9 @@ class ForkManager:
             else:
               committed = await asyncio.to_thread(
                 ws.commit, f"nemo fork {sess.fork_id}: {sess.prompt0[:60]}")
+              # A repeated close may create no new commit. Check the branch
+              # tip so a failed or empty diff cannot finalize a pending fork.
+              committed = committed or await asyncio.to_thread(ws.has_commits)
               files = await asyncio.to_thread(ws.changed_files)
               target = await asyncio.to_thread(
                 fork_workspace.head_target, ws.project)
@@ -1952,8 +1960,8 @@ class ForkManager:
             # main chat is also allowed — closing branches do not block it —
             # and the startup sweep retries then too.
             note = (
-              "Closed, but committing the workspace failed "
-              f"({e}). Files are still at `{ws.path}`. `/fork close` here "
+              f"An error occurred while committing the workspace ({e}). "
+              f"Files are still at `{ws.path}`. `/fork close` here "
               "retries the commit (a `/restart` retries on startup).")
         else:
           try:
@@ -1973,7 +1981,7 @@ class ForkManager:
             commit_failed = True
             kept = await asyncio.to_thread(ws.cleanup)
             note = (
-              "Closed, but committing the workspace failed "
+              "An error occurred while committing the workspace "
               f"({e}). Files are at `{kept}`.")
       finally:
         if locked:
@@ -1986,7 +1994,6 @@ class ForkManager:
       await asyncio.to_thread(self._forget_branch, branch_key)
     card_id = ""
     try:
-      title = "🍴 Fork closed" if sess.writable else "🔎 Consult closed"
       buttons = None
       if ws is not None and ws.branch and not branch_gone and not kept \
           and not commit_failed:
@@ -2004,8 +2011,15 @@ class ForkManager:
             "fork_merge", ws.project, ws.branch, target)
           buttons.insert(
             0, (merge_button_label(target), merge, "primary"))
+      if commit_failed:
+        title, color = "⚠️ Fork close failed", "orange"
+      elif deferred or buttons:
+        title, color = "🍴 Fork awaiting merge or discard", "grey"
+      else:
+        title = "🍴 Fork closed" if sess.writable else "🔎 Consult closed"
+        color = "grey"
       card = cards.build_card(
-        title, body=note, color="grey", buttons=buttons,
+        title, body=note, color=color, buttons=buttons,
         chat_id=sess.chat_id)
       card_id, _ = await self._ch.send_card_in_thread(sess.root_msg_id, card)
       if buttons and card_id:
@@ -2023,12 +2037,10 @@ class ForkManager:
   async def branch_action(
     self, action: str, card_msg_id: str,
   ) -> bool:
-    """Act on a CLOSED fork's Merge / Discard button. Returns False if the
-    action is not one of ours.
+    """Handle a Merge / Discard button for a fork awaiting a decision.
 
-    Stateless on purpose: the fork session is long gone by the time this can
-    fire (possibly across a daemon restart), so the project and branch come
-    out of the action token itself.
+    True means the button belonged to Nemo. A click may arrive after a daemon
+    restart, so the project and branch come from the token.
     """
     decoded = decode_branch_action(action)
     if decoded is None:
@@ -2050,7 +2062,12 @@ class ForkManager:
           log.warning("fork: expired-button notice failed: %s", e)
         return True
       return False
-    kind, project, branch, target = decoded
+    async with self._close_lock:
+      return await self._apply_branch_action(*decoded, card_msg_id)
+
+  async def _apply_branch_action(
+    self, kind: str, project: str, branch: str, target: str, card_msg_id: str,
+  ) -> bool:
     log.info("fork branch action: %s branch=%s into=%s project=%s",
              kind, branch, target, project)
     frozen = self._close_notes.pop(card_msg_id, "")
@@ -2104,18 +2121,20 @@ class ForkManager:
     except Exception as e:
       ok = False
       log.warning("fork: branch action %s failed: %s", kind, e)
-      title, color = "⚠️ Fork action failed", "orange"
       if kind == "fork_merge":
+        title, color = "⚠️ Fork merge failed", "orange"
         manual = (
           f"git merge --no-ff {branch}" if not target
           or target.startswith(fork_workspace.DETACHED_TARGET_PREFIX)
           else f"git checkout {target} && git merge --no-ff {branch}")
+        kept = ("The fork is still here. "
+                if self._session_for_branch(project, branch) else "")
         text = (
           f"Could not merge `{branch}`: {e}\n\n"
-          "Nothing was changed — merge aborted, branch intact. The fork is "
-          "still here; fix the checkout and click again, or merge by hand: "
+          f"{kept}Resolve the reported issue and click Merge again, or run "
           f"`{manual}`.")
       else:
+        title, color = "⚠️ Fork discard failed", "orange"
         text = (
           f"Could not delete `{branch}`: {e}\n\n"
           "The branch is still there. Retry once its worktree is released, or "
@@ -2244,8 +2263,8 @@ class ForkManager:
         # The commit went through but `git diff` gave us nothing to list.
         # Saying "no changes" here would be a lie the user cannot check.
         text = (
-          f"Closed — work is on `{ws.branch}`, but the changed-file list "
-          f"could not be read. Review: `git diff {ws.base[:12]}...{ws.branch}`.")
+          f"Work is saved on `{ws.branch}`. See the diff with "
+          f"`git diff {ws.base[:12]}...{ws.branch}`.")
         # A deferred card also has to say where the worktree is and that a
         # failed merge is retryable — this shape used to return before the
         # deferred sentence, so its buttons appeared with no explanation.
@@ -2272,7 +2291,7 @@ class ForkManager:
         "Project checkout unreadable at close — no Merge button; merge by "
         f"hand: `git merge --no-ff {ws.branch}`.")
     body = (
-      f"Closed — {len(files)} file(s) on `{ws.branch}`. Nothing was merged."
+      f"Changes saved on `{ws.branch}` ({len(files)} file(s))."
       f"\n\n{shown}{more}\n\n"
       f"Review: `git diff {ws.base[:12]}...{ws.branch}`  \n"
       f"{merge_line}")

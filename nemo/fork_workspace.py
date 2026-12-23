@@ -27,9 +27,9 @@ read-only by instruction only.
 
 The **daemon** commits the snapshot when the fork closes (see
 ``ForkWorkspace.commit``) — an isolated fork's own ``git`` may be blocked by
-its OS sandbox, the daemon is not, and the branch is the same either way. The
-worktree is then removed but its branch survives, so closing a fork never
-loses work.
+its OS sandbox, the daemon is not, and the branch is the same either way.
+The worktree stays available while the user decides whether to merge or
+discard the branch.
 """
 
 from __future__ import annotations
@@ -39,7 +39,10 @@ import logging
 import os
 import shutil
 import subprocess
+import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 from .coding_agent import ForkWorkspaceSpec
@@ -112,6 +115,14 @@ class ForkWorkspace:
     """
     out = _git_out(self.project, "diff", "--name-only", self.base, self.branch)
     return [line for line in out.splitlines() if line.strip()]
+
+  def has_commits(self) -> bool:
+    """Whether the fork's tip differs from its snapshot, even with no diff."""
+    tip = _git_out(self.project, "rev-parse", "--verify",
+                   f"refs/heads/{self.branch}").strip()
+    if not tip:
+      raise ForkWorkspaceError(f"could not read fork branch {self.branch}")
+    return tip != self.base
 
   def commit(self, message: str) -> bool:
     """Stage and commit everything in the workspace. Daemon-side on purpose:
@@ -296,15 +307,11 @@ def branch_merged(project: str, branch: str) -> bool:
 
 
 def merge_branch(project: str, branch: str, expected_target: str) -> str:
-  """Merge a fork's branch into the project's current HEAD.
+  """Sync the fork with the target, then land the result in the project.
 
-  Returns the branch that was merged into. Raises ``ForkWorkspaceError`` when
-  git refuses (a conflict, or uncommitted edits in a file the merge writes),
-  and the merge is then ABORTED so the checkout returns to its pre-merge state
-  and the branch is left untouched (it still holds the work). The user's own
-  edits are never touched or stashed for them: the fork stays in place, so a
-  failed merge leaves everything exactly as it was and the user can resolve it
-  and click again.
+  Prepare the sync from the fork tip in a detached worktree. A sync conflict
+  stays out of the project checkout, and a blocked landing leaves the fork's
+  ref and worktree intact for a retry. Returns the destination on success.
 
   ``expected_target`` is the destination the close card NAMED (see
   ``head_target``), and it is REQUIRED: the click can arrive long after that
@@ -324,24 +331,26 @@ def merge_branch(project: str, branch: str, expected_target: str) -> str:
   if not feature.startswith(FORK_BRANCH_PREFIX):
     raise ForkWorkspaceError(
       f"{feature} is not a fork branch; refusing to merge it")
-  if not _git_out(top, "rev-parse", "--verify", f"refs/heads/{feature}"):
+  feature_ref = f"refs/heads/{feature}"
+  tip = _git_out(top, "rev-parse", "--verify", feature_ref).strip()
+  if not tip:
     raise ForkWorkspaceError(f"branch {feature} no longer exists")
   if not expected_target:
     raise ForkWorkspaceError(
       "this card does not name where it merges into (the project's checkout "
       "could not be read when the fork closed), so nothing was merged. "
       f"Merge by hand with `git merge --no-ff {feature}`.")
+  current_target = head_target(top)
   if expected_target.startswith(DETACHED_TARGET_PREFIX):
     promised = expected_target[len(DETACHED_TARGET_PREFIX):]
-    current = _git_out(top, "rev-parse", "HEAD").strip()
-    if current != promised:
+    if current_target != expected_target:
       raise ForkWorkspaceError(
         "this card merges into the detached checkout at "
         f"{promised[:12]}, but that checkout has moved since — nothing was "
         "merged. Check out that commit and click again, or merge by hand.")
     target = f"detached HEAD ({promised[:12]})"
   else:
-    target = _git_out(top, "rev-parse", "--abbrev-ref", "HEAD").strip() or "HEAD"
+    target = current_target or "HEAD"
     if target != expected_target:
       raise ForkWorkspaceError(
         f"this card merges into `{expected_target}`, but the project is on "
@@ -349,40 +358,89 @@ def merge_branch(project: str, branch: str, expected_target: str) -> str:
         "and click again, or merge by hand.")
   # A retried click after the branch was already merged (here, or by hand) has
   # nothing to write.
-  if _is_ancestor(top, feature):
+  target_tip = _git_out(top, "rev-parse", "--verify", "HEAD").strip()
+  if not target_tip:
+    raise ForkWorkspaceError("could not read the merge target's HEAD")
+  if _is_ancestor(top, tip, target_tip):
     return target
+  with _sync_fork(top, tip, target_tip, feature, target) as prepared:
+    if (head_target(top) != expected_target
+        or _git_out(top, "rev-parse", "--verify", "HEAD").strip() != target_tip):
+      raise ForkWorkspaceError(
+        f"the target `{target}` moved during preparation. Click Merge again.")
+    if _git_out(top, "rev-parse", "--verify", feature_ref).strip() != tip:
+      raise ForkWorkspaceError(
+        f"the fork branch `{feature}` moved during preparation. Click Merge again.")
+    _merge_into_checkout(top, prepared, f"Merge {feature}")
+  return target
+
+
+@contextmanager
+def _sync_fork(top: str, tip: str, target_tip: str, feature: str,
+               target: str) -> Iterator[str]:
+  if _is_ancestor(top, target_tip, tip):
+    yield tip
+    return
+  # Keep the detached HEAD around until landing pins the merge commit in the
+  # target's history. Neither step needs to move the original fork branch.
+  with tempfile.TemporaryDirectory(
+      prefix="nemo-fork-merge-", ignore_cleanup_errors=True) as root:
+    scratch = os.path.join(root, "worktree")
+    try:
+      try:
+        added = _run(["git", "-C", top, "-c", f"core.hooksPath={os.devnull}",
+                      "worktree", "add", "--detach", scratch, tip])
+        if added.returncode != 0:
+          detail = (added.stderr or added.stdout).strip()[:400]
+          raise ForkWorkspaceError(f"could not create merge worktree: {detail}")
+        _merge_into_checkout(scratch, target_tip, f"Merge {target} into {feature}",
+                             run_hooks=False)
+        merged = _git_out(scratch, "rev-parse", "--verify", "HEAD").strip()
+        if not merged:
+          raise ForkWorkspaceError("could not read the synchronized fork commit")
+      except (ForkWorkspaceError, OSError, subprocess.TimeoutExpired) as e:
+        raise ForkWorkspaceError(
+          f"could not sync `{target}` into `{feature}`: {e}") from e
+      yield merged
+    finally:
+      if os.path.exists(scratch) and not _git_ok(
+          top, "worktree", "remove", "--force", scratch):
+        log.warning("fork merge: could not remove temporary worktree %s", scratch)
+
+
+def _merge_into_checkout(top: str, source: str, message: str,
+                         *, run_hooks: bool = True) -> None:
+  # An existing merge belongs to the user. Never abort it on our error path.
+  if _git_out(top, "rev-parse", "--verify", "--quiet", "MERGE_HEAD"):
+    raise ForkWorkspaceError("finish or abort the merge already in progress")
+  cmd = ["git", "-C", top, "-c", "user.name=nemo", "-c", "user.email=nemo@localhost"]
+  if not run_hooks:
+    cmd.extend(("-c", f"core.hooksPath={os.devnull}"))
   try:
-    done = _run(_merge_cmd(top, feature))
+    done = _run(cmd + [
+      "merge", "--commit", "--no-ff", "--no-verify", "--no-autostash",
+      "-m", message, source])
   except (OSError, subprocess.TimeoutExpired) as e:
     # A merge that never returned may have written MERGE_HEAD / conflict
     # markers before dying; leaving that behind while reporting a clean
     # abort would hand the user a half-merged checkout.
     _git_ok(top, "merge", "--abort")
-    raise ForkWorkspaceError(
-      f"git merge did not finish ({e}); the merge was aborted") from e
-  if done.returncode == 0:
-    return target
+    raise ForkWorkspaceError(f"git merge did not finish ({e})") from e
+  if done.returncode == 0 and _is_ancestor(top, source):
+    return
   # A conflicted merge leaves a dirty index and a MERGE_HEAD; undo it so a
   # failed merge never leaves the user's checkout half-merged.
   _git_ok(top, "merge", "--abort")
+  if done.returncode == 0:
+    raise ForkWorkspaceError("Git exited successfully without landing the merge")
   detail = (done.stderr or done.stdout).strip()
   raise ForkWorkspaceError(detail[:400] or "git merge failed")
 
 
-def _merge_cmd(top: str, feature: str) -> list[str]:
-  # --no-ff keeps the fork's work as one identifiable merge commit instead of
-  # silently fast-forwarding it into the main line.
-  return [
-    "git", "-C", top,
-    "-c", "user.name=nemo", "-c", "user.email=nemo@localhost",
-    "merge", "--no-ff", "--no-verify", "-m", f"Merge {feature}", feature,
-  ]
-
-
-def _is_ancestor(top: str, feature: str) -> bool:
+def _is_ancestor(top: str, feature: str, head: str = "HEAD") -> bool:
   try:
     return _run(["git", "-C", top, "merge-base", "--is-ancestor",
-                 feature, "HEAD"]).returncode == 0
+                 feature, head]).returncode == 0
   except (OSError, subprocess.TimeoutExpired) as e:
     log.warning("fork merge: ancestor check could not run: %s", e)
     return False

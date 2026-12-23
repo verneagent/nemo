@@ -502,6 +502,33 @@ def test_merge_branch_brings_the_fork_s_commit_into_the_current_branch(tmp_path)
   assert "nemo/fork-m1" in _git(repo, "log", "-1", "--format=%s")
 
 
+def test_merge_syncs_the_target_into_the_fork_before_landing(tmp_path):
+  repo = _repo(tmp_path)
+  _git(repo, "branch", "-m", "release")
+  _git(repo, "config", "branch.release.mergeOptions", "--no-commit")
+  ws = fork_workspace.create(str(repo), _root(tmp_path), "m-sync")
+  Path(ws.path, "a.txt").write_text("fork change\n", encoding="utf-8")
+  ws.commit("fork work")
+  fork_tip = _git(repo, "rev-parse", ws.branch).strip()
+  (repo / "release.txt").write_text("target change\n", encoding="utf-8")
+  _git(repo, "add", "release.txt")
+  _git(repo, "commit", "-qm", "advance target")
+  target_tip = _git(repo, "rev-parse", "HEAD").strip()
+  worktrees = _git(repo, "worktree", "list", "--porcelain").splitlines()
+
+  assert fork_workspace.merge_branch(str(repo), ws.branch, "release") == "release"
+
+  assert _git(repo, "rev-parse", "HEAD^1").strip() == target_tip
+  # The landing's second parent is the sync, with the fork as its first parent.
+  assert _git(repo, "rev-parse", "HEAD^2^1").strip() == fork_tip
+  assert _git(repo, "rev-parse", "HEAD^2^2").strip() == target_tip
+  assert _git(repo, "show", "HEAD:a.txt") == "fork change\n"
+  assert _git(repo, "show", "HEAD:release.txt") == "target change\n"
+  updated_worktrees = _git(repo, "worktree", "list", "--porcelain").splitlines()
+  assert [line for line in updated_worktrees if line.startswith("worktree ")] == [
+    line for line in worktrees if line.startswith("worktree ")]
+
+
 def test_a_merge_refuses_a_named_target_that_moved(tmp_path):
   """The card named a branch; the checkout moved before the click. Merging
   into the branch the user did not pick is silent surprise, so the guarded
@@ -601,6 +628,7 @@ def test_a_merge_over_uncommitted_edits_is_refused_and_changes_nothing(
   # The user has an UNCOMMITTED edit in the same file the merge would write.
   dirty = "user first line\n" + "".join(lines[1:])
   (repo / "a.txt").write_text(dirty, encoding="utf-8")
+  _git(repo, "config", "merge.autostash", "true")
 
   try:
     fork_workspace.merge_branch(
@@ -641,6 +669,33 @@ def test_a_merge_blocked_by_an_untracked_file_is_refused_not_stashed(tmp_path):
   assert (repo / "new.txt").read_text() == "user's untracked file\n"
 
 
+def test_a_fork_merge_preserves_a_merge_already_in_progress(tmp_path):
+  repo = _repo(tmp_path)
+  home = fork_workspace.head_target(str(repo))
+  ws = fork_workspace.create(str(repo), _root(tmp_path), "m-in-progress")
+  Path(ws.path, "a.txt").write_text("fork version\n", encoding="utf-8")
+  ws.commit("fork work")
+  _git(repo, "checkout", "-qb", "user-work")
+  (repo / "user.txt").write_text("user work\n", encoding="utf-8")
+  _git(repo, "add", "user.txt")
+  _git(repo, "commit", "-qm", "user work")
+  _git(repo, "checkout", "-q", home)
+  _git(repo, "merge", "--no-commit", "--no-ff", "user-work")
+  pending = _git(repo, "rev-parse", "MERGE_HEAD")
+  status = _git(repo, "status", "--porcelain")
+
+  try:
+    fork_workspace.merge_branch(str(repo), ws.branch, home)
+  except fork_workspace.ForkWorkspaceError as e:
+    assert "merge already in progress" in str(e)
+  else:
+    raise AssertionError("the user's existing merge must be preserved")
+
+  assert _git(repo, "rev-parse", "MERGE_HEAD") == pending
+  assert _git(repo, "status", "--porcelain") == status
+  assert (repo / "user.txt").read_text() == "user work\n"
+
+
 def test_a_retried_merge_is_a_no_op_and_leaves_the_tree_alone(tmp_path):
   """A second click (or a hand merge) must not run a stash/merge/pop cycle
   over the user's working copy just to discover there is nothing to do."""
@@ -666,17 +721,20 @@ def test_a_conflicting_merge_is_aborted_and_the_branch_survives(tmp_path):
   ws = fork_workspace.create(str(repo), _root(tmp_path), "m2")
   Path(ws.path, "a.txt").write_text("fork version\n", encoding="utf-8")
   ws.commit("fork work")
-  ws.cleanup()
   # Diverge the main branch on the same line.
   (repo / "a.txt").write_text("main version\n", encoding="utf-8")
   _git(repo, "add", "-A")
   _git(repo, "commit", "-qm", "main edit")
+  target_tip = _git(repo, "rev-parse", "HEAD").strip()
+  fork_tip = _git(repo, "rev-parse", ws.branch).strip()
+  worktrees = _git(repo, "worktree", "list", "--porcelain")
 
   try:
     fork_workspace.merge_branch(
       str(repo), "nemo/fork-m2", fork_workspace.head_target(str(repo)))
   except fork_workspace.ForkWorkspaceError as e:
-    assert "conflict" in str(e).lower() or "CONFLICT" in str(e)
+    assert "could not sync" in str(e)
+    assert "conflict" in str(e).lower()
   else:
     raise AssertionError("a conflicting merge must raise")
 
@@ -685,7 +743,11 @@ def test_a_conflicting_merge_is_aborted_and_the_branch_survives(tmp_path):
   assert not (repo / ".git" / "MERGE_HEAD").exists()
   assert (repo / "a.txt").read_text() == "main version\n"
   # The fork's work is still on its branch.
+  assert _git(repo, "rev-parse", "HEAD").strip() == target_tip
+  assert _git(repo, "rev-parse", ws.branch).strip() == fork_tip
   assert _git(repo, "show", "nemo/fork-m2:a.txt") == "fork version\n"
+  assert _git(ws.path, "status", "--porcelain") == ""
+  assert _git(repo, "worktree", "list", "--porcelain") == worktrees
 
 
 def test_drop_branch_deletes_a_closed_fork_s_branch(tmp_path):
