@@ -154,16 +154,7 @@ CARD_RENDERING_HINT = (
   "reply. Keep local paths out of Markdown image syntax.\n"
   "Markdown tables need the | --- | separator row after the header; one "
   "markdown block renders at most 4 tables (we split the rest "
-  "automatically).\n\n"
-  "Prefer a Lark Markdown post (msg_type=post, tag=md) with a language-tagged "
-  "fence when a long code listing stands alone or only needs simple Markdown "
-  "around it. If you cannot post to the current chat or thread, show the "
-  "fenced code in the card.\n\n"
-  "When the user asks to see a code diff, put any explanation in the Card V2 "
-  "reply. Prefer sending the diff itself as a separate Lark Markdown post "
-  "(msg_type=post, tag=md) in the current chat or thread, using a ```diff "
-  "fence even for short diffs. If you cannot send the post, include the "
-  "fenced diff in the card."
+  "automatically)."
 )
 
 if TYPE_CHECKING:

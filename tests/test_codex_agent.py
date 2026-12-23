@@ -302,8 +302,30 @@ def test_resumed_codex_thread_gets_current_reply_instructions_once():
     system_prompt=LarkChannel.reply_format_hint,
   )
   agent._session_id = "saved-thread"
-  assert "```diff post" in agent._prepare_prompt("show the diff")
+  prompt = agent._prepare_prompt("show the diff")
+  assert "```diff post" in prompt
+  assert prompt.count("```diff") == prompt.count("```diff post")
   assert agent._prepare_prompt("continue") == "continue"
+
+
+def test_control_stale_card_hint_also_teaches_an_unmarked_diff(monkeypatch):
+  from nemo.lark_channel import LarkChannel
+
+  monkeypatch.setattr(
+    codex_agent, "CARD_RENDERING_HINT",
+    codex_agent.CARD_RENDERING_HINT + "\n\n"
+    "Prefer sending the diff itself as a separate Lark Markdown post "
+    "(msg_type=post, tag=md) in the current chat or thread, using a ```diff "
+    "fence even for short diffs.",
+  )
+  agent = CodexCodingAgent(
+    {}, "oc_1", _DummyDB(), _DummyChannel(),
+    system_prompt=LarkChannel.reply_format_hint,
+  )
+  agent._session_id = "saved-thread"
+  prompt = agent._prepare_prompt("show the diff")
+  assert "```diff post" in prompt
+  assert prompt.count("```diff") > prompt.count("```diff post")
 
 
 def test_control_without_the_hint_constant_codex_promises_no_chart(monkeypatch):
@@ -801,30 +823,77 @@ def test_codex_backend_failure_does_not_retry_after_progress():
   asyncio.run(_run())
 
 
-def test_codex_trailing_note_warns_when_context_is_large():
+@pytest.fixture
+def codex_context_rollout(tmp_path, monkeypatch):
+  monkeypatch.setattr(codex_agent, "_CODEX_SESSIONS", tmp_path)
+  return tmp_path / "rollout-sess-x.jsonl"
+
+
+def _codex_token_count(used, window):
+  return json.dumps({
+    "type": "event_msg",
+    "payload": {
+      "type": "token_count",
+      "info": {
+        "last_token_usage": {"total_tokens": used},
+        "model_context_window": window,
+      },
+    },
+  }) + "\n"
+
+
+@pytest.fixture
+def codex_with_high_cumulative_usage(codex_context_rollout):
   agent = CodexCodingAgent({}, "oc_1", _DummyDB(), _DummyChannel())
-  agent._cum_usage = {
-    "input_tokens": 181_000,
-    "cached_input_tokens": 120_000,
-    "output_tokens": 2_000,
-  }
+  agent._per_turn_usage({
+    "input_tokens": 2_092_733,
+    "cached_input_tokens": 1_992_322,
+    "output_tokens": 12_656,
+  })
+  codex_context_rollout.write_text(_codex_token_count(112_246, 475_000))
+  return agent
+
+
+def test_codex_trailing_note_uses_current_context_instead_of_cumulative_usage(
+  codex_with_high_cumulative_usage,
+):
+  assert codex_with_high_cumulative_usage.trailing_note("sess-x") == ""
+
+
+def test_control_codex_cumulative_usage_warns_with_room_in_window(
+  monkeypatch, codex_with_high_cumulative_usage,
+):
+  def cumulative_note(self, _session_id):
+    total = self._cum_usage["input_tokens"] + self._cum_usage["output_tokens"]
+    return f"Codex context is getting large (~{total:,} tokens)" if total >= 180_000 else ""
+
+  monkeypatch.setattr(CodexCodingAgent, "trailing_note", cumulative_note)
+  assert "2,105,389 tokens" in codex_with_high_cumulative_usage.trailing_note("sess-x")
+
+
+def test_codex_trailing_note_warns_at_eighty_percent_of_reported_window(codex_context_rollout):
+  agent = CodexCodingAgent({}, "oc_1", _DummyDB(), _DummyChannel())
+  codex_context_rollout.write_text(
+    _codex_token_count(79_999, 100_000)
+    + _codex_token_count(80_000, 100_000)
+    + json.dumps({"type": "response_item", "payload": {"output": "x" * 65_400}}) + "\n"
+  )
 
   note = agent.trailing_note("sess-x")
 
-  assert "Codex context is getting large" in note
-  assert "⚠️" in note
+  assert "⚠️ Codex context is getting large (80,000 / 100,000 tokens, 80.0%)" in note
   assert "`/clear`" in note
   assert "`/session recall`" in note
 
 
-def test_codex_trailing_note_stays_quiet_below_warning_threshold():
+@pytest.mark.parametrize("newest", [
+  _codex_token_count(430_000, None),
+  '{"type":"compacted","payload":{}}\n',
+  '{"type":"event_msg","payload":{"type":"task_started"}}\n',
+])
+def test_codex_trailing_note_requires_current_window_measurement(codex_context_rollout, newest):
   agent = CodexCodingAgent({}, "oc_1", _DummyDB(), _DummyChannel())
-  agent._cum_usage = {
-    "input_tokens": 100_000,
-    "cached_input_tokens": 50_000,
-    "output_tokens": 1_000,
-  }
-
+  codex_context_rollout.write_text(_codex_token_count(430_000, 475_000) + newest)
   assert agent.trailing_note("sess-x") == ""
 
 

@@ -13,7 +13,8 @@ import uuid
 from pathlib import Path
 import shutil
 from asyncio.subprocess import Process
-from typing import Callable
+from collections.abc import Iterator
+from typing import BinaryIO, Callable
 
 from .channel import Channel
 from .cards import CARD_RENDERING_HINT
@@ -45,8 +46,8 @@ _CODEX_EFFORT_LEVELS = frozenset({
 })
 
 # Codex persists each thread as a rollout jsonl under here, keyed by thread id.
-_CODEX_SESSIONS = Path(os.path.expanduser("~/.codex/sessions"))
-_CODEX_CONTEXT_WARNING_TOKENS = 180_000
+_CODEX_SESSIONS = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser() / "sessions"
+_CODEX_CONTEXT_WARNING_FRACTION = 0.8
 _CODEX_STDERR_TAIL_LINES = 20
 _CODEX_MULTI_AGENT_DEPRECATION = "`[features].multi_agent` is deprecated."
 _CODEX_BACKEND_RETRY_ATTEMPTS = 3
@@ -189,6 +190,64 @@ def _read_codex_cumulative(thread_id: str) -> dict[str, int]:
   return baseline
 
 
+def _rollout_lines_from_end(rollout: BinaryIO) -> Iterator[bytes]:
+  """Read newest records first without loading the entire rollout."""
+  offset = rollout.seek(0, os.SEEK_END)
+  fragments: list[bytes] = []
+  while offset:
+    size = min(offset, 64 * 1024)
+    offset -= size
+    rollout.seek(offset)
+    lines = rollout.read(size).split(b"\n")
+    fragments.append(lines.pop())
+    if lines:
+      yield b"".join(reversed(fragments))
+      yield from reversed(lines[1:])
+      fragments = [lines[0]]
+  if fragments:
+    yield b"".join(reversed(fragments))
+
+
+def _read_codex_context(thread_id: str) -> tuple[int, int] | None:
+  """Read the latest context usage and window reported by Codex."""
+  path = _find_codex_rollout(thread_id)
+  if not path:
+    return None
+  try:
+    with open(path, "rb") as rollout:
+      for line in _rollout_lines_from_end(rollout):
+        if not any(tag in line for tag in (b'"token_count"', b'"compacted"', b'"task_started"')):
+          continue
+        try:
+          record = json.loads(line)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+          log.debug("Skipping invalid Codex rollout record: %s", exc)
+          continue
+        if not isinstance(record, dict):
+          continue
+        if record.get("type") == "compacted":
+          break
+        payload = record.get("payload")
+        if record.get("type") != "event_msg" or not isinstance(payload, dict):
+          continue
+        if payload.get("type") == "task_started":
+          break
+        if payload.get("type") != "token_count":
+          continue
+        info = payload.get("info")
+        if not isinstance(info, dict):
+          return None
+        last = info.get("last_token_usage")
+        used = last.get("total_tokens") if isinstance(last, dict) else None
+        window = info.get("model_context_window")
+        if type(used) is int and used >= 0 and type(window) is int and window > 0:
+          return used, window
+        return None
+  except OSError as exc:
+    log.debug("Codex context usage read failed: %s", exc)
+  return None
+
+
 def _seed_fork_rollout(parent_thread_id: str) -> tuple[str, str]:
   """Copy a parent rollout to a new thread id so a fork can resume it without
   mutating the parent (Codex resume APPENDS to the resumed file, so the fork
@@ -226,11 +285,6 @@ def _short(text: str, limit: int) -> str:
   if len(text) <= limit:
     return text
   return text[: limit - 3] + "..."
-
-
-def _codex_cumulative_total(usage: dict[str, int]) -> int:
-  """Return Codex's best known cumulative context footprint."""
-  return max(0, usage.get("input_tokens", 0)) + max(0, usage.get("output_tokens", 0))
 
 
 def _is_codex_compact_failure(message: str) -> bool:
@@ -642,14 +696,17 @@ class CodexCodingAgent(CodingAgent):
       self._fork_rollout_path = ""
 
   def trailing_note(self, sdk_session_id: str) -> str:
-    del sdk_session_id
-    total = _codex_cumulative_total(self._cum_usage)
-    if total < _CODEX_CONTEXT_WARNING_TOKENS:
+    context = _read_codex_context(sdk_session_id)
+    if context is None:
+      return ""
+    used, window = context
+    fraction = used / window
+    if fraction < _CODEX_CONTEXT_WARNING_FRACTION:
       return ""
     return (
       "\n\n<font color='grey'>⚠️ Codex context is getting large "
-      f"(~{total:,} tokens). Consider `/clear` followed by `/session recall` "
-      "before another long turn to avoid remote compact failures.</font>"
+      f"({used:,} / {window:,} tokens, {fraction:.1%}). "
+      "If compaction repeatedly fails, use `/clear` followed by `/session recall`.</font>"
     )
 
   def _per_turn_usage(self, cumulative: JsonObject) -> JsonObject:
