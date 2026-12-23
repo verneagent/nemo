@@ -166,7 +166,7 @@ def _ensure_tables(conn: sqlite3.Connection) -> None:
   # regardless of agent — a codex thread id can sit in there from
   # a previous codex run, and copying it into claude_session_id would
   # make the next claude daemon try to resume a codex thread.  The
-  # claude SDK doesn't have the lazy-throw fallback the codex sidecar
+  # claude SDK doesn't have the lazy-throw fallback the Codex adapter
   # does, so that surfaces as a silent subprocess exit-1 loop. Cheap
   # to lose one resume on upgrade; expensive to debug a wedged daemon.
   # CardKit entity id of the live working card (CARDKIT_PLAN.md Stage A).

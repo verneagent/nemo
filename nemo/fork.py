@@ -36,7 +36,9 @@ from typing import Awaitable, Callable
 
 from . import cards, fork_workspace, turn_cards
 from .channel import CardRef, Channel
-from .coding_agent import CodingAgent, ForkWorkspaceSpec
+from .coding_agent import (
+  CodingAgent, ForkWorkspaceSpec, SteerReceipt, unknown_steer_message,
+)
 from .turn import (
   AnswerDeltaEvent, AnswerEvent, DoneEvent, ErrorEvent, ProgressEvent,
   TurnEvent,
@@ -226,6 +228,27 @@ def merge_button_label(target: str) -> str:
 
 
 @dataclass
+class _ForkInput:
+  prompt: str
+  message_id: str
+  run_as_turn: bool = True
+  watch_wake: bool = False
+  receipt: SteerReceipt | None = None
+  get_id: str = ""
+  previous_answer: str = ""
+
+
+@dataclass
+class _ForkSteering:
+  seq: int
+  followups: list[_ForkInput] = field(default_factory=list)
+  attempted: int = 0
+  accepting: bool = True
+  saw_tool: bool = False
+  task: asyncio.Task[None] | None = None
+
+
+@dataclass
 class ForkSession:
   """One live fork: its agent, workspace, Lark sub-thread, and turn lock."""
   agent: CodingAgent
@@ -256,7 +279,12 @@ class ForkSession:
   # message in the thread is answered with a notice instead of a model turn
   # (the model process is gone), and a second `/fork close` re-posts the card.
   closing: bool = False
+  # A queued close refuses inputs while the owning agent is still counted as live.
+  close_requested: bool = False
   lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+  ack_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+  steering: _ForkSteering | None = None
+  pending_clears: int = 0
   # Set by ForkManager.interrupt so the in-flight turn renders "stopped"
   # instead of "done"; reset at the start of each turn.
   interrupt_requested: bool = False
@@ -678,6 +706,7 @@ class _ForkRenderer:
     # same point the main turn drops its ack (`_ensure_card` → `_clear_ack`).
     self._clear_ack = clear_ack
     self._steps: list[cards.ThinkingStep] = []
+    self.steer_answers: list[str] = []
     # The EFFECTIVE handle to the working card: an entity card carries a
     # card_id, and the channel may replace it (degradation) — so this, not
     # the first message id, is what later updates use.
@@ -900,6 +929,11 @@ class _ForkRenderer:
     except Exception as e:
       log.warning("fork: failed to render terminal card: %s", e)
 
+  def completed_answer(self) -> str:
+    if self._steps and self._steps[-1].kind == "answer":
+      return self._steps[-1].content
+    return ""
+
   def on_event(self, ev: TurnEvent) -> None:
     if isinstance(ev, ProgressEvent):
       self._steps.append(cards.ThinkingStep(ev.kind, ev.summary))
@@ -951,16 +985,18 @@ class _ForkRenderer:
         # UX) rather than a "done" card for a turn the user cut short.
         card = self.stopped_card()
       else:
-        rendered, = self._await(self._ch.deliver_reply_posts(
-          self._sess.chat_id, [final], thread_anchor=self._sess.root_msg_id))
-        if rendered != final:
-          thinking = [replace(step, content=rendered)
-                      if step.kind == "answer" and step.content == final else step
-                      for step in thinking]
-          final = rendered
+        segments = turn_cards.done_body_segments(self.steer_answers, final)
+        parts = segments or [final]
+        rendered = self._await(self._ch.deliver_reply_posts(
+          self._sess.chat_id, parts, thread_anchor=self._sess.root_msg_id))
+        if rendered != parts:
+          replacements = dict(zip(parts, rendered))
+          thinking = [replace(step, content=replacements.get(step.content, step.content))
+                      if step.kind == "answer" else step for step in thinking]
+        final = "\n\n".join(rendered)
         card = cards.build_turn_card(
-          "done", body=final, steps=thinking, elapsed=self._elapsed(),
-          usage=ev.usage, session_id=ev.session_id)
+          "done", body=final, body_segments=rendered if segments else None,
+          steps=thinking, elapsed=self._elapsed(), usage=ev.usage, session_id=ev.session_id)
       try:
         ref = self._card_ref
         if ref is not None:
@@ -1463,7 +1499,9 @@ class ForkManager:
     except Exception as e:
       log.warning("fork: notice failed: %s", e)
 
-  def route(self, thread_id: str, prompt: str, message_id: str = "") -> bool:
+  def route(
+    self, thread_id: str, prompt: str, message_id: str = "", *, steer: bool = True,
+  ) -> bool:
     """Route a follow-up message (already known to be in this fork's thread)
     to a new fork turn. Returns False if the thread is not a live fork.
 
@@ -1484,11 +1522,14 @@ class ForkManager:
         "🍴 This fork is waiting on the Merge / Discard card above. "
         "Use its buttons, or send `/fork close` again to refresh the card.")
       return True
+    if sess.close_requested:
+      self._spawn_notice(thread_id, "🍴 This fork is closing.")
+      return True
     log.info("fork route: thread=%s", thread_id)
     # A real user message resets the watch wake-up budget (mirrors the main
     # chat's IdleTurnBudget reset on any genuine message).
     sess.watch_wake_turns = 0
-    self._spawn_turn(sess, prompt, message_id=message_id)
+    self._spawn_turn(sess, prompt, message_id=message_id, steer=steer)
     return True
 
   def wake_for_watch(self, watch: Watch) -> None:
@@ -1508,7 +1549,7 @@ class ForkManager:
                watch.watch_id, watch.thread_id)
       return
     sess = self._forks.get(watch.thread_id)
-    if sess is None or sess.closing:
+    if sess is None or sess.closing or sess.close_requested:
       log.info(
         "fork watch %s ended for a closed or unknown branch (thread=%s) — "
         "no wake-up turn", watch.watch_id, watch.thread_id)
@@ -1527,7 +1568,7 @@ class ForkManager:
     log.info("fork watch wake-up turn: thread=%s watch=%s (%d/%d)",
              sess.thread_id, watch.watch_id, sess.watch_wake_turns,
              MAX_WATCH_WAKE_TURNS)
-    self._spawn_turn(sess, watch_done_prompt(watch))
+    self._spawn_turn(sess, watch_done_prompt(watch), watch_wake=True)
 
   def _spawn_notice(self, thread_id: str, text: str) -> None:
     """Post a notice from a SYNC caller (route runs outside the fork's loop
@@ -1555,23 +1596,16 @@ class ForkManager:
     sess = self._forks.get(thread_id)
     if sess is None:
       return False
-    if expect_seq is not None and sess.active_seq != expect_seq:
-      log.info("fork interrupt skipped: turn %s already ended (thread=%s)",
-               expect_seq, thread_id)
+    seq = sess.active_seq if expect_seq is None else expect_seq
+    if not seq or sess.active_seq != seq:
       return False
-    log.info("fork interrupt: thread=%s", thread_id)
+    log.info("fork interrupt: thread=%s seq=%d", thread_id, seq)
     sess.interrupt_requested = True
+    if sess.steering is not None:
+      sess.steering.accepting = False
     if sess.renderer is not None:
       await sess.renderer.render_stopping()
-    if expect_seq is not None and sess.active_seq != expect_seq:
-      # The render await gave the old turn time to finish and a follow-up to
-      # take the lock; that new turn is not what the user asked to stop.
-      log.info("fork interrupt dropped: turn %s ended during render "
-               "(thread=%s)", expect_seq, thread_id)
-      if sess.active_seq:
-        # A new turn owns the flag now (it reset it at start) — don't leave
-        # it set, or that turn's own failure would be reported as "stopped".
-        sess.interrupt_requested = False
+    if sess.active_seq != seq:
       return False
     try:
       await sess.agent.interrupt()
@@ -1594,31 +1628,35 @@ class ForkManager:
     sess = self._forks.get(thread_id)
     if sess is None:
       return False
-    if sess.closing:
+    if sess.closing or sess.close_requested:
       # The model process is gone; there is no conversation left to clear.
       await self.notice(
         thread_id,
         "🍴 This fork is waiting for a decision on its Merge / Discard card.")
       return False
-    if sess.lock.locked():
-      # Say it landed after the turn, so it doesn't look ignored for minutes.
-      await self.notice(
-        thread_id,
-        "🧹 Clearing this branch's context once the current turn finishes…")
-    async with sess.lock:
-      # close() marks the session closing BEFORE waiting for this lock (and
-      # pops it outright when there is nothing to land), so a branch closed
-      # while we queued is either gone or has a stopped agent — never reset
-      # either, and never reconnect a client its owner has already torn down.
-      if self._forks.get(thread_id) is not sess or sess.closing:
-        return False
-      try:
-        await sess.agent.reset(sess.project_dir, sess.model, resume="")
-      except Exception as e:
-        log.warning("fork clear failed: thread=%s: %s", thread_id, e)
-        await self.notice(thread_id, f"⚠️ Could not clear this branch: {e}")
-        return False
-      sess.watch_wake_turns = 0
+    sess.pending_clears += 1
+    try:
+      if sess.steering is not None:
+        sess.steering.accepting = False
+      if sess.lock.locked():
+        # Say it landed after the turn, so it doesn't look ignored for minutes.
+        self._spawn_notice(
+          thread_id,
+          "🧹 Clearing this branch's context once the current turn finishes…")
+      async with sess.lock:
+        # Close may have been requested while the reset was waiting for the
+        # lock. Let that request finish without reopening the branch.
+        if self._forks.get(thread_id) is not sess or sess.closing or sess.close_requested:
+          return False
+        try:
+          await sess.agent.reset(sess.project_dir, sess.model, resume="")
+        except Exception as e:
+          log.warning("fork clear failed: thread=%s: %s", thread_id, e)
+          await self.notice(thread_id, f"⚠️ Could not clear this branch: {e}")
+          return False
+        sess.watch_wake_turns = 0
+    finally:
+      sess.pending_clears -= 1
     log.info("fork cleared: thread=%s", thread_id)
     await self.notice(
       thread_id,
@@ -1626,11 +1664,109 @@ class ForkManager:
       "conversation. The main chat is untouched.")
     return True
 
-  def _spawn_turn(self, sess: ForkSession, prompt: str,
-                  message_id: str = "") -> None:
-    t = asyncio.create_task(self._run_turn(sess, prompt, message_id))
-    self._tasks.add(t)
-    t.add_done_callback(self._tasks.discard)
+  def _spawn_turn(
+    self, sess: ForkSession, prompt: str, message_id: str = "", *,
+    steer: bool = False, watch_wake: bool = False,
+  ) -> None:
+    followup = _ForkInput(prompt, message_id, watch_wake=watch_wake)
+    steering = sess.steering
+    if steer and steering is not None and steering.accepting and not sess.interrupt_requested:
+      steering.followups.append(followup)
+
+    # Queue every input on the turn lock in arrival order. A successfully
+    # delivered steer skips its queued turn after the active turn settles.
+    if message_id and sess.lock.locked():
+      ack_task = asyncio.create_task(self._move_pending_ack(sess, message_id))
+      self._tasks.add(ack_task)
+      ack_task.add_done_callback(self._tasks.discard)
+    if steering is not None and steer:
+      self._schedule_fork_steers(sess, steering)
+    task = asyncio.create_task(self._run_turn(sess, followup))
+    self._tasks.add(task)
+    task.add_done_callback(self._tasks.discard)
+
+  def _schedule_fork_steers(self, sess: ForkSession, steering: _ForkSteering) -> None:
+    if (steering.accepting and steering.saw_tool and steering.task is None
+        and steering.attempted < len(steering.followups)):
+      steering.task = asyncio.create_task(self._deliver_fork_steers(sess, steering))
+
+  def _fork_tool_boundary(self, sess: ForkSession, steering: _ForkSteering) -> None:
+    if sess.steering is steering:
+      steering.saw_tool = True
+      self._schedule_fork_steers(sess, steering)
+
+  async def _deliver_fork_steers(self, sess: ForkSession, steering: _ForkSteering) -> None:
+    try:
+      while steering.attempted < len(steering.followups):
+        if (sess.active_seq != steering.seq or not steering.accepting
+            or sess.interrupt_requested or sess.close_requested or sess.closing):
+          break
+        followup = steering.followups[steering.attempted]
+        steering.attempted += 1
+        renderer = sess.renderer
+        if renderer is not None:
+          followup.previous_answer = renderer.completed_answer()
+        try:
+          receipt = await sess.agent.submit_steer(followup.prompt, followup.message_id)
+        except Exception as exc:
+          log.warning("Steer failed in branch %s: %s", sess.thread_id, exc)
+          continue
+        followup.receipt = receipt
+        if receipt is None or receipt.disposition == "unconsumed":
+          # A refused input stays first in the queue. Later messages must
+          # wait behind it instead of overtaking it through another steer.
+          steering.accepting = False
+          break
+        if receipt.accepted:
+          log.info("Steered message into fork: thread=%s seq=%d id=%s",
+                   sess.thread_id, steering.seq, followup.message_id)
+          await self._ack_fork_steer(sess, followup)
+    finally:
+      steering.task = None
+
+  async def _ack_fork_steer(self, sess: ForkSession, followup: _ForkInput) -> None:
+    if not followup.message_id:
+      return
+    await self._clear_pending_ack(sess, followup.message_id)
+    try:
+      followup.get_id = await self._ch.add_reaction(followup.message_id, "Get")
+    except Exception as exc:
+      log.warning("Could not acknowledge branch steer %s: %s", followup.message_id, exc)
+
+  async def _settle_fork_steers(
+    self, sess: ForkSession, steering: _ForkSteering, renderer: _ForkRenderer,
+  ) -> None:
+    steering.accepting = False
+    if steering.task is not None:
+      await steering.task
+    accepted = [(entry, entry.receipt) for entry in steering.followups if entry.receipt is not None]
+    if accepted:
+      try:
+        await asyncio.to_thread(
+          sess.agent.settle_steers, [(entry.prompt, receipt) for entry, receipt in accepted],
+        )
+      except Exception as exc:
+        log.warning("Could not reconcile branch steers (%s): %s", sess.thread_id, exc)
+    for entry, receipt in accepted:
+      if receipt.disposition in ("consumed", "pending"):
+        entry.run_as_turn = False
+        if receipt.disposition == "consumed" and not entry.get_id:
+          await self._ack_fork_steer(sess, entry)
+        if entry.previous_answer and not receipt.client_id:
+          renderer.steer_answers.append(entry.previous_answer)
+        continue
+      if entry.get_id:
+        try:
+          await self._ch.remove_reaction(entry.message_id, entry.get_id)
+        except Exception as exc:
+          log.warning("Could not revert branch steer reaction %s: %s", entry.message_id, exc)
+      if receipt.notice:
+        await self.notice(sess.thread_id, receipt.notice)
+      if receipt.disposition == "unknown":
+        entry.run_as_turn = False
+        await self.notice(sess.thread_id, unknown_steer_message(receipt.client_id))
+      elif sess.interrupt_requested or sess.closing or sess.close_requested:
+        entry.run_as_turn = False
 
   async def _move_pending_ack(self, sess: ForkSession,
                               message_id: str) -> None:
@@ -1640,43 +1776,41 @@ class ForkManager:
     turn was running is waiting in the fork's lock queue, so it gets the same
     "wait a second" reaction — only the newest queued message carries it.
     """
-    prev_id, prev_rid = sess.pending_ack_msg_id, sess.pending_ack_reaction_id
-    sess.pending_ack_msg_id = ""
-    sess.pending_ack_reaction_id = ""
-    if prev_id and prev_rid and prev_id != message_id:
+    async with sess.ack_lock:
+      prev_id, prev_rid = sess.pending_ack_msg_id, sess.pending_ack_reaction_id
+      sess.pending_ack_msg_id = ""
+      sess.pending_ack_reaction_id = ""
+      if prev_id and prev_rid and prev_id != message_id:
+        try:
+          await self._ch.remove_reaction(prev_id, prev_rid)
+        except Exception as e:
+          log.warning("fork: failed to move pending ack: %s", e)
+      if not message_id:
+        return
       try:
-        await self._ch.remove_reaction(prev_id, prev_rid)
+        rid = await self._ch.add_reaction(message_id, "OneSecond")
       except Exception as e:
-        log.warning("fork: failed to move pending ack: %s", e)
-    if not message_id:
-      return
-    try:
-      rid = await self._ch.add_reaction(message_id, "OneSecond")
-    except Exception as e:
-      log.warning("fork: failed to add pending ack: %s", e)
-      return
-    sess.pending_ack_msg_id = message_id
-    sess.pending_ack_reaction_id = rid
+        log.warning("fork: failed to add pending ack: %s", e)
+        return
+      sess.pending_ack_msg_id = message_id
+      sess.pending_ack_reaction_id = rid
 
-  async def _clear_pending_ack(self, sess: ForkSession) -> None:
-    """Remove the queued message's OneSecond reaction (before THINKING)."""
-    msg_id, rid = sess.pending_ack_msg_id, sess.pending_ack_reaction_id
-    sess.pending_ack_msg_id = ""
-    sess.pending_ack_reaction_id = ""
-    if msg_id and rid:
-      try:
-        await self._ch.remove_reaction(msg_id, rid)
-      except Exception as e:
-        log.debug("fork: failed to clear pending ack: %s", e)
+  async def _clear_pending_ack(self, sess: ForkSession, message_id: str = "") -> None:
+    """Remove the matching queued message's reaction (or the latest on close)."""
+    async with sess.ack_lock:
+      msg_id, rid = sess.pending_ack_msg_id, sess.pending_ack_reaction_id
+      if message_id and msg_id != message_id:
+        return
+      sess.pending_ack_msg_id = ""
+      sess.pending_ack_reaction_id = ""
+      if msg_id and rid:
+        try:
+          await self._ch.remove_reaction(msg_id, rid)
+        except Exception as exc:
+          log.debug("fork: failed to clear pending ack: %s", exc)
 
-  async def _run_turn(self, sess: ForkSession, prompt: str,
-                      message_id: str = "") -> None:
-    # A message arriving while a turn holds the fork's lock is queued behind
-    # it: mark it with the OneSecond pending ack immediately, on the main loop,
-    # before it waits for the lock.
-    if message_id and sess.lock.locked():
-      await self._move_pending_ack(sess, message_id)
-    ack_msg_id = message_id
+  async def _run_turn(self, sess: ForkSession, followup: _ForkInput) -> None:
+    ack_msg_id = followup.message_id
     ack_reaction_id = ""
 
     async def _clear_ack() -> None:
@@ -1695,12 +1829,10 @@ class ForkManager:
       # This turn is starting: the wait is over — swap OneSecond for
       # THINKING, the same reaction the main chat shows for an in-flight
       # message.
-      await self._clear_pending_ack(sess)
-      if ack_msg_id:
-        try:
-          ack_reaction_id = await self._ch.add_reaction(ack_msg_id, "THINKING")
-        except Exception as e:
-          log.warning("fork: failed to add THINKING reaction: %s", e)
+      if not followup.run_as_turn or sess.closing or sess.close_requested:
+        if ack_msg_id:
+          await self._clear_pending_ack(sess, ack_msg_id)
+        return
       sess.turn_seq += 1
       seq = sess.turn_seq
       sess.active_seq = seq
@@ -1712,8 +1844,45 @@ class ForkManager:
       # Same cadence as the main turn: an entity card's ⏱ line is repainted
       # on a fixed clock, not only when an event happens to arrive.
       clock_task = renderer.start_clock()
+      steering = (
+        _ForkSteering(seq) if sess.writable and not sess.pending_clears
+        and not followup.watch_wake and sess.agent.supports_steering() else None
+      )
+      sess.steering = steering
+      done: DoneEvent | None = None
+
+      def _on_event(event: TurnEvent) -> None:
+        nonlocal done
+        if isinstance(event, DoneEvent):
+          done = event
+          return
+        if isinstance(event, ProgressEvent) and event.kind == "tool" and steering is not None:
+          self._loop.call_soon_threadsafe(self._fork_tool_boundary, sess, steering)
+        renderer.on_event(event)
+
       try:
-        await sess.agent.run_turn(prompt, renderer.on_event)
+        try:
+          if ack_msg_id:
+            await self._clear_pending_ack(sess, ack_msg_id)
+            try:
+              ack_reaction_id = await self._ch.add_reaction(ack_msg_id, "THINKING")
+            except Exception as exc:
+              log.warning("fork: failed to add THINKING reaction: %s", exc)
+          if sess.interrupt_requested or sess.closing or sess.close_requested:
+            await renderer.render_final(renderer.stopped_card())
+            return
+          await sess.agent.run_turn(followup.prompt, _on_event)
+        finally:
+          if steering is not None:
+            await self._settle_fork_steers(sess, steering, renderer)
+        if done is not None:
+          await asyncio.to_thread(renderer.on_event, done)
+      except asyncio.CancelledError:
+        task = asyncio.current_task()
+        if task is not None and task.cancelling():
+          raise
+        log.info("Fork turn cancelled by its agent: %s", sess.thread_id)
+        await renderer.render_final(renderer.stopped_card())
       except Exception as e:
         if sess.interrupt_requested:
           # Interrupt can surface as an exception (e.g. the agent aborts its
@@ -1737,6 +1906,7 @@ class ForkManager:
         renderer._finish_clock()
         clock_task.cancel()
         sess.renderer = None
+        sess.steering = None
         if sess.active_seq == seq:
           sess.active_seq = 0
 
@@ -1838,6 +2008,12 @@ class ForkManager:
     into the repo's git dir. Nothing is merged automatically: the branch
     survives and the user decides what to do with it.
     """
+    sess = self._forks.get(thread_id)
+    if sess is None:
+      return False
+    sess.close_requested = True
+    if sess.steering is not None:
+      sess.steering.accepting = False
     async with self._close_lock:
       return await self._close(thread_id)
 
@@ -1845,11 +2021,6 @@ class ForkManager:
     sess = self._forks.get(thread_id)
     if sess is None:
       return False
-    # Accepting the close ends the fork's life as a chat: set this BEFORE the
-    # lock wait so a `/clear` already queued behind the running turn sees it
-    # (FIFO: that clear may take the lock before this coroutine does) and
-    # does not reconnect an agent that is about to be stopped.
-    sess.closing = True
     # Watches this branch armed must not outlive it: the worktree is about to
     # be committed (and later reclaimed) and a watch writing into it would
     # corrupt the branch's output. Stop them first and wait (bounded) — status
@@ -1871,6 +2042,9 @@ class ForkManager:
       await sess.agent.stop()
     except Exception as e:
       log.warning("fork: agent stop on close failed: %s", e)
+      await self.notice(thread_id, "⚠️ The branch agent could not be stopped. Retry `/fork close`.")
+      return False
+    sess.closing = True
     note = "Branch closed — this thread is done."
     # The branch the merge button promises to land in; "" when unknown.
     target = ""

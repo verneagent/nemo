@@ -11,6 +11,7 @@ from unittest import mock
 import pytest
 
 import nemo.agent
+from nemo.coding_agent import CodingAgent
 from nemo.agent import (
   _IDLE_PROMPT_PREFIX,
   _RECALL_PROMPT_PREFIX,
@@ -303,7 +304,7 @@ def test_control_the_channel_double_check_catches_a_missing_default(
   assert "live_turn_answer" in _missing_channel_defaults(_FakeChannel)
 
 
-class _FakeAgent:
+class _FakeAgent(CodingAgent):
   def __init__(self, *_args, **_kwargs):
     pass
 
@@ -610,7 +611,7 @@ def test_upgrade_editable_does_not_restart(tmp_path):
   assert "editable" in send_response.await_args_list[0].args[2]
 
 
-def test_runtime_commands_report_codex_catalog_drift(tmp_path):
+def test_runtime_commands_report_codex_app_server_compatibility(tmp_path):
   from nemo.codex_upgrade import CodexHealth
   from nemo.lifecycle import UpgradeCheckResult
 
@@ -621,7 +622,7 @@ def test_runtime_commands_report_codex_catalog_drift(tmp_path):
     for index, text in enumerate(("/version", "/upgrade check", "/exit"), start=1)
   ])
   send_response = mock.AsyncMock()
-  health = CodexHealth("drift", "0.100", "0.101", ("new-model",))
+  health = CodexHealth("incompatible", "codex-cli 0.179.0", "turn/steer")
   with mock.patch("nemo.agent.load_credentials", return_value={
     "app_id": "app_id", "app_secret": "app_secret", "email": "user@example.com",
   }), \
@@ -639,8 +640,8 @@ def test_runtime_commands_report_codex_catalog_drift(tmp_path):
     assert asyncio.run(main_loop("oc_test", str(tmp_path), "claude-opus-4-6")) == 0
 
   version_report, upgrade_report = [call.args[2] for call in send_response.await_args_list]
-  assert "Runtime versions" in version_report and "new-model" in version_report
-  assert "Nemo is up to date" in upgrade_report and "new-model" in upgrade_report
+  assert "Runtime versions" in version_report and "turn/steer" in version_report
+  assert "Nemo is up to date" in upgrade_report and "turn/steer" in upgrade_report
 
 
 class _ForkManagerStub:
@@ -2048,7 +2049,7 @@ def test_commands_inside_a_branch_thread_act_on_the_branch(tmp_path):
       self.interrupted.append(thread_id)
       return True
 
-    def route(self, thread_id, prompt, message_id=""):
+    def route(self, thread_id, prompt, message_id="", *, steer=True):
       self.routed.append((thread_id, prompt, message_id))
       return True
 
@@ -2301,7 +2302,7 @@ def test_a_message_in_a_restarted_branchs_thread_goes_to_its_dormant_notice(
   assert not any("keep going please" in s for s in sent), sent
 
 
-def test_message_during_turn_steers_instead_of_queuing(tmp_path):
+def _run_in_turn_steering_authorization(tmp_path, *, filter_senders):
   """With autoesc off and a steering-capable agent, a plain follow-up sent
   mid-turn first gets the `OneSecond` pending ack (uniform pre-absorb
   behavior), then — once it is injected into the RUNNING turn (steer/absorb)
@@ -2316,7 +2317,8 @@ def test_message_during_turn_steers_instead_of_queuing(tmp_path):
 
     async def steer(self, text):
       steered.append(text)
-      steer_seen.set()
+      if text == "also handle the edge case":
+        steer_seen.set()
       return True
 
     async def run_turn(self, _prompt, on_event):
@@ -2335,6 +2337,9 @@ def test_message_during_turn_steers_instead_of_queuing(tmp_path):
                         sender_id="ou_user", message_id="om_work",
                         msg_type="text", text="work on it", create_time="1"),
         IncomingMessage(event_type="im.message.receive_v1", chat_id="oc_test",
+                        sender_id="ou_uninvited", message_id="om_uninvited",
+                        msg_type="text", text="an unrelated message", create_time="2"),
+        IncomingMessage(event_type="im.message.receive_v1", chat_id="oc_test",
                         sender_id="ou_user", message_id="om_steer",
                         msg_type="text", text="also handle the edge case",
                         create_time="2"),
@@ -2348,7 +2353,7 @@ def test_message_during_turn_steers_instead_of_queuing(tmp_path):
       self._n += 1
       if self._n == 2:  # let the turn establish before steering
         await asyncio.sleep(0.05)
-      if self._n == 3:  # hold /exit until the steered turn has finished
+      if self._n == 4:  # hold /exit until the steered turn has finished
         await turn_done.wait()
       return await super().receive(timeout)
 
@@ -2360,7 +2365,9 @@ def test_message_during_turn_steers_instead_of_queuing(tmp_path):
 
   channel = _SteerChannel()
 
-  with mock.patch("nemo.agent.load_credentials", return_value={
+  sender_guard = nemo.agent._ignore_user_sender if filter_senders else lambda *_: False
+  with mock.patch("nemo.agent._ignore_user_sender", sender_guard), \
+       mock.patch("nemo.agent.load_credentials", return_value={
     "app_id": "app_id", "app_secret": "app_secret",
     "email": "user@example.com",
   }), \
@@ -2371,10 +2378,13 @@ def test_message_during_turn_steers_instead_of_queuing(tmp_path):
        mock.patch("nemo.group_config.load_config", return_value={}), \
        mock.patch("nemo.config.load_relay_config", return_value=("", "")), \
        mock.patch("signal.signal"):
-    result = asyncio.run(main_loop("oc_test", str(tmp_path), "claude-opus-4-6"))
+    result = asyncio.run(main_loop("oc_test", str(tmp_path), "gpt-5.4", agent="codex"))
 
   assert result == 0
-  assert steered == ["also handle the edge case"]
+  if filter_senders:
+    assert steered == ["also handle the edge case"]
+  else:
+    assert steered == ["an unrelated message", "also handle the edge case"]
   calls = [c.args for c in add_reaction.await_args_list]
   # Pre-absorb: OneSecond pending ack (same as a queued message).
   assert ("om_steer", "OneSecond") in calls
@@ -2384,6 +2394,14 @@ def test_message_during_turn_steers_instead_of_queuing(tmp_path):
   # No SaluteFace/CheckMark anymore.
   assert ("om_steer", "SaluteFace") not in calls
   assert ("om_steer", "CheckMark") not in calls
+
+
+def test_message_during_turn_steers_instead_of_queuing(tmp_path):
+  _run_in_turn_steering_authorization(tmp_path, filter_senders=True)
+
+
+def test_control_in_turn_sender_gate_prevents_uninvited_steering(tmp_path):
+  _run_in_turn_steering_authorization(tmp_path, filter_senders=False)
 
 
 def test_steered_turn_shows_both_answers_in_the_done_body(tmp_path):

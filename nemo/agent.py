@@ -29,7 +29,9 @@ from .agent_factory import (
   AGENT_KINDS, AgentKind, ModelCatalog, build_coding_agent, is_model_compatible,
   model_catalog_for_agent,
 )
-from .coding_agent import CodingAgent, EffortOptions, EndpointConfig
+from .coding_agent import (
+  CodingAgent, EffortOptions, EndpointConfig, SteerReceipt, unknown_steer_message,
+)
 from .channel import CardRef, Channel, IncomingMessage, TurnCardCtx
 from .fork import FORK_OPEN_PREFIX, ForkManager, ForkSession, build_listing_card, fork_listing_markdown
 from .config import load_credentials
@@ -40,7 +42,7 @@ from .turn import (
   AnswerDeltaEvent, AnswerEvent, BackgroundTaskDoneEvent,
   BackgroundTurnDoneEvent, CompactNoticeEvent, CompactStartedEvent, DoneEvent,
   ProgressEvent, RateLimitNoticeEvent, StaleLeakNoticeEvent, TaskDoneEvent,
-  TaskStartedEvent,
+  TaskStartedEvent, TurnEvent,
 )
 from .watches import Watch, WatchManager, watch_done_prompt
 
@@ -222,6 +224,20 @@ def _is_compact_failure_message(message: str) -> bool:
 def _is_user_message_event(msg: IncomingMessage) -> bool:
   """Return True for events that represent user-authored chat messages."""
   return msg.event_type in _USER_MESSAGE_EVENT_TYPES
+
+
+def _ignore_user_sender(
+  msg: IncomingMessage, bot_open_id: str, operator_open_id: str, member_roles: dict[str, str],
+) -> bool:
+  from .guests import is_authorized_sender
+
+  if msg.msg_type == "sticker" or (bot_open_id and msg.sender_id == bot_open_id):
+    return True
+  if not msg.is_internal and operator_open_id and not is_authorized_sender(
+      msg.sender_id, operator_open_id, member_roles):
+    log.info("Skipping: unauthorized sender %s (operator=%s)", msg.sender_id, operator_open_id)
+    return True
+  return False
 
 
 _MERGE_GROUP_USER = "user"
@@ -1152,20 +1168,7 @@ def _attach_timeline_file(
     log.warning("Failed to attach timeline file: %s", e)
 
 
-def _done_body_segments(
-  steer_answers: list[str], final_text: str,
-) -> list[str] | None:
-  """Body segments for a turn a steer split into two queries.
-
-  ``steer_answers`` holds the last answer step at each moment a follow-up was
-  steered in. Those answers are complete, so they belong in the Done body
-  next to the final one; returning None keeps the ordinary single-answer
-  card. Duplicates are dropped: a second steer usually sees the same step.
-  """
-  earlier = [t for t in steer_answers if t and t != final_text]
-  if not earlier or not final_text:
-    return None
-  return [*earlier, final_text]
+_done_body_segments = turn_cards.done_body_segments
 
 
 def _upload_body_as_file(
@@ -2921,7 +2924,7 @@ async def main_loop(
             fork_mgr.interrupt(msg.thread_id,
                                expect_seq=fork_mgr.active_turn(msg.thread_id)))
           if arg:
-            fork_mgr.route(msg.thread_id, arg, message_id=msg.message_id)
+            fork_mgr.route(msg.thread_id, arg, message_id=msg.message_id, steer=False)
         elif action == "help":
           _spawn_fork(
             fork_mgr.notice(msg.thread_id, commands.FORK_THREAD_HELP))
@@ -3402,24 +3405,8 @@ async def main_loop(
         log.debug("Skipping: wrong chat %s (expected %s)", reply.chat_id, chat_id)
         continue
 
-      # Ignore sticker messages
-      if getattr(reply, "msg_type", "") == "sticker":
+      if _ignore_user_sender(reply, bot_open_id, operator_open_id, _member_roles):
         continue
-
-      # Filter
-      sender = reply.sender_id
-      if bot_open_id and sender == bot_open_id:
-        log.debug("Skipping: own message from bot %s", sender)
-        continue  # Skip own messages
-      # Internal messages (e.g. /session recall injection) bypass the
-      # human-auth checks — Nemo synthesised them on behalf of an
-      # already-authorized command invocation.
-      if not reply.is_internal:
-        from .guests import is_authorized_sender
-        if operator_open_id and not is_authorized_sender(
-            sender, operator_open_id, _member_roles):
-          log.info("Skipping: unauthorized sender %s (operator=%s)", sender, operator_open_id)
-          continue
 
       # /fork sub-thread routing — a message inside a live fork's thread goes
       # to that fork (concurrent with the main conversation), never the main
@@ -4678,39 +4665,6 @@ async def main_loop(
             _sdk_session_id = event.session_id
             db.set_sdk_session_id(
               chat_id, _sdk_session_id, agent, _endpoint_key)
-          # Safety net: a steer that `client.query()` accepted may still be
-          # stranded by an end-of-turn / reconnect race (Get got applied but
-          # the turn never folded it in). Detect any such drops and re-queue
-          # them so the next turn processes them — never silently lost.
-          if _steered_this_turn:
-            try:
-              dropped = coding_agent.unconsumed_steers(
-                [t for (_mid, t, _m, _rid) in _steered_this_turn])
-            except Exception as exc:
-              log.warning("unconsumed_steers check failed: %s", exc)
-              dropped = []
-            for (mid, t, m, rid) in _steered_this_turn:
-              if t not in dropped:
-                continue
-              dropped.remove(t)  # claim one match (handles duplicate texts)
-              # Revert the optimistic Get on any steer the turn never folded
-              # in, so a checkmark never implies work that didn't happen.
-              if mid and rid:
-                try:
-                  _await_channel(channel.remove_reaction(mid, rid))
-                except Exception as exc:
-                  log.warning("Failed to revert Get on stranded steer %s: %s",
-                              mid, exc)
-              if _turn_interrupt_phase:
-                # User pressed Stop — halt means halt. Re-queuing the stranded
-                # steers would immediately spawn a fresh turn, making Stop feel
-                # broken (every Stop bounced straight into a new turn). Drop.
-                log.info("Dropping stranded steer after Stop: %s", t[:60])
-                continue
-              log.info("Re-queuing stranded steer (turn never consumed it): "
-                       "%s", t[:60])
-              _pending_msgs.append(m)
-            _steered_this_turn.clear()
           if _turn_interrupt_phase:
             if _turn_card_id:
               db.clear_working(session_id)
@@ -4866,8 +4820,17 @@ async def main_loop(
           log.info("Injecting the restart monitor notice into this turn")
           prompt_for_agent = _pending_restart_notice + "\n\n" + prompt_for_agent
           _pending_restart_notice = ""
+      done_event: DoneEvent | None = None
+
+      def _capture_done(event: TurnEvent) -> None:
+        nonlocal done_event
+        if isinstance(event, DoneEvent):
+          done_event = event
+        else:
+          _on_event(event)
+
       sdk_task = asyncio.create_task(
-        coding_agent.run_turn(prompt_for_agent, _on_event)
+        coding_agent.run_turn(prompt_for_agent, _capture_done)
       )
       elapsed_task = asyncio.create_task(_run_elapsed_clock(
         _elapsed_clock, _elapsed_tick, CARDKIT_CLOCK_INTERVAL))
@@ -4875,11 +4838,13 @@ async def main_loop(
       # Concurrent signal watcher: read events during SDK execution
       signal_detected = None
 
-      _pending_msgs: list = []
+      _pending_msgs: list[IncomingMessage] = []
+      _arrival_order: dict[str, int] = {}
+      _inflight_followup: asyncio.Task[None] | None = None
       # Follow-ups folded into THIS turn via steering, tracked so we can
       # detect (at turn end) any the turn never actually consumed and
-      # re-queue them: (message_id, steer_text, IncomingMessage, get_reaction_id).
-      _steered_this_turn: list[tuple[str, str, IncomingMessage, str]] = []
+      # re-queue them using the adapter's delivery receipt.
+      _steered_this_turn: list[tuple[IncomingMessage, str, SteerReceipt, str, str]] = []
       # Answers a steer interrupted. The CLI runs the steered message as a
       # SECOND query, so the turn ends up with two complete answers — but the
       # Done card's body is only the LAST answer step, which demoted the
@@ -4894,7 +4859,7 @@ async def main_loop(
       # course-corrections; if the turn ends text-only they fall through to
       # _pending_msgs and run as their own next turn. This mirrors the
       # boundary-deferred steering used by Cursor / Claude Code.
-      _deferred_steers: list[tuple[str, str, IncomingMessage, str]] = []
+      _deferred_steers: list[tuple[IncomingMessage, str]] = []
       _turn_saw_tool = False
       _pending_ack_msg_id: str = ""
       _pending_ack_reaction_id: str = ""
@@ -5105,50 +5070,81 @@ async def main_loop(
           log.warning("Failed to ack absorbed message: %s", exc)
           return ""
 
-      def _note_steer_answer() -> None:
-        """Snapshot the answer a steer is about to interrupt.
-
-        Only a TEXT step counts: if the model's latest output was a tool call
-        (or thinking), it hadn't finished answering, and promoting a stray
-        narration line would be noise. A repeated steer sees the same last
-        step, so guard against recording it twice.
-        """
-        if not _turn_steps or _turn_steps[-1].kind != "answer":
+      async def _submit_followup(msg: IncomingMessage, text: str) -> None:
+        if sdk_task.done() or channel.permission_active:
+          _pending_msgs.append(msg)
           return
-        text = _turn_steps[-1].content
-        if text and (not _steer_answers or _steer_answers[-1] != text):
-          _steer_answers.append(text)
+        answer = (
+          _turn_steps[-1].content if _turn_steps and _turn_steps[-1].kind == "answer" else ""
+        )
+        receipt = await coding_agent.submit_steer(text, msg.message_id)
+        if receipt is None:
+          _pending_msgs.append(msg)
+          return
+        if receipt.accepted:
+          log.info("Steered message into running turn: %s", msg.message_id)
+        get_id = await _mark_absorbed(msg.message_id) if receipt.accepted and msg.message_id else ""
+        _steered_this_turn.append((msg, text, receipt, get_id, answer))
 
-      async def _flush_deferred_steers() -> None:
-        """Fold boundary-deferred follow-ups into the running turn.
+      async def _handle_followup(msg: IncomingMessage, text: str) -> None:
+        if msg.message_id:
+          await _ack_pending(msg)
+        if not text:
+          _pending_msgs.append(msg)
+        elif not _turn_saw_tool:
+          _deferred_steers.append((msg, text))
+        else:
+          await _submit_followup(msg, text)
 
-        Called once the turn reaches a tool-call boundary. Each held message is
-        steered in; on success its OneSecond ack becomes Get and it is tracked
-        in _steered_this_turn (so the DoneEvent unconsumed check still applies).
-        A steer the agent rejects falls back to the pending queue.
-        """
-        while _deferred_steers:
-          mid, text, m, _rid = _deferred_steers.pop(0)
-          if await coding_agent.steer(text):
-            log.info("Steered deferred follow-up at tool boundary: %s", text[:60])
-            _note_steer_answer()
-            get_rid = ""
-            if mid:
-              get_rid = await _mark_absorbed(mid)
-            _steered_this_turn.append((mid, text, m, get_rid))
-          else:
-            _pending_msgs.append(m)
+      async def _run_followup(coro: Awaitable[None]) -> None:
+        nonlocal _inflight_followup
+        task = asyncio.create_task(coro)
+        _inflight_followup = task
+        await asyncio.shield(task)
+        _inflight_followup = None
+
+      async def _settle_steers(stopped: bool) -> None:
+        if _inflight_followup is not None:
+          await _inflight_followup
+        if _steered_this_turn:
+          try:
+            await asyncio.to_thread(
+              coding_agent.settle_steers,
+              [(text, receipt) for _, text, receipt, _, _ in _steered_this_turn],
+            )
+          except Exception as exc:
+            log.warning("Steer transcript check failed: %s", exc)
+        for msg, _, receipt, get_id, answer in _steered_this_turn:
+          if receipt.disposition in ("consumed", "pending"):
+            if answer and not receipt.client_id:
+              _steer_answers.append(answer)
+            if msg.message_id and not get_id and receipt.disposition == "consumed":
+              await _mark_absorbed(msg.message_id)
+            continue
+          if msg.message_id and get_id:
+            try:
+              await channel.remove_reaction(msg.message_id, get_id)
+            except Exception as exc:
+              log.warning("Failed to revert Get for steer %s: %s", msg.message_id, exc)
+          notice = receipt.notice
+          if receipt.disposition == "unknown":
+            notice = unknown_steer_message(receipt.client_id)
+          if notice:
+            anchor = msg.parent_id or (msg.message_id if msg.thread_id else "")
+            try:
+              if anchor:
+                await channel.send_text_in_thread(anchor, notice)
+              else:
+                await channel.send_text(chat_id, notice)
+            except Exception as exc:
+              log.warning("Could not report uncertain steer %s: %s", receipt.client_id, exc)
+          if receipt.disposition == "unconsumed" and not stopped:
+            _pending_msgs.append(msg)
 
       def _drain_deferred_to_pending() -> None:
-        """Any follow-up still deferred at turn end never reached a tool
-        boundary — run it as its own next turn rather than losing it."""
-        if not _deferred_steers:
-          return
-        log.info("Turn ended text-only; %d deferred follow-up(s) run as next turn",
-                 len(_deferred_steers))
-        for entry in _deferred_steers:
-          _pending_msgs.append(entry[2])
+        _pending_msgs.extend(msg for msg, _ in _deferred_steers)
         _deferred_steers.clear()
+        _pending_msgs.sort(key=lambda msg: _arrival_order.get(msg.message_id, len(_arrival_order)))
 
       async def _watch_signals():
         nonlocal signal_detected
@@ -5157,15 +5153,19 @@ async def main_loop(
           # a tool-call boundary — the SDK is in an agentic loop, so a steer is
           # a genuine course-correction, not a new question glued onto a
           # finishing text answer.
-          if _turn_saw_tool and _deferred_steers:
-            await _flush_deferred_steers()
+          while _turn_saw_tool and _deferred_steers and not sdk_task.done():
+            msg, text = _deferred_steers.pop(0)
+            await _run_followup(_submit_followup(msg, text))
+          if sdk_task.done():
+            break
           # If permission handler is reading the queue, yield to it
           if channel.permission_active:
             await asyncio.sleep(0.2)
             continue
-          msg = await channel.receive(timeout=5)
+          msg = await channel.receive(timeout=0.2 if _deferred_steers else 5)
           if msg is None:
             continue
+          _arrival_order.setdefault(msg.message_id, len(_arrival_order))
           # Double-check: if permission became active while we waited,
           # push back the message so permission handler can read it
           if channel.permission_active:
@@ -5178,11 +5178,14 @@ async def main_loop(
           # Handle message recall: remove from pending queue
           if msg.event_type == "im.message.recalled_v1":
             recalled_id = msg.message_id
-            before = len(_pending_msgs)
+            before = len(_pending_msgs) + len(_deferred_steers)
+            _deferred_steers[:] = [
+              (m, text) for m, text in _deferred_steers if m.message_id != recalled_id
+            ]
             _pending_msgs[:] = [
               m for m in _pending_msgs if m.message_id != recalled_id
             ]
-            if len(_pending_msgs) < before:
+            if len(_pending_msgs) + len(_deferred_steers) < before:
               log.info("Recalled message %s removed from pending queue", recalled_id)
               # Update OneSecond ack to the new last pending message
               if _pending_msgs:
@@ -5304,6 +5307,8 @@ async def main_loop(
           if not _is_user_message_event(msg):
             log.info("Skipping during turn: unsupported event=%s", msg.event_type)
             continue
+          if _ignore_user_sender(msg, bot_open_id, operator_open_id, _member_roles):
+            continue
           # /fork sub-thread routing during a main turn — route the message
           # to its fork (concurrent, separate SDK client) instead of buffering
           # it as a main-turn pending message. Mirrors the top-level loop.
@@ -5388,47 +5393,11 @@ async def main_loop(
                 if msg.message_id:
                   await channel.add_reaction(msg.message_id, "CROSS_MARK")
               continue
-          # Every remaining mid-turn follow-up gets the OneSecond pending ack
-          # first (only the latest message shows it). This is uniform whether
-          # the message ends up steered or queued, so the pre-absorb behavior
-          # is identical in both cases.
-          if msg.message_id:
-            await _ack_pending(msg)
-          # Steer: with a turn mid-flight and the agent able to inject, fold
-          # this follow-up into the RUNNING turn instead of queuing it. Skip
-          # when autoesc is on (the user explicitly wants interrupt+restart)
-          # or a prompt is pending (the agent is blocked awaiting the user —
-          # injecting would answer the prompt, not steer).
-          if (not autoesc and coding_agent.supports_steering()
-              and not channel.permission_active):
+          steer_text = ""
+          if not autoesc and not msg.is_internal and coding_agent.supports_steering():
             steer_text = messages.strip_parent_quote(
-              messages.strip_mentions_preserve_newlines(
-                msg_text, [msg], bot_open_id=bot_open_id))
-            if steer_text and not _turn_saw_tool:
-              # Boundary-deferred steering: the turn hasn't hit a tool-call
-              # boundary yet, so it's still (or only) a text answer. Steering a
-              # fresh question in now would fold it onto the previous question's
-              # card. Hold it — _watch_signals folds it in at the first
-              # boundary, or _drain_deferred_to_pending runs it as its own next
-              # turn if the turn ends text-only. Keeps its OneSecond ack.
-              log.info("Deferring follow-up until tool boundary: %s",
-                       steer_text[:60])
-              _deferred_steers.append((msg.message_id, steer_text, msg, ""))
-              continue
-            if steer_text and await coding_agent.steer(steer_text):
-              log.info("Steered message into running turn: %s", steer_text[:60])
-              _note_steer_answer()
-              # Optimistically swap its OneSecond ack for Get (absorbed).
-              # Recorded so the DoneEvent handler can verify the turn really
-              # folded it in; if not, the Get is reverted and it's re-queued.
-              get_rid = ""
-              if msg.message_id:
-                get_rid = await _mark_absorbed(msg.message_id)
-              _steered_this_turn.append(
-                (msg.message_id, steer_text, msg, get_rid))
-              continue
-          # Not steered: re-queue so it isn't lost (keeps its OneSecond ack).
-          _pending_msgs.append(msg)
+              messages.strip_mentions_preserve_newlines(msg_text, [msg], bot_open_id=bot_open_id))
+          await _run_followup(_handle_followup(msg, steer_text))
           if autoesc:
             signal_detected = "autoesc"
             return
@@ -5461,6 +5430,9 @@ async def main_loop(
             # Turn cancelled its own reconnect loop (e.g. stop during a
             # #788 stale-leak-resume). Interrupt succeeded; daemon lives.
             log.info("SDK turn aborted by interrupt")
+          await _settle_steers(stopped=True)
+          if done_event is not None:
+            await asyncio.to_thread(_on_event, done_event)
           await _update_interrupt_card("stopped")
 
         elif signal_detected in ("exit", "dissolve"):
@@ -5476,6 +5448,9 @@ async def main_loop(
           # exactly this — it swallows the TURN's cancellation and re-raises
           # only a cancellation of THIS task (a genuine shutdown).
           await _interrupt_and_drain(coding_agent, sdk_task)
+          await _settle_steers(stopped=True)
+          if done_event is not None:
+            await asyncio.to_thread(_on_event, done_event)
           if signal_detected == "dissolve":
             end_card = cards.build_card("Nemo — Dissolved",
                                         body="Agent stopped. Group will be dissolved.", color="red")
@@ -5492,9 +5467,13 @@ async def main_loop(
           await watcher
         except asyncio.CancelledError:
           pass  # expected on watcher cancel
+        # Settle independently of the renderer and the SDK's own event loop.
+        await _settle_steers(stopped=False)
         # Check for errors from run_turn (timeout, rate limit, SDK errors)
         try:
           sdk_task.result()
+          if done_event is not None:
+            await asyncio.to_thread(_on_event, done_event)
         except TimeoutError as exc:
           msg = "Timed out — SDK stopped responding. Context preserved, send another message to continue."
           if _turn_rate_limit_notice:

@@ -57,6 +57,7 @@ def _sidecar_dependency_version(package_json: Path, dependency: str) -> str:
 def format_version_report() -> str:
   """Return local Nemo/agent runtime versions without touching any LLM."""
   from .claude_agent import resolve_claude_cli
+  from .codex_app_server import codex_cli_executable
 
   claude_cli = resolve_claude_cli()
   if claude_cli.path:
@@ -65,7 +66,6 @@ def format_version_report() -> str:
   else:
     claude_runtime = claude_cli.source
   root = Path(__file__).resolve().parent
-  codex_package = root / "codex_sidecar" / "package.json"
   opencode_package = root / "opencode_sidecar" / "package.json"
   nemo_info = nemo_version_info()
   metadata_note = ""
@@ -78,8 +78,7 @@ def format_version_report() -> str:
     f"- Claude: SDK-selected CLI {claude_runtime}, SDK "
     f"`{_package_version('claude-agent-sdk')}`\n"
     f"- Claude CLI mode: PATH `{_cli_version('claude')}`\n"
-    f"- Codex: CLI `{_cli_version('codex')}`, sidecar SDK "
-    f"`{_sidecar_dependency_version(codex_package, '@openai/codex-sdk')}`\n"
+    f"- Codex App Server: PATH CLI `{_cli_version(codex_cli_executable())}`\n"
     f"- OpenCode: CLI `{_cli_version('opencode')}`, sidecar SDK "
     f"`{_sidecar_dependency_version(opencode_package, '@opencode-ai/sdk')}`"
   )
@@ -550,10 +549,10 @@ def try_dispatch(
       ("/cost", "Session API cost"),
       ("/usage", "Plan usage limits"),
       ("/tokens", "Last known context token snapshot"),
-      ("/version", "Nemo and coding-agent versions, including Codex sidecar health"),
+      ("/version", "Nemo and coding-agent versions, including the Codex App Server CLI"),
       ("/pid", "Current Nemo process ID"),
       ("/restart", "Restart this Nemo daemon"),
-      ("/upgrade check", "Check for a newer Nemo release and Codex sidecar drift"),
+      ("/upgrade check", "Check for a newer Nemo release and Codex App Server compatibility"),
       ("/upgrade", "Run `pipx upgrade captain-nemo`, then restart"),
       ("/mention", "Toggle @mention requirement"),
       ("/name <name>", "Rename this group"),

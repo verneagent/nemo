@@ -41,6 +41,9 @@ def _no_inherited_git_repo(monkeypatch):
 
 
 class _FakeForkAgent:
+  def supports_steering(self):
+    return False
+
   def __init__(self):
     self.turns = []
     self.stopped = False
@@ -355,8 +358,10 @@ async def _wait_for(predicate, what: str = ""):
 
 
 class _GatedForkAgent:
-  """A fork agent whose turns block until the test releases them, so the
-  live reaction state can be inspected before events / at turn boundaries."""
+  """A fork agent whose turns block until the test releases them."""
+
+  def supports_steering(self):
+    return False
 
   def __init__(self):
     self.starts: list[asyncio.Event] = []
@@ -490,10 +495,9 @@ def test_the_pending_ack_moves_to_the_newest_queued_branch_message(tmp_path):
 
     agent.releases[0].set()
     await _wait_for(lambda: len(agent.starts) == 2, "second turn")
-    # The second turn is now running; its own THINKING is on, and the
-    # previous pending ack was cleared before it started.
+    # The third input is still waiting even after the second starts.
     assert ("add", "om_2", "THINKING") in ch.reactions
-    assert ("remove", "om_3", "r_2") in ch.reactions
+    assert ("remove", "om_3", "r_2") not in ch.reactions
     agent.releases[1].set()
     await _wait_for(lambda: len(agent.starts) == 3, "third turn")
     assert ("add", "om_3", "THINKING") in ch.reactions
@@ -513,8 +517,8 @@ def test_control_without_the_message_id_a_branch_message_gets_no_reaction(
     mgr = _mgr(ch, [], tmp_path)
     real_spawn = ForkManager._spawn_turn
 
-    def _drop_message_id(self, sess, prompt, message_id=""):
-      real_spawn(self, sess, prompt)
+    def _drop_message_id(self, sess, prompt, message_id="", *, steer=False):
+      real_spawn(self, sess, prompt, steer=steer)
 
     with mock.patch.object(ForkManager, "_spawn_turn", _drop_message_id):
       await mgr.open(isolated=False, main_agent=_GatedMainAgent(agent),
@@ -654,7 +658,7 @@ def test_interrupt_stops_in_flight_turn_renders_stopped(tmp_path):
     started = asyncio.Event()
     release = asyncio.Event()
 
-    class _BlockingFork:
+    class _BlockingFork(_FakeForkAgent):
       def __init__(self):
         self.interrupted = False
 
@@ -1953,7 +1957,7 @@ def test_clear_waits_for_the_running_turn_instead_of_killing_it(tmp_path):
     started = asyncio.Event()
     release = asyncio.Event()
 
-    class _Blocking:
+    class _Blocking(_FakeForkAgent):
       def __init__(self):
         self.resets = []
         self.interrupted = False
@@ -2021,7 +2025,7 @@ def test_clear_on_a_branch_closed_while_it_waited_is_a_no_op(tmp_path):
     started = asyncio.Event()
     release = asyncio.Event()
 
-    class _Blocking:
+    class _Blocking(_FakeForkAgent):
       def __init__(self):
         self.resets = []
         self.stopped = False
@@ -3438,3 +3442,340 @@ def test_a_branch_watch_routes_reports_and_cards_to_its_own_thread(tmp_path):
     return sent_anchor
 
   assert asyncio.run(_run()) == ["om_root"]
+
+
+class _SteeringForkAgent(_FakeForkAgent):
+  def __init__(self, *, refuse=False, dropped=False):
+    super().__init__()
+    self.opened = asyncio.Event()
+    self.run_tool = asyncio.Event()
+    self.tool_ready = asyncio.Event()
+    self.finish = asyncio.Event()
+    self.steers = []
+    self.refuse = refuse
+    self.dropped = dropped
+
+  def supports_steering(self):
+    return True
+
+  async def submit_steer(self, text, message_id):
+    from nemo.coding_agent import SteerReceipt
+    self.steers.append((text, message_id))
+    return None if self.refuse else SteerReceipt()
+
+  def settle_steers(self, submitted):
+    for _, receipt in submitted:
+      receipt.disposition = "unconsumed" if self.dropped else "consumed"
+
+  async def interrupt(self):
+    self.finish.set()
+
+  async def run_turn(self, prompt, on_event):
+    if not self.turns:
+      self.turns.append(prompt)
+      self.opened.set()
+      await self.run_tool.wait()
+      await asyncio.to_thread(on_event, ProgressEvent("tool", "long tool", first=True))
+      await asyncio.to_thread(on_event, AnswerEvent(f"answer for {prompt}"))
+      self.tool_ready.set()
+      await self.finish.wait()
+      if self.steers and not (self.refuse or self.dropped):
+        await asyncio.to_thread(on_event, AnswerEvent(f"answer for {self.steers[-1][0]}"))
+    else:
+      self.turns.append(prompt)
+      await asyncio.to_thread(on_event, AnswerEvent(f"answer for {prompt}"))
+    await asyncio.to_thread(on_event, DoneEvent(cost=0, usage={}))
+    return 0, {}
+
+
+def _test_steering_session(mgr, agent, name, *, writable=True):
+  from nemo.fork import ForkSession
+  sess = ForkSession(
+    agent=agent, chat_id="oc_test", root_msg_id=f"root_{name}", thread_id=name,
+    prompt0="", writable=writable,
+  )
+  mgr._forks[name] = sess
+  mgr.route(name, f"initial {name}")
+  return sess
+
+
+def test_fork_followups_wait_for_a_tool_and_stay_on_their_own_agents(tmp_path):
+  async def run():
+    channel = _ThreadChannel()
+    manager = _mgr(channel, [], tmp_path)
+    cases = [
+      (name, _SteeringForkAgent(), writable)
+      for name, writable in (("fork_a", True), ("fork_b", True), ("consult", False))
+    ]
+    for name, agent, writable in cases:
+      _test_steering_session(manager, agent, name, writable=writable)
+      await asyncio.wait_for(agent.opened.wait(), 1)
+      manager.route(name, "same text", message_id=f"message_{name}")
+    await _wait_for(lambda: len(channel.reactions) >= 3, "pending reactions")
+    for _, agent, _ in cases:
+      assert not agent.steers
+      agent.run_tool.set()
+    await _wait_for(
+      lambda: all(agent.steers for _, agent, writable in cases if writable),
+      "steers on both forks",
+    )
+    for name, agent, writable in cases:
+      assert agent.steers == ([("same text", f"message_{name}")] if writable else [])
+      agent.finish.set()
+    await asyncio.wait_for(asyncio.gather(*list(manager._tasks)), 3)
+    for name, agent, writable in cases:
+      assert agent.turns == ([f"initial {name}"] if writable else [f"initial {name}", "same text"])
+      assert (("add", f"message_{name}", "Get") in channel.reactions) == writable
+
+  asyncio.run(run())
+
+
+def test_fork_steer_preserves_both_done_answers_and_the_next_turn(tmp_path):
+  async def run():
+    channel = _ThreadChannel()
+    manager = _mgr(channel, [], tmp_path)
+    agent = _SteeringForkAgent()
+    agent.run_tool.set()
+    sess = _test_steering_session(manager, agent, "branch")
+    await asyncio.wait_for(agent.tool_ready.wait(), 1)
+    manager.route("branch", "second question", message_id="follow")
+    await _wait_for(lambda: ("add", "follow", "Get") in channel.reactions, "Get")
+    agent.finish.set()
+    await asyncio.wait_for(asyncio.gather(*list(manager._tasks)), 2)
+    done = [card for _, card in channel.updates if cards.is_done_card(card)]
+    assert len(done) == 1
+    elements = done[0]["body"]["elements"]
+    content = [e.get("content") for e in elements if e.get("tag") == "markdown"]
+    assert content.index("answer for initial branch") < content.index("answer for second question")
+    assert any(element.get("tag") == "hr" for element in elements)
+
+    manager.route("branch", "next ordinary turn", message_id="next")
+    await asyncio.wait_for(asyncio.gather(*list(manager._tasks)), 2)
+    assert agent.turns == ["initial branch", "next ordinary turn"]
+    assert (sess.root_msg_id, "answer for next ordinary turn") not in channel.thread_texts
+
+  asyncio.run(run())
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+def test_fork_steer_requeues_rejection_and_reverts_unconsumed_stop(tmp_path, stopped):
+  async def run():
+    channel = _ThreadChannel()
+    manager = _mgr(channel, [], tmp_path)
+    agent = _SteeringForkAgent(refuse=not stopped, dropped=stopped)
+    agent.run_tool.set()
+    sess = _test_steering_session(manager, agent, "branch")
+    await asyncio.wait_for(agent.tool_ready.wait(), 1)
+    manager.route("branch", "follow-up", message_id="follow")
+    await _wait_for(lambda: bool(agent.steers), "submitted")
+    if stopped:
+      await _wait_for(lambda: ("add", "follow", "Get") in channel.reactions, "Get")
+      seq = sess.active_seq
+      manager.route("branch", "after /esc", message_id="esc", steer=False)
+      await manager.interrupt("branch", expect_seq=seq)
+    else:
+      agent.finish.set()
+    await asyncio.wait_for(asyncio.gather(*list(manager._tasks)), 2)
+    assert agent.steers == [("follow-up", "follow")]
+    assert agent.turns == ["initial branch", "after /esc" if stopped else "follow-up"]
+    if stopped:
+      assert any(op == "remove" and mid == "follow" for op, mid, _ in channel.reactions)
+
+  asyncio.run(run())
+
+
+def test_control_branch_without_the_tool_boundary_queues_instead_of_steering(tmp_path, monkeypatch):
+  monkeypatch.setattr(ForkManager, "_fork_tool_boundary", lambda *_: None)
+
+  async def run():
+    manager = _mgr(_ThreadChannel(), [], tmp_path)
+    agent = _SteeringForkAgent()
+    _test_steering_session(manager, agent, "branch")
+    await asyncio.wait_for(agent.opened.wait(), 1)
+    manager.route("branch", "follow-up")
+    agent.run_tool.set()
+    await asyncio.wait_for(agent.tool_ready.wait(), 1)
+    agent.finish.set()
+    await asyncio.wait_for(asyncio.gather(*list(manager._tasks)), 2)
+    assert agent.steers == []
+    assert agent.turns == ["initial branch", "follow-up"]
+
+  asyncio.run(run())
+
+
+def test_fork_followups_arriving_during_the_initial_reaction_keep_their_order(tmp_path):
+  async def run():
+    reaction_pending = asyncio.Event()
+    release_reaction = asyncio.Event()
+
+    class ChannelWithSlowThinking(_ThreadChannel):
+      async def add_reaction(self, message_id, emoji_type):
+        if message_id == "initial" and emoji_type == "THINKING":
+          reaction_pending.set()
+          await release_reaction.wait()
+        return await super().add_reaction(message_id, emoji_type)
+
+    manager = _mgr(ChannelWithSlowThinking(), [], tmp_path)
+    agent = _SteeringForkAgent()
+    from nemo.fork import ForkSession
+    manager._forks["branch"] = ForkSession(
+      agent=agent, chat_id="oc_test", root_msg_id="om_root", thread_id="branch", prompt0="")
+    manager.route("branch", "initial", message_id="initial")
+    await asyncio.wait_for(reaction_pending.wait(), 1)
+    manager.route("branch", "first follow-up", message_id="first")
+    release_reaction.set()
+    await asyncio.wait_for(agent.opened.wait(), 1)
+    manager.route("branch", "second follow-up", message_id="second")
+    agent.run_tool.set()
+    await _wait_for(lambda: len(agent.steers) == 2, "both follow-ups")
+    agent.finish.set()
+    await asyncio.wait_for(asyncio.gather(*list(manager._tasks)), 2)
+    assert agent.steers == [("first follow-up", "first"), ("second follow-up", "second")]
+    assert agent.turns == ["initial"]
+
+  asyncio.run(run())
+
+
+def test_fork_clear_blocks_steering_into_turns_already_queued_before_reset(tmp_path):
+  async def run():
+    class ResetAgent(_SteeringForkAgent):
+      def __init__(self):
+        super().__init__()
+        self.phase = 0
+        self.prompts = []
+        self.releases = [asyncio.Event(), asyncio.Event()]
+        self.second_started = asyncio.Event()
+
+      async def reset(self, project, model, resume=""):
+        self.phase += 1
+
+      async def run_turn(self, prompt, on_event):
+        self.prompts.append((prompt, self.phase))
+        position = len(self.prompts) - 1
+        if position == 0:
+          self.opened.set()
+        elif position == 1:
+          await asyncio.to_thread(on_event, ProgressEvent("tool", "doing queued work", first=True))
+          self.second_started.set()
+        if position < len(self.releases):
+          await self.releases[position].wait()
+        await asyncio.to_thread(on_event, DoneEvent(cost=0, usage={}))
+        return 0, {}
+
+    manager = _mgr(_ThreadChannel(), [], tmp_path)
+    agent = ResetAgent()
+    sess = _test_steering_session(manager, agent, "branch")
+    await asyncio.wait_for(agent.opened.wait(), 1)
+    manager.route("branch", "queued before clear")
+    await asyncio.sleep(0)
+    clear = asyncio.create_task(manager.clear("branch"))
+    await _wait_for(lambda: sess.pending_clears == 1, "clear waiting for lock")
+    agent.releases[0].set()
+    await asyncio.wait_for(agent.second_started.wait(), 1)
+    manager.route("branch", "arrived after clear")
+    await asyncio.sleep(0)
+    assert sess.steering is None
+    agent.releases[1].set()
+    assert await asyncio.wait_for(clear, 2)
+    await asyncio.wait_for(asyncio.gather(*list(manager._tasks)), 2)
+    assert agent.steers == []
+    assert agent.prompts == [
+      ("initial branch", 0), ("queued before clear", 0), ("arrived after clear", 1),
+    ]
+
+  asyncio.run(run())
+
+
+def _exercise_two_queued_fork_closes(tmp_path, *, mark_closed_early):
+  from nemo.fork import ForkSession
+
+  class StopGatedAgent(_FakeForkAgent):
+    def __init__(self):
+      super().__init__()
+      self.stopping = asyncio.Event()
+      self.release = asyncio.Event()
+
+    async def stop(self):
+      self.stopping.set()
+      await self.release.wait()
+      self.stopped = True
+
+  async def run():
+    manager = _mgr(_ThreadChannel(), [], tmp_path)
+    a, b = StopGatedAgent(), StopGatedAgent()
+    for name, agent in (("a", a), ("b", b)):
+      manager._forks[name] = ForkSession(
+        agent=agent, chat_id="oc_test", root_msg_id=f"root_{name}", thread_id=name, prompt0="")
+
+    async def close(name):
+      if mark_closed_early:
+        manager._forks[name].closing = True
+      return await manager.close(name)
+
+    first = asyncio.create_task(close("a"))
+    await asyncio.wait_for(a.stopping.wait(), 1)
+    second = asyncio.create_task(close("b"))
+    await _wait_for(lambda: manager.get("b").close_requested, "second close queued")
+    live_while_queued = manager.count()
+    assert not b.stopping.is_set() and not b.stopped
+    manager.route("b", "arrived during close")
+    assert b.turns == []
+    a.release.set()
+    assert await asyncio.wait_for(first, 1)
+    await asyncio.wait_for(b.stopping.wait(), 1)
+    b.release.set()
+    assert await asyncio.wait_for(second, 1)
+    assert manager.count() == 0
+    return live_while_queued
+
+  return asyncio.run(run())
+
+
+def test_fork_close_counts_agents_until_their_turn_to_stop(tmp_path):
+  assert _exercise_two_queued_fork_closes(tmp_path, mark_closed_early=False) == 2
+
+
+def test_control_marking_queued_forks_closed_early_drops_the_live_agent_count(tmp_path):
+  assert _exercise_two_queued_fork_closes(tmp_path, mark_closed_early=True) == 0
+
+
+def _exercise_watch_wake_steering(tmp_path, monkeypatch, *, allow_watch_steer):
+  from nemo.fork import ForkSession
+
+  if allow_watch_steer:
+    spawn = ForkManager._spawn_turn
+
+    def drop_watch_origin(self, sess, prompt, message_id="", *, steer=False, watch_wake=False):
+      spawn(self, sess, prompt, message_id, steer=steer)
+
+    monkeypatch.setattr(ForkManager, "_spawn_turn", drop_watch_origin)
+
+  async def run():
+    manager = _mgr(_ThreadChannel(), [], tmp_path)
+    agent = _SteeringForkAgent()
+    manager._forks["branch"] = ForkSession(
+      agent=agent, chat_id="oc_test", root_msg_id="om_root", thread_id="branch", prompt0="")
+    agent.run_tool.set()
+    manager.wake_for_watch(_watch("branch"))
+    await asyncio.wait_for(agent.tool_ready.wait(), 1)
+    manager.route("branch", "human question", message_id="om_human")
+    if allow_watch_steer:
+      await _wait_for(lambda: bool(agent.steers), "unexpected steer into watch turn")
+    agent.finish.set()
+    await asyncio.wait_for(asyncio.gather(*list(manager._tasks)), 2)
+    if allow_watch_steer:
+      assert agent.steers == [("human question", "om_human")]
+      assert len(agent.turns) == 1
+    else:
+      assert agent.steers == []
+      assert agent.turns[1:] == ["human question"]
+
+  asyncio.run(run())
+
+
+def test_watch_wake_queues_ordinary_fork_followups(tmp_path, monkeypatch):
+  _exercise_watch_wake_steering(tmp_path, monkeypatch, allow_watch_steer=False)
+
+
+def test_control_dropping_watch_origin_steers_into_the_automatic_turn(tmp_path, monkeypatch):
+  _exercise_watch_wake_steering(tmp_path, monkeypatch, allow_watch_steer=True)

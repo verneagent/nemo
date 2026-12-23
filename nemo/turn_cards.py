@@ -144,3 +144,19 @@ async def run_elapsed_clock(
       raise
     except Exception as e:
       log.debug("Elapsed clock tick failed: %s", e)
+
+
+def done_body_segments(
+  steer_answers: list[str], final_text: str,
+) -> list[str] | None:
+  """Body segments for a turn a steer split into two queries.
+
+  ``steer_answers`` holds the last answer step at each moment a follow-up was
+  steered in. Those answers are complete, so they belong in the Done body
+  next to the final one; returning None keeps the ordinary single-answer
+  card. Duplicates are dropped: a second steer usually sees the same step.
+  """
+  earlier = list(dict.fromkeys(t for t in steer_answers if t and t != final_text))
+  if not earlier or not final_text:
+    return None
+  return [*earlier, final_text]

@@ -1,4 +1,4 @@
-"""Concrete CodingAgent implementation backed by the Codex CLI JSON stream."""
+"""CodingAgent adapter for the local Codex App Server."""
 
 from __future__ import annotations
 
@@ -12,35 +12,25 @@ import time
 import uuid
 from pathlib import Path
 import shutil
-from asyncio.subprocess import Process
+from dataclasses import dataclass, field
 from collections.abc import Iterator
 from typing import BinaryIO, Callable
 
 from .channel import Channel
 from .cards import CARD_RENDERING_HINT
-from .coding_agent import CodingAgent, EffortOptions, EndpointConfig, ForkWorkspaceSpec
+from .coding_agent import CodingAgent, EffortOptions, EndpointConfig, ForkWorkspaceSpec, SteerReceipt
+from .codex_app_server import (
+  AppServer, AppServerDisconnected, AppServerError, MIN_CODEX_VERSION,
+  MIN_CODEX_VERSION_TEXT, codex_version, json_object,
+)
 from .db import Database
 from .turn import (
-  AnswerEvent, DoneEvent, ErrorEvent, ProgressEvent, TurnEvent, canonical_usage,
+  AnswerDeltaEvent, AnswerEvent, DoneEvent, ErrorEvent, ProgressEvent, TurnEvent, canonical_usage,
 )
-from .types import JsonObject
+from .types import JsonObject, JsonValue
 
 log = logging.getLogger(__name__)
 
-# Sidecar lives inside the nemo package so it's shipped via package-data in
-# the wheel. Keep the source files (package.json, run_turn.mjs,
-# package-lock.json); node_modules/ is installed on first use, not packaged.
-_SIDE_CAR_DIR = Path(__file__).resolve().parent / "codex_sidecar"
-_SIDE_CAR_SCRIPT = _SIDE_CAR_DIR / "run_turn.mjs"
-_SIDE_CAR_PACKAGE = _SIDE_CAR_DIR / "package.json"
-_SIDE_CAR_NODE_MODULES = _SIDE_CAR_DIR / "node_modules"
-
-def codex_cli_executable() -> str:
-  sdk_cli = _SIDE_CAR_NODE_MODULES / ".bin" / "codex"
-  return str(sdk_cli) if sdk_cli.is_file() else "codex"
-
-
-# Valid values for Codex SDK's ThreadOptions.modelReasoningEffort.
 _CODEX_EFFORT_LEVELS = frozenset({
   "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent",
 })
@@ -48,8 +38,6 @@ _CODEX_EFFORT_LEVELS = frozenset({
 # Codex persists each thread as a rollout jsonl under here, keyed by thread id.
 _CODEX_SESSIONS = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser() / "sessions"
 _CODEX_CONTEXT_WARNING_FRACTION = 0.8
-_CODEX_STDERR_TAIL_LINES = 20
-_CODEX_MULTI_AGENT_DEPRECATION = "`[features].multi_agent` is deprecated."
 _CODEX_BACKEND_RETRY_ATTEMPTS = 3
 _CODEX_BACKEND_RETRY_DELAYS = (2.0, 5.0)
 _CODEX_COMPACT_FAILURE_MARKERS = (
@@ -155,7 +143,7 @@ def _find_total_token_usage(obj: object) -> JsonObject | None:
 def _read_codex_cumulative(thread_id: str) -> dict[str, int]:
   """Seed the per-turn differencing baseline after a resume/restart.
 
-  Codex's ``turn.completed.usage`` is SESSION-CUMULATIVE (it maps to the
+  App Server's ``thread/tokenUsage/updated`` total is SESSION-CUMULATIVE (it maps to the
   rollout's ``total_token_usage``), so per-turn counts come from differencing
   successive totals on the live ``CodexCodingAgent`` instance. When a fresh
   daemon resumes an existing thread that in-memory baseline is gone — recover
@@ -313,16 +301,53 @@ def _is_codex_backend_failure(message: str) -> bool:
 
 
 class _CodexTurnFailure(RuntimeError):
-  """Internal marker carrying retry metadata for one sidecar attempt."""
+  """Failure with an explicit pre-start rejection flag."""
 
-  def __init__(self, message: str, *, retryable: bool, progressed: bool):
+  def __init__(self, message: str, *, retryable: bool):
     super().__init__(message)
     self.retryable = retryable
-    self.progressed = progressed
+
+
+@dataclass
+class _AppTurn:
+  connection: AppServer | None = None
+  thread_id: str = ""
+  turn_id: str = ""
+  starting: bool = False
+  ready: asyncio.Event = field(default_factory=asyncio.Event)
+  terminal: asyncio.Event = field(default_factory=asyncio.Event)
+  interrupted: asyncio.Event = field(default_factory=asyncio.Event)
+  receipts: dict[str, SteerReceipt] = field(default_factory=dict)
+
+  def observe(self, method: str, params: JsonObject) -> None:
+    if not self.starting or not self.thread_id or params.get("threadId") != self.thread_id:
+      return
+    if method == "turn/started" and not self.turn_id:
+      turn_id = json_object(params.get("turn")).get("id")
+      if isinstance(turn_id, str) and turn_id:
+        self.turn_id = turn_id
+        self.ready.set()
+    if not self.turn_id:
+      return
+    if method == "turn/completed" and json_object(params.get("turn")).get("id") == self.turn_id:
+      self.terminal.set()
+    elif method == "item/completed" and params.get("turnId") == self.turn_id:
+      item = json_object(params.get("item"))
+      client_id = item.get("clientId")
+      if item.get("type") == "userMessage" and isinstance(client_id, str):
+        receipt = self.receipts.get(client_id)
+        if receipt is not None:
+          receipt.accepted = True
+          receipt.disposition = "consumed"
+
+  def settle_receipts(self) -> None:
+    for receipt in self.receipts.values():
+      if receipt.disposition == "pending":
+        receipt.disposition = "unconsumed" if self.terminal.is_set() else "unknown"
 
 
 class CodexCodingAgent(CodingAgent):
-  """CodingAgent adapter for the local Codex SDK sidecar runtime."""
+  """CodingAgent adapter for the local Codex App Server."""
 
   def __init__(
     self,
@@ -344,14 +369,14 @@ class CodexCodingAgent(CodingAgent):
     self._project_dir = ""
     self._model = ""
     self._session_id = ""
+    self._fresh_thread = True
     self._effort = ""
-    self._proc: Process | None = None
-    self._interrupted = False
+    self._active: _AppTurn | None = None
     # Codex reports usage as a SESSION-CUMULATIVE total each turn, so we keep
     # the previous cumulative here and emit the per-turn delta (seeded from the
     # rollout on resume — see _read_codex_cumulative).
     self._cum_usage: dict[str, int] = {}
-    # Read-only fork mode: runs the sidecar with sandboxMode=read-only so it
+    # Read-only fork mode: runs Codex with a read-only sandbox so it
     # cannot modify the project; resumes a private copy of the parent rollout
     # (see fork()). _fork_rollout_path is that throwaway copy, removed on stop.
     # With a `workspace` the fork is writable instead: cwd is that isolated
@@ -370,58 +395,33 @@ class CodexCodingAgent(CodingAgent):
       resolved, self._native_effort = asyncio.run(
         self._read_native_settings(project_dir, discover_model=model == "default"))
       return resolved if model == "default" and resolved else model
-    except (OSError, TimeoutError, ValueError, TypeError, AttributeError):
+    except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
+      log.debug("Codex settings discovery failed: %s", exc)
       return model
 
   async def _read_native_settings(self, project_dir: str, *, discover_model: bool) -> tuple[str, str]:
     """Read Codex's configured model or its own catalog default."""
-    proc = await asyncio.create_subprocess_exec(
-      codex_cli_executable(), "app-server", "--listen", "stdio://",
-      cwd=project_dir or None, env=self._build_env(),
-      stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-      stderr=asyncio.subprocess.DEVNULL,
-    )
-    assert proc.stdin is not None and proc.stdout is not None
-    requests = (
-      {"id": 1, "method": "initialize", "params": {
-        "clientInfo": {"name": "nemo", "version": "1.0.0"},
-      }},
-      {"method": "initialized"},
-      {"id": 2, "method": "config/read", "params": {"includeLayers": False}},
-    )
-    effort = ""
+    connection = await AppServer.launch(cwd=project_dir, env=self._build_env())
     try:
       async with asyncio.timeout(5):
-        for request in requests:
-          proc.stdin.write((json.dumps(request) + "\n").encode())
-        await proc.stdin.drain()
-        while line := await proc.stdout.readline():
-          reply = json.loads(line)
-          if reply.get("id") == 2:
-            configured = (reply.get("result") or {}).get("config")
-            if not isinstance(configured, dict):
-              return "", effort
-            configured_effort = configured.get("model_reasoning_effort")
-            effort = configured_effort if isinstance(configured_effort, str) else ""
-            model = configured.get("model")
-            if not discover_model or (isinstance(model, str) and model):
-              return model if isinstance(model, str) else "", effort
-            request = {"id": 3, "method": "model/list", "params": {}}
-            proc.stdin.write((json.dumps(request) + "\n").encode())
-            await proc.stdin.drain()
-          elif reply.get("id") == 3:
-            for entry in (reply.get("result") or {}).get("data") or ():
-              if entry.get("isDefault") is True and isinstance(entry.get("model"), str):
-                return entry["model"], effort
-            return "", effort
+        await connection.initialize()
+        result = await connection.request("config/read", {"includeLayers": False})
+        config = json_object(result.get("config"))
+        model = config.get("model")
+        native_effort = config.get("model_reasoning_effort")
+        effort = native_effort if isinstance(native_effort, str) else ""
+        if not discover_model or isinstance(model, str) and model:
+          return model if isinstance(model, str) else "", effort
+        catalog = await connection.request("model/list", {})
+        data = catalog.get("data")
+        for entry in data if isinstance(data, list) else ():
+          item = json_object(entry)
+          default_model = item.get("model")
+          if item.get("isDefault") is True and isinstance(default_model, str):
+            return default_model, effort
         return "", effort
     finally:
-      if proc.returncode is None:
-        try:
-          proc.kill()
-        except ProcessLookupError:
-          pass
-      await proc.wait()
+      await connection.close()
 
   def effort_endpoint(self) -> str:
     return self._endpoint.base_url or os.environ.get("OPENAI_BASE_URL", "") or os.environ.get("OPENAI_API_BASE", "")
@@ -449,6 +449,7 @@ class CodexCodingAgent(CodingAgent):
     self._project_dir = project_dir
     self._model = model
     self._session_id = resume
+    self._fresh_thread = not bool(resume)
     # Resuming an existing thread: recover the cumulative baseline so the first
     # turn's per-turn delta is correct. A fresh thread has no rollout yet → {}.
     self._cum_usage = _read_codex_cumulative(resume) if resume else {}
@@ -458,184 +459,274 @@ class CodexCodingAgent(CodingAgent):
     prompt: str,
     on_event: Callable[[TurnEvent], None],
   ) -> tuple[float, JsonObject]:
-    last_error = ""
-    visible_progress = False
-    for attempt in range(1, _CODEX_BACKEND_RETRY_ATTEMPTS + 1):
-      if attempt > 1:
-        await self._emit_event(
-          on_event,
-          ProgressEvent(
-            kind="reasoning",
-            summary=(
-              "Codex backend connection dropped before the turn started; "
-              f"retrying ({attempt}/{_CODEX_BACKEND_RETRY_ATTEMPTS})..."
-            ),
-            first=not visible_progress,
-          ),
-        )
-        visible_progress = True
-      try:
-        return await self._run_sidecar_once(prompt, on_event)
-      except _CodexTurnFailure as exc:
-        last_error = str(exc)
-        if exc.progressed:
-          visible_progress = True
-        can_retry = (
-          exc.retryable
-          and not exc.progressed
-          and not self._interrupted
-          and attempt < _CODEX_BACKEND_RETRY_ATTEMPTS
-        )
-        if not can_retry:
-          await self._emit_event(on_event, ErrorEvent(message=last_error))
-          raise RuntimeError(last_error) from exc
-        delay = _CODEX_BACKEND_RETRY_DELAYS[
-          min(attempt - 1, len(_CODEX_BACKEND_RETRY_DELAYS) - 1)]
-        log.warning(
-          "codex backend failed before progress (attempt %d/%d); retrying in %.1fs: %s",
-          attempt, _CODEX_BACKEND_RETRY_ATTEMPTS, delay, _short(last_error, 300))
-        await asyncio.sleep(delay)
-    # Unreachable in normal control flow, but keeps the return type honest.
-    await self._emit_event(on_event, ErrorEvent(message=last_error))
-    raise RuntimeError(last_error)
-
-  async def _run_sidecar_once(
-    self,
-    prompt: str,
-    on_event: Callable[[TurnEvent], None],
-  ) -> tuple[float, JsonObject]:
-    self._ensure_runtime()
-    self._interrupted = False
-
-    args = self._build_command()
-    log.info("codex sdk start model=%s resume=%s", self._model, bool(self._session_id))
-    proc = await asyncio.create_subprocess_exec(
-      *args,
-      stdin=asyncio.subprocess.PIPE,
-      stdout=asyncio.subprocess.PIPE,
-      stderr=asyncio.subprocess.PIPE,
-      cwd=self._project_dir or None,
-      env=self._build_env(),
-      # A single JSON event from the sidecar (large reasoning block or
-      # agent_message) can exceed asyncio's 64 KB default line buffer and
-      # make readline() raise "Separator is found, but chunk is longer
-      # than limit". Match the Claude SDK cap at 16 MB.
-      limit=16 * 1024 * 1024,
-    )
-    self._proc = proc
-
-    assert proc.stdin is not None
-    assert proc.stdout is not None
-    assert proc.stderr is not None
-
-    stderr_tail: list[str] = []
-    stderr_task = asyncio.create_task(self._log_stderr(proc.stderr, stderr_tail))
-    proc.stdin.write(self._prepare_prompt(prompt).encode())
-    await proc.stdin.drain()
-    proc.stdin.close()
-
-    usage: JsonObject = {}
-    progress_started = False
-    failure: str | None = None
-
+    if self._active is not None:
+      raise RuntimeError("Codex already has a running turn")
+    active = _AppTurn()
+    self._active = active
     try:
-      while True:
-        raw = await proc.stdout.readline()
-        if not raw:
+      for attempt in range(1, _CODEX_BACKEND_RETRY_ATTEMPTS + 1):
+        try:
+          usage = await self._run_app_server(active, prompt, on_event)
           break
-        line = raw.decode(errors="replace").strip()
-        if not line:
-          continue
-        event = self._parse_event(line)
-        if event is None:
-          continue
-
-        event_type = str(event.get("type", ""))
-        if event_type == "thread.started":
-          self._session_id = str(event.get("thread_id", "") or "")
-          continue
-        if event_type == "turn.completed":
-          usage = self._per_turn_usage(self._coerce_json_object(event.get("usage")))
-          continue
-        if event_type == "turn.failed":
-          error = self._coerce_json_object(event.get("error"))
-          failure = _codex_recovery_message(str(error.get("message", "Codex turn failed")))
+        except _CodexTurnFailure as exc:
+          if active.interrupted.is_set():
+            log.debug("Codex transport ended during interrupt: %s", exc)
+            usage = {}
+            break
+          if not exc.retryable or attempt == _CODEX_BACKEND_RETRY_ATTEMPTS:
+            await self._emit_event(on_event, ErrorEvent(message=str(exc)))
+            raise RuntimeError(str(exc)) from exc
+          delay = _CODEX_BACKEND_RETRY_DELAYS[attempt - 1]
+          log.warning("Codex rejected turn before starting (attempt %d): %s", attempt, exc)
+          await self._emit_event(on_event, ProgressEvent(
+            kind="reasoning", summary="Codex backend connection failed before turn start. Retrying.",
+            first=attempt == 1,
+          ))
+          try:
+            await asyncio.wait_for(active.interrupted.wait(), delay)
+          except TimeoutError:
+            continue
+          usage = {}
           break
-        if event_type != "item.completed":
-          continue
-
-        item = self._coerce_json_object(event.get("item"))
-        item_type = str(item.get("type", ""))
-        if item_type == "error" and item.get("severity") == "warning":
-          message = str(item.get("message") or "")
-          if message.startswith(_CODEX_MULTI_AGENT_DEPRECATION):
-            # Codex can emit this startup warning twice before any turn output.
-            log.warning("Codex configuration: %s", message)
-            continue
-        if item_type == "agent_message":
-          text = str(item.get("text", "") or "")
-          if text:
-            await self._emit_event(on_event, AnswerEvent(text=text))
-        else:
-          summary = self._item_summary(item)
-          if not summary:
-            continue
-          kind = "reasoning" if item_type == "reasoning" else "tool"
-          is_first = not progress_started
-          progress_started = True
-          await self._emit_event(on_event, ProgressEvent(kind=kind, summary=summary, first=is_first))
-
-      rc = await proc.wait()
-      try:
-        await asyncio.wait_for(asyncio.shield(stderr_task), timeout=0.2)
-      except (asyncio.TimeoutError, asyncio.CancelledError):
-        pass
-      if failure is None and rc != 0 and not self._interrupted:
-        failure = f"Codex sidecar exited with status {rc}"
-        if stderr_tail:
-          stderr_text = "\n".join(stderr_tail)
-          recovered = _codex_recovery_message(stderr_text)
-          failure = recovered if recovered != stderr_text else stderr_text
-      if failure is not None:
-        from .codex_upgrade import failure_hint
-
-        failure = failure_hint(failure, "\n".join(stderr_tail))
-        raise _CodexTurnFailure(
-          failure,
-          retryable=_is_codex_backend_failure(failure),
-          progressed=progress_started,
-        )
-
-      await self._emit_event(
-        on_event,
-        DoneEvent(cost=0.0, usage=usage, session_id=self._session_id),
-      )
+      await self._emit_event(on_event, DoneEvent(cost=0.0, usage=usage, session_id=self._session_id))
       return 0.0, usage
     finally:
-      stderr_task.cancel()
+      self._active = None
+
+  async def _run_app_server(
+    self, active: _AppTurn, prompt: str, on_event: Callable[[TurnEvent], None],
+  ) -> JsonObject:
+    connection: AppServer | None = None
+    retryable = False
+    try:
+      if active.interrupted.is_set():
+        return {}
+      env = self._build_env()
+      api_key = env.get("CODEX_API_KEY", "")
+      connection = await AppServer.launch(
+        cwd=self._working_directory, env=env, observe=active.observe,
+        ephemeral_auth=bool(api_key or self.effort_endpoint()),
+      )
+      active.connection = connection
+      identity = await connection.initialize()
+      agent_version = codex_version(str(identity.get("userAgent") or ""))
+      if agent_version is not None and agent_version < MIN_CODEX_VERSION:
+        raise RuntimeError(f"Nemo requires Codex CLI {MIN_CODEX_VERSION_TEXT} or later. Run /upgrade check.")
+      if active.interrupted.is_set():
+        return {}
+      if api_key:
+        # The CLI's exec path reads CODEX_API_KEY directly. App Server uses
+        # native login, with per-process storage to preserve the user's login.
+        result = await connection.request("account/login/start", {"type": "apiKey", "apiKey": api_key})
+        if result.get("type") != "apiKey":
+          raise RuntimeError("Codex App Server did not accept the configured API key")
+      await self._open_thread(connection)
+      active.thread_id = self._session_id
+      if active.interrupted.is_set():
+        return {}
+      fork_note, system_prompt = self._fork_note_pending, self._system_prompt_pending
+      # A new thread already has an ID, but its first input still needs the hint.
+      params = self._turn_params(self._prepare_prompt(prompt, fresh=self._fresh_thread))
+      active.starting = True
       try:
-        await stderr_task
-      except asyncio.CancelledError:
-        pass  # cleanup on task cancel
-      self._proc = None
+        result = await connection.request("turn/start", params)
+        turn_id = json_object(result.get("turn")).get("id")
+        if not isinstance(turn_id, str) or not turn_id:
+          raise RuntimeError("Codex App Server returned no turn ID")
+        if active.turn_id and active.turn_id != turn_id:
+          raise RuntimeError("Codex App Server returned a different active turn ID")
+      except (OSError, RuntimeError, asyncio.CancelledError) as exc:
+        # A lost or invalid reply leaves startup unresolved. Preserve the
+        # instructions for the next prompt without replaying this one.
+        self._fork_note_pending, self._system_prompt_pending = fork_note, system_prompt
+        retryable = (
+          isinstance(exc, AppServerError) and exc.code in (-32600, -32602)
+          and not active.turn_id and _is_codex_backend_failure(exc.message)
+        )
+        raise
+      self._fresh_thread = False
+      active.turn_id = turn_id
+      active.ready.set()
+      return await self._turn_events(active, connection, on_event)
+    except (OSError, RuntimeError) as exc:
+      from .codex_upgrade import failure_hint
+
+      msg = str(exc)
+      stderr = "\n".join(connection.stderr) if connection is not None else ""
+      if not _is_codex_compact_failure(msg) and _is_codex_compact_failure(stderr):
+        msg = stderr
+      raise _CodexTurnFailure(
+        failure_hint(_codex_recovery_message(msg), stderr), retryable=retryable,
+      ) from exc
+    finally:
+      active.ready.set()
+      active.settle_receipts()
+      try:
+        if connection is not None:
+          await connection.close()
+      finally:
+        active.connection = None
+        active.starting = False
+        active.ready.clear()
+
+  async def _open_thread(self, connection: AppServer) -> None:
+    params = self._thread_params()
+    if self._session_id:
+      resume = {**params, "threadId": self._session_id, "excludeTurns": True}
+      if self._fork_rollout_path and self._session_id in self._fork_rollout_path:
+        resume["path"] = self._fork_rollout_path
+      try:
+        result = await connection.request("thread/resume", resume)
+      except AppServerError as exc:
+        message = exc.message.lower()
+        missing_explicit_path = (
+          "path" in resume and "failed to resolve rollout path" in message
+          and ("file does not exist" in message or "no such file or directory" in message)
+        )
+        if "no rollout found" not in message and "thread not found" not in message and not missing_explicit_path:
+          raise
+        log.warning("Codex resume target %s is missing: %s", self._session_id, exc.message)
+        self._session_id = ""
+        self._cum_usage = {}
+      else:
+        thread_id = json_object(result.get("thread")).get("id")
+        if thread_id != self._session_id:
+          raise RuntimeError("Codex returned a different thread ID on resume")
+        return
+    result = await connection.request("thread/start", params)
+    thread_id = json_object(result.get("thread")).get("id")
+    if not isinstance(thread_id, str) or not thread_id:
+      raise RuntimeError("Codex App Server returned no thread ID")
+    self._session_id = thread_id
+    self._fresh_thread = True
+    self._fork_note_pending = self._read_only
+
+  async def _turn_events(
+    self, active: _AppTurn, connection: AppServer, on_event: Callable[[TurnEvent], None],
+  ) -> JsonObject:
+    baseline = self._cum_usage
+    usage: JsonObject = {}
+    progress_started = False
+    tools: set[str] = set()
+    streamed_item: JsonValue = None
+    while True:
+      method, params = await connection.notification()
+      if params.get("threadId") != active.thread_id:
+        continue
+      if method == "turn/completed":
+        turn = json_object(params.get("turn"))
+        if turn.get("id") != active.turn_id:
+          continue
+        status = turn.get("status")
+        if status in ("completed", "interrupted"):
+          return usage
+        raise RuntimeError(str(json_object(turn.get("error")).get("message")
+                               or f"Codex turn ended with status {status}"))
+      if params.get("turnId") != active.turn_id:
+        continue
+      if method == "thread/tokenUsage/updated":
+        total = json_object(json_object(params.get("tokenUsage")).get("total"))
+        if total:
+          self._cum_usage = baseline
+          usage = self._per_turn_usage({
+            "input_tokens": total.get("inputTokens"),
+            "cached_input_tokens": total.get("cachedInputTokens"),
+            "output_tokens": total.get("outputTokens"),
+          })
+        continue
+      if method == "item/agentMessage/delta":
+        delta, item_id = params.get("delta"), params.get("itemId")
+        if isinstance(delta, str) and delta:
+          await self._emit_event(on_event, AnswerDeltaEvent(delta, reset=item_id != streamed_item))
+          streamed_item = item_id
+        continue
+      if method not in ("item/started", "item/completed"):
+        continue
+      item = json_object(params.get("item"))
+      item_type, item_id = item.get("type"), item.get("id")
+      if item_type == "agentMessage":
+        text = item.get("text")
+        if method == "item/completed" and isinstance(text, str) and text:
+          await self._emit_event(on_event, AnswerEvent(text=text))
+        continue
+      if item_type == "reasoning" and method != "item/completed":
+        continue
+      summary = self._item_summary(item)
+      if not summary:
+        continue
+      kind = "reasoning" if item_type == "reasoning" else "tool"
+      if kind == "tool" and isinstance(item_id, str):
+        if item_id in tools:
+          continue
+        tools.add(item_id)
+      await self._emit_event(on_event, ProgressEvent(kind, summary, first=not progress_started))
+      progress_started = True
+
+  def supports_steering(self) -> bool:
+    return not self._read_only or self._workspace is not None
+
+  async def steer(self, text: str) -> bool:
+    return await self.submit_steer(text, "") is not None
+
+  async def submit_steer(self, text: str, message_id: str) -> SteerReceipt | None:
+    active = self._active
+    if active is None or not self.supports_steering() or active.interrupted.is_set():
+      return None
+    connection = active.connection
+    if not active.turn_id or active.terminal.is_set() or connection is None or not connection.connected:
+      return None
+    client_id = message_id or str(uuid.uuid4())
+    receipt = SteerReceipt(client_id, accepted=False)
+    active.receipts[client_id] = receipt
+    try:
+      result = await connection.request("turn/steer", {
+        "threadId": active.thread_id, "expectedTurnId": active.turn_id,
+        "clientUserMessageId": client_id, "input": [{"type": "text", "text": text}],
+      }, timeout=5)
+    except AppServerError as exc:
+      log.info("Codex refused steer %s: %s", client_id, exc)
+      if exc.code in (-32600, -32601, -32602) and receipt.disposition != "consumed":
+        active.receipts.pop(client_id, None)
+        if exc.code == -32601:
+          receipt.disposition = "unconsumed"
+          receipt.notice = str(exc)
+          return receipt
+        return None
+    except (AppServerDisconnected, TimeoutError) as exc:
+      log.warning("Codex steer receipt %s is missing: %s", client_id, exc)
+    else:
+      receipt.accepted |= result.get("turnId") == active.turn_id
+    return receipt
 
   async def interrupt(self) -> None:
-    proc = self._proc
-    if proc is None or proc.returncode is not None:
+    active = self._active
+    if active is None or active.interrupted.is_set():
       return
-    self._interrupted = True
-    proc.terminate()
+    active.interrupted.set()
+    connection = active.connection
+    if connection is None or active.terminal.is_set():
+      return
+    if not active.starting:
+      await connection.close()
+      return
     try:
-      await asyncio.wait_for(proc.wait(), timeout=5)
-    except asyncio.TimeoutError:
-      proc.kill()
-      await proc.wait()
+      async with asyncio.timeout(5):
+        await active.ready.wait()
+        if active.turn_id and not active.terminal.is_set():
+          await connection.request("turn/interrupt", {
+            "threadId": active.thread_id, "turnId": active.turn_id,
+          })
+          await active.terminal.wait()
+    except (AppServerError, AppServerDisconnected, TimeoutError) as exc:
+      log.warning("Codex interrupt did not settle: %s", exc)
+      await connection.close()
 
   async def reset(self, project_dir: str, model: str, resume: str = "") -> None:
     await self.interrupt()
     self._project_dir = project_dir
     self._model = model
     self._session_id = resume
+    self._fresh_thread = not bool(resume)
     self._cum_usage = _read_codex_cumulative(resume) if resume else {}
     # A fork's directives ride the FIRST turn of a thread (Codex has no
     # system-prompt field, and later turns inherit them via thread context).
@@ -742,7 +833,7 @@ class CodexCodingAgent(CodingAgent):
       output_tokens=delta_out,
     )
 
-  def _prepare_prompt(self, prompt: str) -> str:
+  def _prepare_prompt(self, prompt: str, *, fresh: bool = False) -> str:
     # A read-only fork resumes a copied rollout (so _session_id is already
     # set) — the system-prompt-injection branch below wouldn't fire. Prepend
     # the fork directive once, on the fork's first turn.
@@ -750,7 +841,7 @@ class CodexCodingAgent(CodingAgent):
       self._fork_note_pending = False
       # A fresh branch has no rollout to resume, so _session_id is "" on its
       # first turn; an inherited fork resumed a copied rollout and is not.
-      context = (_CODEX_FORK_CONTEXT_INHERITED if self._session_id
+      context = (_CODEX_FORK_CONTEXT_INHERITED if self._session_id and not fresh
                  else _CODEX_FORK_CONTEXT_FRESH)
       if self._workspace is not None:
         tracking = (
@@ -772,7 +863,7 @@ class CodexCodingAgent(CodingAgent):
     # Codex SDK has no system-prompt field, so inject instructions by
     # prepending to the first turn. Also send configured instructions once
     # on resume so a saved thread picks up the daemon's current capabilities.
-    if not self._session_id or self._system_prompt_pending:
+    if fresh or not self._session_id or self._system_prompt_pending:
       self._system_prompt_pending = False
       instructions = CARD_RENDERING_HINT
       if self._system_prompt:
@@ -785,37 +876,52 @@ class CodexCodingAgent(CodingAgent):
       )
     return prompt
 
-  def _build_command(self) -> list[str]:
-    if self._permission_mode != "bypassPermissions":
-      raise RuntimeError("Codex provider currently supports only bypassPermissions mode")
+  @property
+  def _working_directory(self) -> str:
+    return self._workspace.path if self._workspace is not None else self._project_dir
 
-    args = ["node", str(_SIDE_CAR_SCRIPT)]
-    # A writable fork runs IN its isolated snapshot; the project directory is
-    # never the cwd, so the sandbox cannot write to it.
-    cwd = self._workspace.path if self._workspace is not None else self._project_dir
-    args.extend(["--cwd", cwd])
+  @property
+  def _sandbox(self) -> str:
+    if self._workspace is not None and not self._workspace.full_access:
+      return "workspace-write"
+    if self._workspace is None and self._read_only:
+      return "read-only"
+    return "danger-full-access"
+
+  def _thread_params(self) -> JsonObject:
+    self._ensure_runtime()
+    params: JsonObject = {
+      "cwd": self._working_directory, "sandbox": self._sandbox, "approvalPolicy": "never",
+    }
+    config: JsonObject = {}
+    if self._sandbox == "workspace-write":
+      config.update({
+        "sandbox_workspace_write.exclude_slash_tmp": True,
+        "sandbox_workspace_write.exclude_tmpdir_env_var": True,
+      })
     if self._model and self._model != "default":
-      args.extend(["--model", self._model])
+      params["model"] = self._model
+    endpoint = self.effort_endpoint()
+    if endpoint:
+      # Keep the existing provider identity. Codex rejects resuming a thread
+      # under a different provider, including older rollouts made by codex exec.
+      config["openai_base_url"] = endpoint
+    if config:
+      params["config"] = config
+    return params
+
+  def _turn_params(self, prompt: str) -> JsonObject:
+    params: JsonObject = {
+      "threadId": self._session_id, "input": [{"type": "text", "text": prompt}],
+    }
     if self._effort:
-      args.extend(["--effort", self._effort])
-    if self._workspace is not None and self._workspace.full_access:
-      # DEFAULT branch: inherit the parent session's settings — the main
-      # turn's Codex sidecar runs danger-full-access, so the branch does too.
-      args.extend(["--sandbox", "danger-full-access"])
-    elif self._workspace is not None:
-      # `/fork --isolated`: writes allowed in the workspace only (plus the
-      # repo's shared git dir, which holds metadata). No scratch-cwd trick
-      # needed: resume is keyed by rollout id, not cwd.
-      args.extend(["--sandbox", "workspace-write"])
-      for extra in self._workspace.add_dirs:
-        args.extend(["--add-dir", extra])
-    elif self._read_only:
-      # Native Codex read-only sandbox: blocks all project writes while reads
-      # and read-only commands still work.
-      args.extend(["--sandbox", "read-only"])
-    if self._session_id:
-      args.extend(["--resume", self._session_id])
-    return args
+      params["effort"] = self._effort
+    if self._workspace is not None and not self._workspace.full_access:
+      params["sandboxPolicy"] = {
+        "type": "workspaceWrite", "writableRoots": list(self._workspace.add_dirs),
+        "excludeSlashTmp": True, "excludeTmpdirEnvVar": True,
+      }
+    return params
 
   def _build_env(self) -> dict[str, str]:
     env = {
@@ -844,21 +950,11 @@ class CodexCodingAgent(CodingAgent):
       env["OPENAI_BASE_URL"] = self._endpoint.base_url
     if self._endpoint.api_key:
       env["OPENAI_API_KEY"] = self._endpoint.api_key
+    if env.get("OPENAI_API_KEY"):
+      # codex exec's SDK passed this key through as CODEX_API_KEY, overriding
+      # a pre-existing Codex key. Keep the same account for saved presets.
+      env["CODEX_API_KEY"] = env["OPENAI_API_KEY"]
     return env
-
-  async def _log_stderr(
-    self,
-    stream: asyncio.StreamReader,
-    tail: list[str],
-  ) -> None:
-    while True:
-      raw = await stream.readline()
-      if not raw:
-        return
-      line = raw.decode(errors="replace").rstrip()
-      tail.append(line)
-      del tail[:-_CODEX_STDERR_TAIL_LINES]
-      log.info("[codex-stderr] %s", line)
 
   async def _emit_event(
     self,
@@ -868,97 +964,10 @@ class CodexCodingAgent(CodingAgent):
     await asyncio.to_thread(on_event, event)
 
   def _ensure_runtime(self) -> None:
-    if not shutil.which("node"):
-      raise RuntimeError("node not found in PATH")
+    if self._permission_mode != "bypassPermissions":
+      raise RuntimeError("Codex provider currently supports only bypassPermissions mode")
     if not shutil.which("codex"):
-      raise RuntimeError("codex CLI not found in PATH")
-    if not _SIDE_CAR_SCRIPT.is_file() or not _SIDE_CAR_PACKAGE.is_file():
-      raise RuntimeError(
-        f"codex sidecar source missing at {_SIDE_CAR_DIR} "
-        "(wheel packaging issue — reinstall captain-nemo)"
-      )
-    if not _SIDE_CAR_NODE_MODULES.is_dir():
-      self._install_sidecar_deps()
-      return
-    if self._sidecar_deps_stale():
-      log.info("codex sidecar deps stale — reinstalling for new captain-nemo")
-      shutil.rmtree(_SIDE_CAR_NODE_MODULES, ignore_errors=True)
-      self._install_sidecar_deps()
-
-  def _sidecar_deps_stale(self) -> bool:
-    """True if the installed @openai/codex-sdk version doesn't match the
-    pin in package.json. captain-nemo upgrades that bump the codex pin
-    (e.g. for a new model the old codex CLI doesn't recognize) need to
-    reinstall the sidecar's node_modules — npm install on its own won't
-    cross a 0.x minor boundary because the caret semantics in 0.y.z
-    constrain to >=0.y.z <0.(y+1).0 in older configs and we now pin
-    exact versions anyway. Compare installed vs declared and force a
-    fresh install on mismatch."""
-    expected = self._declared_sdk_version()
-    if not expected:
-      return False  # no pin to compare against — keep what's there
-    installed = self._installed_sdk_version()
-    return installed != expected
-
-  @staticmethod
-  def _declared_sdk_version() -> str:
-    try:
-      data = json.loads(_SIDE_CAR_PACKAGE.read_text())
-    except (OSError, json.JSONDecodeError) as exc:
-      log.warning("codex sidecar package.json unreadable: %s", exc)
-      return ""
-    deps = data.get("dependencies", {}) if isinstance(data, dict) else {}
-    raw = deps.get("@openai/codex-sdk", "") if isinstance(deps, dict) else ""
-    # Accept "0.128.0", "^0.128.0", "~0.128.0" — strip semver prefix.
-    return str(raw).lstrip("^~>=< ").strip() if isinstance(raw, str) else ""
-
-  @staticmethod
-  def _installed_sdk_version() -> str:
-    pkg = _SIDE_CAR_NODE_MODULES / "@openai" / "codex-sdk" / "package.json"
-    try:
-      data = json.loads(pkg.read_text())
-    except (OSError, json.JSONDecodeError):
-      return ""
-    return str(data.get("version", "")) if isinstance(data, dict) else ""
-
-  def _install_sidecar_deps(self) -> None:
-    """Run `npm install` in the sidecar dir on first use.
-
-    Node deps are NOT packaged in the wheel (too heavy, platform-specific);
-    they're fetched from the registry the first time a codex provider
-    daemon starts on a new install.
-    """
-    npm = shutil.which("npm")
-    if not npm:
-      raise RuntimeError("npm not found in PATH — required to install codex sidecar deps")
-    log.info("installing codex sidecar node_modules in %s", _SIDE_CAR_DIR)
-    import subprocess
-    result = subprocess.run(
-      [npm, "install", "--no-audit", "--no-fund", "--silent"],
-      cwd=str(_SIDE_CAR_DIR),
-      capture_output=True,
-      text=True,
-    )
-    if result.returncode != 0:
-      raise RuntimeError(
-        f"npm install failed in {_SIDE_CAR_DIR}: {result.stderr.strip() or result.stdout.strip()}"
-      )
-    log.info("codex sidecar node_modules installed")
-
-  def _parse_event(self, line: str) -> JsonObject | None:
-    try:
-      parsed = json.loads(line)
-    except json.JSONDecodeError:
-      log.warning("codex sidecar json parse failed: %s", line[:200])
-      return None
-    if isinstance(parsed, dict):
-      return self._coerce_json_object(parsed)
-    return None
-
-  def _coerce_json_object(self, value: object) -> JsonObject:
-    if isinstance(value, dict):
-      return value
-    return {}
+      raise RuntimeError("Codex CLI not found in PATH")
 
   def _item_summary(self, item: JsonObject) -> str:
     """Short, one-line label for progress card — mirrors cards.tool_use_summary.
@@ -969,37 +978,46 @@ class CodexCodingAgent(CodingAgent):
     """
     item_type = str(item.get("type", ""))
     if item_type == "reasoning":
-      return _short(str(item.get("text", "") or ""), 200)
-    if item_type == "command_execution":
+      parts = item.get("summary") or item.get("content")
+      if isinstance(parts, list):
+        return _short(" ".join(part for part in parts if isinstance(part, str)), 200)
+      return ""
+    if item_type == "commandExecution":
       command = str(item.get("command", "") or "")
       if not command:
         return "command"
       # Flatten multi-line commands (heredocs, etc.) for the preview line.
       flat = " ".join(command.split())
       return f"$ {_short(flat, 60)}"
-    if item_type == "file_change":
+    if item_type == "fileChange":
       changes = item.get("changes")
       if isinstance(changes, list):
         paths = []
         for change in changes[:3]:
           if isinstance(change, dict):
             path = str(change.get("path", "") or "")
-            kind = str(change.get("kind", "") or "")
+            kind = str(json_object(change.get("kind")).get("type") or "")
             # Show just the basename; full paths are noisy in a one-liner.
             base = os.path.basename(path) if path else ""
             if base:
               paths.append(f"{kind}:{base}" if kind else base)
         return _short(", ".join(paths), 80)
       return "file change"
-    if item_type == "mcp_tool_call":
+    if item_type == "mcpToolCall":
       server = str(item.get("server", "") or "")
       tool = str(item.get("tool", "") or "")
       return _short(": ".join(part for part in (server, tool) if part), 60)
-    if item_type == "web_search":
+    if item_type == "webSearch":
       query = str(item.get("query", "") or "")
       return _short(f"web: {query}", 60) if query else "web search"
-    if item_type == "todo_list":
+    if item_type == "plan":
       return "todo list updated"
-    if item_type == "error":
-      return _short(str(item.get("message", "") or "error"), 200)
+    if item_type in ("collabAgentToolCall", "dynamicToolCall"):
+      return _short(str(item.get("tool") or "tool call"), 60)
+    if item_type == "contextCompaction":
+      return "context compacted"
+    if item_type == "imageView":
+      return "view image"
+    if item_type == "imageGeneration":
+      return "generate image"
     return ""

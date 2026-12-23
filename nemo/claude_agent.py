@@ -1509,7 +1509,7 @@ class ClaudeCodingAgent(CodingAgent):
 
   def _load_transcript_rows(self, session_id: str) -> list[JsonObject] | None:
     """Parse the session transcript jsonl, or None if unreadable."""
-    path = _session_jsonl_path(self._project_dir, session_id)
+    path = _session_jsonl_path(self._fork_cwd() or self._project_dir, session_id)
     try:
       rows: list[JsonObject] = []
       with open(path, encoding="utf-8") as fh:

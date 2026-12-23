@@ -1,13 +1,13 @@
 """Agent-agnostic turn event vocabulary and the shared per-turn usage schema.
 
 This module is deliberately AGENT-AGNOSTIC: it must NOT import any coding-agent
-SDK (claude_agent_sdk, @openai/codex-sdk) or any concrete adapter. It defines
+SDK (such as claude_agent_sdk) or any concrete adapter. It defines
 only the typed events every ``CodingAgent`` emits to the main loop, plus
 ``canonical_usage`` — the one per-turn usage shape all adapters normalize into.
 
 The Claude-SDK stream consumer that PRODUCES these events lives in
 ``claude_turn.py`` (the Claude adapter layer); Codex/OpenCode produce them from
-their own sidecars. ``tests/test_agnostic_imports.py`` is the guardrail that
+the App Server and OpenCode sidecar, respectively. ``tests/test_agnostic_imports.py`` is the guardrail that
 keeps this and the other agnostic modules SDK-free.
 """
 
@@ -35,8 +35,8 @@ def canonical_usage(
     - ``output_tokens``           output this turn
     - ``total_tokens``            sum of the four above
 
-  All figures are PER-TURN. This matters because Codex's SDK reports
-  ``turn.completed.usage`` as the SESSION-CUMULATIVE total, so its adapter
+  All figures are PER-TURN. This matters because Codex App Server reports
+  the total in ``thread/tokenUsage/updated`` as the SESSION-CUMULATIVE total, so its adapter
   must difference successive totals before calling this — otherwise the card
   showed an ever-growing "in" while Claude showed a single turn (the bug this
   schema fixes).

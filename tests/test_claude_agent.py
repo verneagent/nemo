@@ -296,7 +296,7 @@ def test_agent_steer_continuation_batches_reads_transcript(tmp_path, monkeypatch
   from nemo.claude_agent import ClaudeCodingAgent
 
   monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
-  agent = ClaudeCodingAgent.__new__(ClaudeCodingAgent)
+  agent = ClaudeCodingAgent({}, "", None, None)
   agent._project_dir = "/proj/a"
   agent._latest_session_id = ""
 
@@ -314,6 +314,41 @@ def test_agent_steer_continuation_batches_reads_transcript(tmp_path, monkeypatch
   assert agent.steer_continuation_batches("sess-1", []) == 0
   assert agent.steer_continuation_batches("", ["反成draft"]) == 0
   assert agent.steer_continuation_batches("missing", ["反成draft"]) == 0
+
+
+def _fork_with_steered_transcript(tmp_path, monkeypatch):
+  import json
+  from nemo.claude_agent import ClaudeCodingAgent, _session_jsonl_path
+  from nemo.coding_agent import ForkWorkspaceSpec
+  from pathlib import Path
+
+  monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+  workspace = ForkWorkspaceSpec("/branch/worktree", full_access=True)
+  agent = ClaudeCodingAgent({}, "", None, None, read_only=True, workspace=workspace)
+  agent._project_dir = "/parent/project"
+  agent._latest_session_id = "branch-session"
+  transcript = Path(_session_jsonl_path(workspace.path, agent._latest_session_id))
+  transcript.parent.mkdir(parents=True)
+  rows = [
+    {"type": "queue-operation", "operation": "enqueue", "content": "follow-up"},
+    {"type": "queue-operation", "operation": "dequeue"},
+    {"type": "user", "message": {"role": "user", "content": "follow-up"}},
+  ]
+  transcript.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+  return agent
+
+
+def test_steers_in_a_claude_workspace_use_the_branch_transcript(tmp_path, monkeypatch):
+  agent = _fork_with_steered_transcript(tmp_path, monkeypatch)
+  assert agent.unconsumed_steers(["follow-up"]) == []
+  assert agent.steer_continuation_batches("branch-session", ["follow-up"]) == 1
+
+
+def test_control_reading_the_parent_transcript_replays_a_consumed_branch_steer(tmp_path, monkeypatch):
+  agent = _fork_with_steered_transcript(tmp_path, monkeypatch)
+  monkeypatch.setattr(agent, "_fork_cwd", lambda: "")
+  assert agent.unconsumed_steers(["follow-up"]) == ["follow-up"]
+  assert agent.steer_continuation_batches("branch-session", ["follow-up"]) == 0
 
 
 def test_run_turn_resumes_latest_session_after_done_event():

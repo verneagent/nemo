@@ -944,6 +944,10 @@ class SDKThread:
       return False
 
     async def _steer():
+      # Read on the SDK loop. A terminal callback or Stop may have won the
+      # race while this request was crossing from the host loop.
+      if self._drain_enabled or self._interrupt_holder[0]:
+        return False
       try:
         client = self._client_on_sdk_loop()
         if client is None:

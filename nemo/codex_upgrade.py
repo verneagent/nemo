@@ -1,17 +1,22 @@
-"""Compare Nemo's bundled Codex runtime with the model picker source."""
+"""Check the PATH Codex CLI for the App Server protocol Nemo uses."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import json
 import re
-import shutil
+import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
 from . import cards
+from .codex_app_server import (
+  MIN_CODEX_VERSION, MIN_CODEX_VERSION_TEXT, codex_cli_executable, codex_version,
+)
 
 if TYPE_CHECKING:
   from .channel import Channel
@@ -22,93 +27,77 @@ log = logging.getLogger(__name__)
 INTERVAL = 24 * 60 * 60
 SNOOZE = 7 * INTERVAL
 ACTION_PREFIX = "codex_upgrade:"
-_SIDECAR = Path(__file__).resolve().parent / "codex_sidecar"
+_SCHEMA_METHODS = (
+  "initialize", "account/login/start", "thread/start", "thread/resume",
+  "turn/start", "turn/steer", "turn/interrupt",
+)
 
 
 @dataclass(frozen=True)
 class CodexHealth:
   state: str = "unknown"
-  bundled_version: str = ""
-  path_version: str = ""
-  missing: tuple[str, ...] = ()
+  version: str = ""
+  detail: str = ""
 
   @property
   def key(self) -> str:
-    return f"{self.bundled_version}|{self.path_version}"
+    return f"app-server:{self.version}"
 
   @property
   def badge(self) -> str:
-    return {"drift": "⚠️", "stale": "↻"}.get(self.state, "")
+    return "⚠️" if self.state == "incompatible" else ""
 
   def report(self) -> str:
-    if self.state == "drift":
-      sample = ", ".join(f"`{slug}`" for slug in self.missing[:5])
-      if len(self.missing) > 5:
-        sample += ", …"
-      return (
-        f"⚠️ Codex sidecar `{self.bundled_version}` is missing "
-        f"{len(self.missing)} models listed by PATH Codex `{self.path_version}`: "
-        f"{sample}. Run `/upgrade check` for repair guidance."
-      )
-    if self.state == "stale":
-      return (
-        f"↻ Codex sidecar SDK pin is `{self.path_version}`, installed SDK is "
-        f"`{self.bundled_version}`. Run `/restart` to reload the sidecar dependencies."
-      )
-    if self.state == "covered":
-      return "✅ Codex sidecar covers the PATH Codex model catalog."
-    return "Codex sidecar catalog comparison unavailable."
+    if self.state == "compatible":
+      return f"✅ PATH Codex `{self.version}` supports Nemo's App Server protocol."
+    if self.state == "incompatible":
+      return f"⚠️ PATH Codex `{self.version}` is missing App Server support for {self.detail}. {repair_guidance()}"
+    return f"Codex App Server check unavailable. {self.detail}"
 
 
 def probe() -> CodexHealth:
-  from .agent_factory import query_codex_model_catalog
-  from .codex_agent import CodexCodingAgent
   from .commands import _cli_version
 
-  # Use the same version readers as the install/restart path.
-  expected = CodexCodingAgent._declared_sdk_version()
-  installed = CodexCodingAgent._installed_sdk_version()
-  if expected and installed and expected != installed:
-    return CodexHealth("stale", installed, expected)
-  path_cli = shutil.which("codex")
-  bundled_cli = _SIDECAR / "node_modules" / ".bin" / "codex"
-  if not path_cli or not bundled_cli.is_file():
-    log.debug("Codex catalog comparison requires both PATH and bundled Codex")
-    return CodexHealth()
-  path_models = query_codex_model_catalog(path_cli).visible
-  bundled_models = query_codex_model_catalog(str(bundled_cli)).visible
-  if not path_models or not bundled_models:
-    log.debug("Codex catalog comparison could not read both catalogs")
-    return CodexHealth()
-  bundled_slugs = set(bundled_models)
-  missing = tuple(slug for slug in path_models if slug not in bundled_slugs)
-  if not missing:
-    return CodexHealth("covered")
-  versions = [_cli_version(str(bundled_cli)), _cli_version(path_cli)]
-  if any(not re.fullmatch(r"codex-cli [0-9][0-9A-Za-z.+-]*", v) for v in versions):
-    log.debug("Codex catalog comparison could not read both versions")
-    return CodexHealth()
-  return CodexHealth("drift", versions[0].removeprefix("codex-cli "),
-                     versions[1].removeprefix("codex-cli "), missing)
-
-
-def source_checkout() -> bool:
-  from .lifecycle import is_editable_install
-  from .version import get_version_info
-
-  return is_editable_install() or get_version_info().source == "source checkout"
+  executable = codex_cli_executable()
+  version = _cli_version(executable)
+  parsed = codex_version(version)
+  if parsed is None:
+    return CodexHealth(detail=f"CLI version check returned {version}.")
+  if parsed < MIN_CODEX_VERSION:
+    return CodexHealth("incompatible", version, f"Nemo's minimum CLI version ({MIN_CODEX_VERSION_TEXT})")
+  try:
+    with tempfile.TemporaryDirectory(prefix="nemo-codex-protocol-") as directory:
+      result = subprocess.run(
+        [executable, "app-server", "generate-json-schema", "--experimental", "--out", directory],
+        capture_output=True, text=True, timeout=8,
+      )
+      if result.returncode:
+        log.info("Codex schema generator failed: %s", result.stderr.strip())
+        return CodexHealth("incompatible", version, "the protocol schema probe")
+      root = Path(directory)
+      requests = json.loads((root / "ClientRequest.json").read_text(encoding="utf-8"))
+      methods = {
+        name for variant in requests.get("oneOf", [])
+        for name in variant.get("properties", {}).get("method", {}).get("enum", [])
+      }
+      missing = [method for method in _SCHEMA_METHODS if method not in methods]
+      if missing:
+        return CodexHealth("incompatible", version, ", ".join(missing))
+      steer = json.loads((root / "v2" / "TurnSteerParams.json").read_text(encoding="utf-8"))
+      if "clientUserMessageId" not in steer.get("properties", {}):
+        return CodexHealth("incompatible", version, "Steer message receipts")
+  except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+    log.warning("Codex App Server protocol check failed: %s", exc)
+    return CodexHealth(version=version, detail="The local protocol schema could not be read.")
+  return CodexHealth("compatible", version)
 
 
 def repair_guidance() -> str:
-  if source_checkout():
-    return ("Update both Codex pins in `nemo/codex_sidecar/package.json`, "
-            "run `npm install` in that directory to update the lockfile, "
-            "run Codex tests, then use `/restart`.")
-  return ("If the latest Nemo release contains the newer sidecar, run "
-          "`/upgrade` to install it and restart.")
+  return (f"Update the Codex CLI on the daemon's PATH to {MIN_CODEX_VERSION_TEXT} or later "
+          "with the package manager used to install it, then rerun `/upgrade check`.")
 
 
-_FAILURE_HINT = ("<font color='grey'>Codex may need a newer sidecar. "
+_FAILURE_HINT = ("<font color='grey'>Codex may need a newer CLI. "
                  "Run /upgrade check for details.</font>")
 
 
@@ -149,7 +138,7 @@ class CodexUpgradeMonitor:
         try:
           self.health = await asyncio.to_thread(probe)
         except Exception:
-          log.debug("Codex catalog comparison failed", exc_info=True)
+          log.debug("Codex App Server check failed", exc_info=True)
           self.health = CodexHealth()
         self.checked_at = time.monotonic()
         if force:
@@ -177,13 +166,13 @@ class CodexUpgradeMonitor:
     self, body: str, buttons: list[tuple[str, str, str]] | None = None,
   ) -> JsonObject:
     return cards.build_card(
-      "Codex sidecar needs an upgrade", body=body, color="yellow",
+      "Codex App Server needs an upgrade", body=body, color="yellow",
       buttons=[(label, ACTION_PREFIX + action, kind)
                for label, action, kind in buttons or []], chat_id=self.chat_id,
     )
 
   async def _notify(self, health: CodexHealth) -> float:
-    if health.state != "drift":
+    if health.state != "incompatible":
       self._failure_hint_shown = False
       return INTERVAL
     async with self._lock:
@@ -211,7 +200,7 @@ class CodexUpgradeMonitor:
     """Handle an authorized card action and return any command to queue."""
     async with self._lock:
       health = self.health
-      if health.state != "drift" or not self.is_active():
+      if health.state != "incompatible" or not self.is_active():
         return ""
       saved = self.db.codex_upgrade_notice(self.chat_id, health.key)
       if not saved or not message_id or saved[0] != message_id or saved[1]:
@@ -224,32 +213,8 @@ class CodexUpgradeMonitor:
         await self.channel.update_card(message_id, self._card(
           body + "\n\nReminder snoozed for 7 days."))
       elif action in ("details", "review"):
-        is_source = source_checkout()
-        if action == "review" and not is_source:
-          body += ("\n\nUpgrade Nemo and restart? The upgrade will wait for "
-                   "the current turn and requires closing any active forks.")
-          button = ("Confirm upgrade", "confirm", "danger")
-        else:
-          body += "\n\n" + repair_guidance()
-          button = ("Ask coding agent to prepare upgrade", "prepare", "primary") if is_source else (
-            "Review upgrade", "review", "primary")
         updated = await self.channel.update_card(message_id, self._card(
-          body, [button, ("Remind me in 7 days", "snooze", "default")]))
+          body, [("Remind me in 7 days", "snooze", "default")]))
         if updated and updated != message_id:
           self.db.save_codex_upgrade_notice(self.chat_id, health.key, updated)
-      elif action in ("confirm", "prepare") and (action == "prepare") == source_checkout():
-        if action == "confirm":
-          command = "/upgrade"
-        else:
-          repo = _SIDECAR.parent.parent
-          command = (
-            f"In the Nemo source checkout at {repo}, update the Codex sidecar "
-            f"from {health.bundled_version} to {health.path_version}. "
-            "Update both dependency pins and the lockfile, run the Codex tests, "
-            "and commit the upgrade."
-          )
-        await self.channel.update_card(message_id, self._card(
-          body + "\n\nUpgrade request queued."))
-        self.db.save_codex_upgrade_notice(self.chat_id, health.key, "")
-        return command
     return ""

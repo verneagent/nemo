@@ -621,7 +621,6 @@ def test_version_command_reports_all_agent_runtimes(monkeypatch):
   ), __import__("unittest").mock.patch(
       "nemo.commands._sidecar_dependency_version",
       side_effect=lambda _path, dep: {
-        "@openai/codex-sdk": "0.128.0",
         "@opencode-ai/sdk": "^1.4.7",
       }[dep],
   ):
@@ -636,7 +635,7 @@ def test_version_command_reports_all_agent_runtimes(monkeypatch):
   assert "metadata `0.4.0`" in resp
   assert "SDK-selected CLI `2.1.91` (SDK bundle, `/sdk/_bundled/claude`)" in resp
   assert "SDK `0.1.55`" in resp and "Claude CLI mode: PATH `claude cli 1.2.3`" in resp
-  assert "Codex" in resp and "0.128.0" in resp
+  assert "Codex App Server: PATH CLI" in resp and "codex cli 1.2.3" in resp
   assert "OpenCode" in resp and "^1.4.7" in resp
 
 

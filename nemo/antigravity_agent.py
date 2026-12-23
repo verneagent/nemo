@@ -4,7 +4,7 @@ Antigravity's headless mode is unusually close to what the daemon needs:
 ``agy -p "<prompt>" --output-format stream-json`` emits one NDJSON object per
 line while the turn runs, and ``--conversation <id>`` resumes the previous
 conversation. There is no SDK and no sidecar — the CLI is the runtime, so this
-adapter spawns it per turn exactly like the Codex adapter spawns its sidecar.
+adapter spawns it per turn exactly like the Codex adapter spawns its App Server.
 
 Wire shapes (from the Antigravity CLI reference):
 
@@ -831,7 +831,7 @@ class AntigravityCodingAgent(CodingAgent):
   def _build_env(self) -> dict[str, str]:
     # agy needs the user's HOME (cached credentials live under ~/.gemini),
     # locale, proxies and Google auth env, so inherit the daemon environment
-    # instead of whitelisting like the Codex sidecar.
+    # instead of whitelisting like the Codex adapter.
     env = dict(os.environ)
     env.setdefault("HOME", os.path.expanduser("~"))
     path = env.get("PATH", "/usr/bin:/bin")

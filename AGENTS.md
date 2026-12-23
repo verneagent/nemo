@@ -30,7 +30,7 @@ Read the linked section before changing its behavior. Paths are relative to the 
 | --- | --- |
 | Pickers, model defaults, effort, steering or compaction | [Model, effort and turn lifecycle](docs/engineering-reference.md#model-effort-and-turn-lifecycle) |
 | Claude stream, idle drainer or client setup | [Claude SDK and runtime](docs/engineering-reference.md#claude-sdk-and-runtime) |
-| Codex subprocess or SDK runner | [Codex sidecar](docs/engineering-reference.md#codex-sidecar) |
+| Codex App Server transport, sessions or steering | [Codex App Server](docs/engineering-reference.md#codex-app-server) |
 | Forks, consults, routing or Git decisions | [Forks and consults](docs/engineering-reference.md#forks-and-consults) |
 | Turn cards, clock, streaming, retries or rollover | [CardKit transport and turn cards](docs/engineering-reference.md#cardkit-transport-and-turn-cards) |
 | Rich blocks, quotes, forwards or button callbacks | [Lark rendering and message contracts](docs/engineering-reference.md#lark-rendering-and-message-contracts) |

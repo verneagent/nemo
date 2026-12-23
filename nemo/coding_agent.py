@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Awaitable, Callable
+from typing import Awaitable, Callable, Literal
 
 from .turn import TurnEvent
 from .types import JsonObject
@@ -83,6 +83,23 @@ class ForkWorkspaceSpec:
   # OS sandbox + edit guard, project read-only enforced by the OS. `fork.py`
   # is the single place that decides (see `ForkManager.open`).
   full_access: bool = False
+
+
+@dataclass
+class SteerReceipt:
+  """Receipt for one follow-up, populated by backends with message IDs."""
+
+  client_id: str = ""
+  accepted: bool = True
+  disposition: Literal["pending", "consumed", "unconsumed", "unknown"] = "pending"
+  notice: str = ""
+
+
+def unknown_steer_message(client_id: str) -> str:
+  return (
+    "⚠️ Codex could not confirm whether the active turn received your follow-up. "
+    f"Delivery ID: `{client_id}`."
+  )
 
 
 class CodingAgent(ABC):
@@ -229,8 +246,7 @@ class CodingAgent(ABC):
     Steering delivers a follow-up message into the in-flight turn so the
     model adapts course without losing work and without restarting the
     turn (mirrors typing into Claude Code while it works). Adapters that
-    cannot inject mid-turn (Codex / OpenCode spawn a fresh process per
-    turn and read the prompt once) inherit ``False`` and the host falls
+    cannot inject mid-turn inherit ``False`` and the host falls
     back to queuing the message until the turn finishes.
     """
     return False
@@ -245,6 +261,26 @@ class CodingAgent(ABC):
     """
     del text
     return False
+
+  async def submit_steer(self, text: str, message_id: str) -> SteerReceipt | None:
+    """Submit one follow-up and return its receipt, or None on refusal."""
+    del message_id
+    return SteerReceipt() if await self.steer(text) else None
+
+  def settle_steers(self, steers: list[tuple[str, SteerReceipt]]) -> None:
+    """Resolve SDK receipts against the transcript after the turn drains."""
+    legacy = [text for text, receipt in steers if not receipt.client_id]
+    if not legacy:
+      return
+    dropped = self.unconsumed_steers(legacy)
+    for text, receipt in steers:
+      if receipt.client_id:
+        continue
+      if text in dropped:
+        dropped.remove(text)
+        receipt.disposition = "unconsumed"
+      else:
+        receipt.disposition = "consumed"
 
   def unconsumed_steers(self, texts: list[str]) -> list[str]:
     """Given ``texts`` steered into the turn that just finished, return the

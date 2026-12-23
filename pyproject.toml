@@ -41,10 +41,6 @@ include = ["nemo*"]
 [tool.setuptools.package-data]
 nemo = [
   "assets/*.png",
-  "codex_sidecar/package.json",
-  "codex_sidecar/package-lock.json",
-  "codex_sidecar/run_turn.mjs",
-  "codex_sidecar/resume.mjs",
   "opencode_sidecar/package.json",
   "opencode_sidecar/events.mjs",
   "opencode_sidecar/list_models.mjs",

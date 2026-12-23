@@ -488,20 +488,20 @@ def test_codex_supports_fork():
   assert a.full_access_refusal() == ""
 
 
-def test_codex_fork_command_uses_read_only_sandbox():
-  """A read-only fork passes --sandbox read-only; a normal codex turn does
-  not (it stays full-access). cwd is the project — Codex resume is keyed by
-  rollout id, and read-only blocks writes regardless of cwd."""
+def test_codex_consult_thread_uses_read_only_sandbox(monkeypatch):
+  from nemo import codex_agent
   from nemo.codex_agent import CodexCodingAgent
-  fork = CodexCodingAgent({}, "", None, None, read_only=True)
-  fork._project_dir, fork._model, fork._session_id = "/Users/me/proj", "gpt-5.5", "fork_abc"
-  cmd = fork._build_command()
-  assert "--sandbox" in cmd and cmd[cmd.index("--sandbox") + 1] == "read-only"
-  assert cmd[cmd.index("--cwd") + 1] == "/Users/me/proj"
+
+  monkeypatch.setattr(codex_agent.shutil, "which", lambda _: "/path/codex")
+  consult = CodexCodingAgent({}, "", None, None, read_only=True)
+  consult._project_dir = "/Users/me/proj"
+  params = consult._thread_params()
+  assert params["sandbox"] == "read-only"
+  assert params["cwd"] == "/Users/me/proj"
 
   normal = CodexCodingAgent({}, "", None, None)
-  normal._project_dir, normal._model = "/p", "gpt-5.5"
-  assert "--sandbox" not in normal._build_command()
+  normal._project_dir = "/p"
+  assert normal._thread_params()["sandbox"] == "danger-full-access"
 
 
 def test_codex_fork_prompt_prepends_directive_once():

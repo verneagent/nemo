@@ -1,42 +1,55 @@
 import asyncio
+import json
+from pathlib import Path
+from subprocess import CompletedProcess
 from unittest.mock import AsyncMock, Mock
 
 from nemo import codex_upgrade
-from nemo.agent_factory import ModelCatalog
-from nemo.codex_agent import CodexCodingAgent
 from nemo.db import Database
 
 
-def test_catalog_drift_requires_two_readable_catalogs(monkeypatch, tmp_path):
-  cli = tmp_path / "node_modules" / ".bin" / "codex"
-  cli.parent.mkdir(parents=True)
-  cli.touch()
-  monkeypatch.setattr(codex_upgrade, "_SIDECAR", tmp_path)
-  monkeypatch.setattr(codex_upgrade.shutil, "which", lambda _: "/path/codex")
-  monkeypatch.setattr(CodexCodingAgent, "_declared_sdk_version", lambda: "0.100")
-  monkeypatch.setattr(CodexCodingAgent, "_installed_sdk_version", lambda: "0.100")
-  catalogs = {str(cli): ("old",), "/path/codex": ("old", "new")}
-  monkeypatch.setattr("nemo.agent_factory.query_codex_model_catalog",
-                      lambda exe: ModelCatalog(visible=catalogs[exe]))
-  monkeypatch.setattr("nemo.commands._cli_version",
-                      lambda exe: "codex-cli 0.100" if exe == str(cli) else "codex-cli 0.101")
+def test_local_protocol_probe_uses_path_cli_and_checks_receipts(monkeypatch):
+  missing_receipt = False
+
+  def generate(args, **kwargs):
+    assert args[:4] == ["/path/codex", "app-server", "generate-json-schema", "--experimental"]
+    root = Path(args[-1])
+    (root / "v2").mkdir()
+    (root / "ClientRequest.json").write_text(json.dumps({"oneOf": [
+      {"properties": {"method": {"enum": [method]}}}
+      for method in codex_upgrade._SCHEMA_METHODS
+    ]}))
+    (root / "v2" / "TurnSteerParams.json").write_text(json.dumps({
+      "properties": {} if missing_receipt else {"clientUserMessageId": {}},
+    }))
+    return CompletedProcess(args, 0)
+
+  monkeypatch.setattr(codex_upgrade, "codex_cli_executable", lambda: "/path/codex")
+  monkeypatch.setattr("nemo.commands._cli_version", lambda exe: "codex-cli 0.180.0")
+  monkeypatch.setattr(codex_upgrade.subprocess, "run", generate)
+  assert codex_upgrade.probe().state == "compatible"
+  missing_receipt = True
   assert codex_upgrade.probe() == codex_upgrade.CodexHealth(
-    "drift", "0.100", "0.101", ("new",))
-  catalogs[str(cli)] = ("old", "new")
-  assert codex_upgrade.probe().state == "covered"
-  catalogs[str(cli)] = ()
-  assert codex_upgrade.probe().state == "unknown"
-  monkeypatch.setattr(CodexCodingAgent, "_installed_sdk_version", lambda: "0.99")
-  assert codex_upgrade.probe().badge == "↻"
+    "incompatible", "codex-cli 0.180.0", "Steer message receipts")
 
 
-def test_reminder_survives_restart_and_snoozes_per_version_pair(monkeypatch, tmp_path):
+def test_upgrade_check_and_runtime_use_the_same_minimum_codex_version(monkeypatch):
+  monkeypatch.setattr("nemo.commands._cli_version", lambda _: "codex-cli 0.179.0")
+  generate = Mock()
+  monkeypatch.setattr(codex_upgrade.subprocess, "run", generate)
+  result = codex_upgrade.probe()
+  assert result.state == "incompatible"
+  assert "0.180.0" in result.detail
+  generate.assert_not_called()
+
+
+def test_reminder_survives_restart_and_snoozes_per_path_version(monkeypatch, tmp_path):
   monkeypatch.setattr("nemo.db.DB_BASE", str(tmp_path))
   monkeypatch.setattr(codex_upgrade.time, "time", Mock(return_value=1000.0))
   db = Database(str(tmp_path))
   channel = Mock(send_card=AsyncMock(side_effect=["om_first", "om_second"]),
                  update_card=AsyncMock())
-  health = codex_upgrade.CodexHealth("drift", "0.100", "0.101", ("new",))
+  health = codex_upgrade.CodexHealth("incompatible", "codex-cli 0.179.0", "turn/steer")
 
   async def scenario():
     reminder = codex_upgrade.CodexUpgradeMonitor(channel, db, "oc_chat", lambda: True)
@@ -72,7 +85,7 @@ def test_rendered_failure_and_proactive_card_share_deduplication(monkeypatch, tm
   db = Database(str(tmp_path))
   channel = Mock(send_card=AsyncMock())
   monitor = codex_upgrade.CodexUpgradeMonitor(channel, db, "oc_chat", lambda: True)
-  health = codex_upgrade.CodexHealth("drift", "0.100", "0.101", ("new",))
+  health = codex_upgrade.CodexHealth("incompatible", "codex-cli 0.179.0", "turn/steer")
   error = RuntimeError(codex_upgrade.failure_hint("Requires a newer version of Codex."))
 
   try:
@@ -84,20 +97,19 @@ def test_rendered_failure_and_proactive_card_share_deduplication(monkeypatch, tm
     db.close()
 
 
-def test_upgrade_confirmation_queues_the_existing_command_once(monkeypatch, tmp_path):
+def test_cli_upgrade_card_only_displays_local_cli_guidance(monkeypatch, tmp_path):
   monkeypatch.setattr("nemo.db.DB_BASE", str(tmp_path))
-  monkeypatch.setattr(codex_upgrade, "source_checkout", lambda: False)
   db = Database(str(tmp_path))
   channel = Mock(send_card=AsyncMock(return_value="om_notice"),
                  update_card=AsyncMock(return_value="om_notice"))
   monitor = codex_upgrade.CodexUpgradeMonitor(channel, db, "oc_chat", lambda: True)
-  monitor.health = codex_upgrade.CodexHealth("drift", "0.100", "0.101", ("new",))
+  monitor.health = codex_upgrade.CodexHealth("incompatible", "codex-cli 0.179.0", "turn/steer")
 
   async def scenario():
     await monitor._notify(monitor.health)
     assert await monitor.action("review", "om_notice") == ""
     assert await monitor.action("confirm", "other_card") == ""
-    assert await monitor.action("confirm", "om_notice") == "/upgrade"
+    assert await monitor.action("confirm", "om_notice") == ""
     assert await monitor.action("confirm", "om_notice") == ""
 
   try:

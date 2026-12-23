@@ -1,6 +1,6 @@
 # Captain Nemo
 
-Lark-connected coding agent daemon. Runs either the Claude Agent SDK (default) or the OpenAI Codex SDK as the underlying coding agent.
+Lark-connected coding agent daemon. Runs either the Claude Agent SDK (default) or the local Codex App Server as the underlying coding agent.
 
 ## Install
 
@@ -69,7 +69,7 @@ nemo -v
 | Agent | Default model | Runtime | Extra requirements |
 |---|---|---|---|
 | `claude` (default) | Claude Code settings | In-process Claude Agent SDK | `ANTHROPIC_API_KEY` or logged-in Claude credentials |
-| `codex` | Codex settings | Node sidecar (`codex_sidecar/run_turn.mjs`) around `@openai/codex-sdk` | `node`, the `codex` CLI on `PATH`, and `OPENAI_API_KEY` (or `CODEX_API_KEY`). Install sidecar deps with `npm --prefix codex_sidecar install`. |
+| `codex` | Codex settings | Local App Server over stdio | Codex CLI 0.180.0 or later on `PATH` and a Codex login or API key. |
 
 Select a runtime with `--agent` or `/agent`. All agents follow their own CLI or project configuration by default. Set `--model` to choose a model explicitly, or use `/model` to open the model picker and submit a choice. Select `default` to return to the agent's default.
 
@@ -111,3 +111,5 @@ Nemo stores persistent group config (guests, autoapprove, norms) in a pinned car
 ## License
 
 MIT
+
+Codex resumes its saved thread across turns. Follow-ups can steer Codex and Claude Agent SDK turns after their first tool call, including in writable `/fork` branches. Follow-ups in `/consult` queue as new turns. Use `/esc <text>` to stop the active turn and queue a new message in the same conversation. Run `/upgrade check` to check the Codex executable on the daemon's PATH.

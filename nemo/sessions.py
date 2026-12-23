@@ -727,7 +727,7 @@ def write_cached_digest(info: SessionInfo, digest: str) -> None:
 def _session_is_active(path: str) -> bool:
   """True if a live process currently holds the transcript open.
 
-  The running Claude CLI / Codex SDK keeps its session JSONL open for
+  The running Claude CLI / Codex App Server keeps its session JSONL open for
   append while a daemon is alive, so an open file handle is ground truth
   that *some* daemon is using this session right now — far more reliable
   than ``~/.nemo/pids`` (which goes stale on crash/kill and is subject to

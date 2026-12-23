@@ -21,7 +21,8 @@ from .channel import Channel
 from .claude_agent import ClaudeCodingAgent
 from .claude_cli_agent import ClaudeCliCodingAgent
 from .coding_agent import CodingAgent, EffortOptions, EndpointConfig
-from .codex_agent import CodexCodingAgent, codex_cli_executable
+from .codex_agent import CodexCodingAgent
+from .codex_app_server import codex_cli_executable
 from .db import Database
 from .opencode_agent import OpenCodeCodingAgent
 
