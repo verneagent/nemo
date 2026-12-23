@@ -10,6 +10,7 @@ from unittest import mock
 
 import pytest
 
+from nemo import codex_agent
 from nemo.agent_factory import (
   build_coding_agent,
   default_model_for_agent,
@@ -488,6 +489,58 @@ def _codex_runtime_patches():
     mock.patch("nemo.codex_agent._SIDE_CAR_PACKAGE", Path("/tmp/package.json")),
     mock.patch.object(Path, "is_file", return_value=True),
   )
+
+
+_MULTI_AGENT_WARNING = (
+  "`[features].multi_agent` is deprecated. It still controls the V1 fallback."
+)
+
+
+async def _run_codex_with_multi_agent_warning():
+  warning = {"type": "error", "severity": "warning", "message": _MULTI_AGENT_WARNING}
+  items = [
+    {**warning, "id": "item_0"},
+    {**warning, "id": "item_1"},
+    {"type": "reasoning", "text": "Inspect repo"},
+    {**warning, "message": "Another Codex warning"},
+    {"type": "error", "message": f"{_MULTI_AGENT_WARNING} Configuration failed."},
+    {"type": "agent_message", "text": "Done"},
+  ]
+  lines = [json.dumps({"type": "item.completed", "item": item}).encode() + b"\n"
+           for item in items]
+  lines.append(b'{"type":"turn.completed","usage":{}}\n')
+  agent = CodexCodingAgent({}, "oc_1", _DummyDB(), _DummyChannel())
+  await agent.start("/tmp/project", "gpt-5-codex")
+
+  events = []
+  w, s, p, f = _codex_runtime_patches()
+  with w, s, p, f, mock.patch("asyncio.create_subprocess_exec", return_value=_FakeProc(lines)):
+    await agent.run_turn("hi", events.append)
+  return events
+
+
+def test_codex_multi_agent_deprecation_is_logged_without_thinking_steps(caplog):
+  events = asyncio.run(_run_codex_with_multi_agent_warning())
+
+  progress = [event for event in events if isinstance(event, ProgressEvent)]
+  assert [event.summary for event in progress] == [
+    "Inspect repo", "Another Codex warning", f"{_MULTI_AGENT_WARNING} Configuration failed.",
+  ]
+  assert progress[0].first is True
+  assert isinstance(events[-2], AnswerEvent)
+  assert isinstance(events[-1], DoneEvent)
+  assert _MULTI_AGENT_WARNING in caplog.text
+
+
+def test_control_without_the_filter_codex_deprecation_becomes_two_tool_steps():
+  with mock.patch.object(codex_agent, "_CODEX_MULTI_AGENT_DEPRECATION", "Unrelated prefix"):
+    events = asyncio.run(_run_codex_with_multi_agent_warning())
+
+  progress = [event for event in events if isinstance(event, ProgressEvent)]
+  assert [(event.kind, event.summary) for event in progress[:2]] == [
+    ("tool", _MULTI_AGENT_WARNING), ("tool", _MULTI_AGENT_WARNING),
+  ]
+  assert progress[2].first is False
 
 
 def test_codex_usage_is_per_turn_not_cumulative():

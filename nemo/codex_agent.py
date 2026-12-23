@@ -48,6 +48,7 @@ _CODEX_EFFORT_LEVELS = frozenset({
 _CODEX_SESSIONS = Path(os.path.expanduser("~/.codex/sessions"))
 _CODEX_CONTEXT_WARNING_TOKENS = 180_000
 _CODEX_STDERR_TAIL_LINES = 20
+_CODEX_MULTI_AGENT_DEPRECATION = "`[features].multi_agent` is deprecated."
 _CODEX_BACKEND_RETRY_ATTEMPTS = 3
 _CODEX_BACKEND_RETRY_DELAYS = (2.0, 5.0)
 _CODEX_COMPACT_FAILURE_MARKERS = (
@@ -510,6 +511,12 @@ class CodexCodingAgent(CodingAgent):
 
         item = self._coerce_json_object(event.get("item"))
         item_type = str(item.get("type", ""))
+        if item_type == "error" and item.get("severity") == "warning":
+          message = str(item.get("message") or "")
+          if message.startswith(_CODEX_MULTI_AGENT_DEPRECATION):
+            # Codex can emit this startup warning twice before any turn output.
+            log.warning("Codex configuration: %s", message)
+            continue
         if item_type == "agent_message":
           text = str(item.get("text", "") or "")
           if text:
