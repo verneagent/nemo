@@ -4379,7 +4379,12 @@ def test_codex_agent_rejects_claude_model_switch(tmp_path):
   body = call.args[2]
   assert "Unknown model" in body
   assert "codex" in body
-  assert "gpt-5.5" in body  # available list shown
+  # The available list comes from the live `codex debug models` catalog, so
+  # key on whatever slug that CLI reports (the model roster changes).
+  from nemo.agent_factory import query_codex_model_catalog
+  catalog = query_codex_model_catalog()
+  assert "Available:" in body
+  assert any(slug in body for slug in catalog.visible)
 
 
 # ---------------------------------------------------------------------------
