@@ -888,6 +888,43 @@ def test_send_text_routes_to_reply_in_topic():
   mock_send.assert_not_called()
 
 
+@pytest.mark.parametrize("anchor, source, expected", [
+  ("om_fork", "om_user", "om_fork"), ("", "om_user", "om_user"),
+])
+def test_marked_code_posts_to_the_turns_thread(anchor, source, expected):
+  ch = _build_topic_channel()
+  ch._reply_anchor = "om_latest_unrelated_message"
+  original = ["Explanation\n\n```diff post\n-old\n+new\n```", "Second answer"]
+  with mock.patch("nemo.lark_channel.lark_auth.get_token", return_value="t"), \
+       mock.patch.object(lark_api, "reply_post") as reply, \
+       mock.patch.object(lark_api, "send_post") as send:
+    rendered = asyncio.run(ch.deliver_reply_posts(
+      ch.chat_id, original, thread_anchor=anchor, source_message_id=source))
+  reply.assert_called_once_with("t", expected, "```diff\n-old\n+new\n```")
+  send.assert_not_called()
+  assert rendered == ["Explanation\n\n_Code sent in a separate message._", "Second answer"]
+
+
+def test_ordinary_and_quoted_code_stay_in_the_card():
+  ch = _build_topic_channel()
+  original = ["```diff\n-old\n+new\n```\n\n````md\n```diff post\nexample\n```\n````"]
+  with mock.patch.object(lark_api, "send_post") as send, \
+       mock.patch.object(lark_api, "reply_post") as reply:
+    assert asyncio.run(ch.deliver_reply_posts(ch.chat_id, original)) == original
+  send.assert_not_called()
+  reply.assert_not_called()
+
+
+def test_post_fence_stays_open_across_markdown_fences_in_diff_context():
+  ch = _build_topic_channel()
+  original = ["```diff post\n ```python\n-print(1)\n+print(2)\n ```\n```"]
+  with mock.patch("nemo.lark_channel.lark_auth.get_token", return_value="t"), \
+       mock.patch.object(lark_api, "reply_post") as reply:
+    asyncio.run(ch.deliver_reply_posts(ch.chat_id, original, source_message_id="om_user"))
+  reply.assert_called_once_with(
+    "t", "om_user", "````diff\n ```python\n-print(1)\n+print(2)\n ```\n````")
+
+
 def test_send_card_plain_in_topic_without_anchor():
   """Before any user message arrives (e.g. startup card), send_card
   must not try to reply — it falls back to the plain send endpoint so

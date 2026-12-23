@@ -135,6 +135,8 @@ class IncomingMessage:
 class Channel(ABC):
   """Abstract channel for user I/O."""
 
+  reply_format_hint: str = ""
+
   # Per-turn turn-card state. The agent assigns a fresh TurnCardCtx at
   # the start of each turn; tool handlers (AskUserQuestion) read it to
   # request a card redraw. Annotated only — concrete subclasses are
@@ -282,6 +284,13 @@ class Channel(ABC):
   async def send_text(self, chat_id: str, text: str) -> str:
     """Send a plain text message. Returns message_id."""
     ...
+
+  async def deliver_reply_posts(
+    self, chat_id: str, parts: list[str], *, thread_anchor: str = "",
+    source_message_id: str = "",
+  ) -> list[str]:
+    """Deliver any separately marked content and return the reply to render."""
+    return parts
 
   @abstractmethod
   async def download_image(

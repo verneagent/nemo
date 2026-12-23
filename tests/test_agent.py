@@ -106,6 +106,9 @@ class _FakeDB:
 
 
 class _FakeChannel:
+  reply_format_hint = ""
+  deliver_reply_posts = Channel.deliver_reply_posts
+
   def __init__(self, _chat_id):
     self.token = "tok"
     self._count = 0
@@ -8059,12 +8062,12 @@ class _TransportTurnChannel(_QueuedChannel):
     return ref
 
 
-def _run_transport_turn(tmp_path, channel):
+def _run_transport_turn(tmp_path, channel, answer="Final answer"):
   class _Agent(_FakeAgent):
     async def run_turn(self, _prompt, on_event):
       def _emit():
         on_event(ProgressEvent(kind="tool", summary="Read: a.py", first=True))
-        on_event(AnswerEvent("Final answer"))
+        on_event(AnswerEvent(answer))
         on_event(DoneEvent(cost=0.0, usage={"input_tokens": 1}))
 
       await asyncio.to_thread(_emit)
@@ -8112,6 +8115,33 @@ def test_entity_turn_sends_one_card_and_forces_the_done_update(tmp_path):
   done = [force for _r, card, force in channel.turn_updates
           if cards.is_done_card(card)]
   assert done and all(done)
+
+
+def test_marked_diff_is_posted_after_the_working_card_and_before_done(tmp_path):
+  from nemo.lark_channel import LarkChannel
+
+  class _PostChannel(_TransportTurnChannel):
+    _chat_mode = "group"
+    deliver_reply_posts = LarkChannel.deliver_reply_posts
+
+    def _retry_on_auth_error(self, fn, *args):
+      assert self.sent_turn_cards
+      self.events.append("post")
+      return fn(self.token, *args)
+
+  answer = "Explanation\n\n```diff post\n-old\n+new\n```"
+  with mock.patch("nemo.lark_channel.lark_api.send_post") as post:
+    channel = _run_transport_turn(tmp_path, _PostChannel(), answer)
+  post.assert_called_once_with("tok", "oc_test", "```diff\n-old\n+new\n```")
+  assert len(channel.sent_turn_cards) == 1
+  assert channel.events.index("post") < channel.events.index("done")
+  done = str(_final_card(channel))
+  assert "Explanation" in done and "-old" not in done
+
+  with mock.patch("nemo.lark_channel.lark_api.send_post", side_effect=RuntimeError("rejected")):
+    channel = _run_transport_turn(tmp_path, _PostChannel(), answer)
+  done = str(_final_card(channel))
+  assert "Explanation" in done and "-old" in done and "```diff post" not in done
 
 
 def test_the_done_card_is_the_canonical_render_not_the_entity_shape(tmp_path):
