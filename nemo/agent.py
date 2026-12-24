@@ -1221,16 +1221,13 @@ def _build_working_card(
   """Build the working-phase card (the CardKit entity card).
 
   A thin wrapper over ``cards.build_working_card`` so a /fork branch and the
-  main turn name the same builder. ``channel``/``chat_id``/``elapsed`` are
-  accepted for the call sites' convenience — there is no transport choice
-  left to make, and the entity card renders its ⏱ on the answer line (the
-  elapsed clock writes it), not in a header. ``elapsed`` is unused here.
-  ``chat_id`` is NOT: it is baked into the Stop / AskUserQuestion buttons'
+  main turn name the same builder. ``chat_id`` is baked into the Stop /
+  AskUserQuestion buttons'
   ``value.chat_id``, and dropping it left every main-turn button routing on
   a fallback the relay only sometimes provides.
   """
-  del channel, elapsed
-  return cards.build_working_card(chat_id=chat_id, **kwargs)
+  del channel
+  return cards.build_working_card(chat_id=chat_id, elapsed=elapsed, **kwargs)
 
 
 def _update_done_card_with_fallback(
@@ -1241,6 +1238,7 @@ def _update_done_card_with_fallback(
   final_text: str,
   thinking,
   elapsed: int,
+  has_tool_calls: bool | None = None,
   body_segments: list[str] | None = None,
   usage,
   session_id: str,
@@ -1274,7 +1272,8 @@ def _update_done_card_with_fallback(
   def _build(body: str, segments: list[str] | None = None) -> JsonObject:
     return cards.build_turn_card(
       "done", body=body, body_segments=segments, steps=thinking,
-      elapsed=elapsed, usage=usage, session_id=session_id,
+      elapsed=elapsed, has_tool_calls=has_tool_calls,
+      usage=usage, session_id=session_id,
       compact_notice=compact_notice,
       answered_questions=answered_questions,
     )
@@ -4208,7 +4207,7 @@ async def main_loop(
       # or padded: no deltas → no reveal, and the answer lands whole with
       # Done (exactly as it arrived).
       _turn_live = turn_cards.LiveAnswer()
-      # What the ⏱ answer line shows RIGHT NOW: the answer text as it
+      # What the preview shows right now: the answer text as it
       # streams, or — while the model is still reasoning — a grey tail of the
       # newest thinking block (cards.thinking_preview). The answer stream, the
       # thinking events and the elapsed clock all write through this one
@@ -4220,6 +4219,7 @@ async def main_loop(
       # line is what it is DOING.
       _turn_preview = ""
       _turn_start = time.time()
+      _turn_saw_tool = False
       _turn_current_tool = ""
       # The tool shown in the status banner RIGHT NOW ("" once the turn moves
       # on to thinking/answering). Distinct from ``_turn_current_tool`` (the
@@ -4323,6 +4323,8 @@ async def main_loop(
           channel,
           chat_id,
           steps=_turn_steps[_turn_active_start:],
+          elapsed=int(time.time() - _turn_start),
+          has_tool_calls=_turn_saw_tool,
           answered_questions=list(channel.turn_ctx.answered_questions),
           pending_question=channel.turn_ctx.pending_question,
         )
@@ -4386,6 +4388,7 @@ async def main_loop(
           chat_id,
           steps=active_steps,
           elapsed=elapsed,
+          has_tool_calls=_turn_saw_tool,
           status_notice=_turn_status_notice,
           rate_limit_notice=_turn_rate_limit_notice,
           compact_notice=_turn_compact_notice,
@@ -4425,6 +4428,7 @@ async def main_loop(
               chat_id,
               steps=_turn_steps[_turn_active_start:],
               elapsed=elapsed,
+              has_tool_calls=_turn_saw_tool,
               status_notice=_turn_status_notice,
               rate_limit_notice=_turn_rate_limit_notice,
               compact_notice=_turn_compact_notice,
@@ -4462,12 +4466,7 @@ async def main_loop(
         except Exception as e:
           log.debug("Failed to update working card: %s", e)
 
-      # The elapsed clock: repaint the ⏱ line on a fixed cadence instead of
-      # only when the turn emits an event, so a silent stretch does not freeze
-      # the number and make the next event LEAP it forward (which reads as
-      # "the timer runs fast" — every value was a true second count). Only the
-      # entity transport has a status element to repaint, and the tick is a
-      # single element patch — never a plan or a whole PUT.
+      # The clock updates the timeline title even while the model is silent.
       async def _elapsed_tick() -> bool:
         ref = _turn_card_ref
         if ref is None:
@@ -4478,10 +4477,9 @@ async def main_loop(
         # cancels the task.
         return await channel.tick_entity_clock(
           ref,
-          cards.entity_answer_content(
-            _turn_preview,
-            elapsed=int(time.time() - _turn_start),
-          ),
+          cards.turn_duration_title(
+            int(time.time() - _turn_start), has_tool_calls=_turn_saw_tool),
+          preview=_turn_preview,
         )
 
       # Wire the askq handler's redraw signal to _update_working. The
@@ -4549,7 +4547,7 @@ async def main_loop(
             _turn_status_notice = ""
             _ensure_card()
           if event.kind in ("thinking", "reasoning"):
-            # The ⏱ line follows the newest ACTIVITY text. A reasoning block
+            # The preview follows the newest activity text. A reasoning block
             # produces no answer deltas, so without this the preview sat on
             # an old narration (or stayed blank) while the Thinking panel
             # kept growing — the card looked frozen although the model was
@@ -4738,6 +4736,7 @@ async def main_loop(
               body_segments=body_segments,
               thinking=thinking,
               elapsed=elapsed,
+              has_tool_calls=_turn_saw_tool,
               usage=event.usage,
               session_id=_sdk_session_id,
               compact_notice=_turn_compact_notice,
@@ -4860,7 +4859,6 @@ async def main_loop(
       # _pending_msgs and run as their own next turn. This mirrors the
       # boundary-deferred steering used by Cursor / Claude Code.
       _deferred_steers: list[tuple[IncomingMessage, str]] = []
-      _turn_saw_tool = False
       _pending_ack_msg_id: str = ""
       _pending_ack_reaction_id: str = ""
 

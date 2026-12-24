@@ -679,7 +679,7 @@ class _ForkRenderer:
 
   A fork is a turn like any other, so it renders through the SAME builder as
   the main turn: ``cards.build_working_card`` — the entity card (no header,
-  ⏱ on the answer line, live answer streaming, per-second clock). Card I/O
+  live answer streaming, per-second clock in the timeline title). Card I/O
   goes through the turn-card API (``send_turn_card_in_thread`` /
   ``update_turn_card`` / ``live_turn_answer`` / ``tick_entity_clock``),
   which owns the per-message write lock and the degradation policy. There is
@@ -706,6 +706,7 @@ class _ForkRenderer:
     # same point the main turn drops its ack (`_ensure_card` → `_clear_ack`).
     self._clear_ack = clear_ack
     self._steps: list[cards.ThinkingStep] = []
+    self.has_tool_calls = False
     self.steer_answers: list[str] = []
     # The EFFECTIVE handle to the working card: an entity card carries a
     # card_id, and the channel may replace it (degradation) — so this, not
@@ -723,7 +724,7 @@ class _ForkRenderer:
     # to thinking/answering). Same split as the main turn: the stop card
     # keeps the last tool, the live status line must not.
     self._status_tool = ""
-    # What the ⏱ line shows right now: the streaming answer, or the grey
+    # What the preview shows right now: the streaming answer, or the grey
     # tail of the newest thinking block while the model reasons.
     self._preview = ""
     # The live-reveal buffer + coalescing watermark, shared with the main
@@ -764,6 +765,8 @@ class _ForkRenderer:
     if phase == "working":
       return cards.build_working_card(
         steps=steps,
+        elapsed=self._elapsed(),
+        has_tool_calls=self.has_tool_calls,
         current_tool=self._status_tool,
         chat_id=self._sess.chat_id,
         stop_action=f"fork_stop:{self._sess.thread_id}")
@@ -867,7 +870,7 @@ class _ForkRenderer:
     self._adopt(self._card_ref, sent)
 
   def _stream_preview(self) -> None:
-    """Push the current ⏱ line onto the entity card (legacy: no-op)."""
+    """Push the current preview onto the entity card."""
     ref = self._card_ref
     if ref is None:
       return
@@ -878,20 +881,20 @@ class _ForkRenderer:
       log.debug("fork: live answer update failed: %s", e)
 
   async def _elapsed_tick(self) -> bool:
-    """One clock tick: patch only the answer element. False ends the clock."""
+    """Update the duration title and catch up the preview."""
     ref = self._card_ref
     if ref is None:
       return True  # the first progress event has not created the card yet
     return await self._ch.tick_entity_clock(
       ref,
-      cards.entity_answer_content(
-        self._preview, elapsed=self._elapsed()))
+      cards.turn_duration_title(self._elapsed(), has_tool_calls=self.has_tool_calls),
+      preview=self._preview)
 
   def start_clock(self) -> "asyncio.Task[None]":
-    """Arm the ⏱ ticker for this turn.
+    """Arm the elapsed ticker for this turn.
 
     Returns the task so the caller can stop it when the turn ends. The
-    clock patches only the answer element, so it is safe on every card.
+    clock only patches addressable working elements.
     """
     self._clock = turn_cards.ElapsedClock()
     return asyncio.create_task(turn_cards.run_elapsed_clock(
@@ -938,6 +941,7 @@ class _ForkRenderer:
     if isinstance(ev, ProgressEvent):
       self._steps.append(cards.ThinkingStep(ev.kind, ev.summary))
       if ev.kind == "tool":
+        self.has_tool_calls = True
         self._current_tool = ev.summary
         self._status_tool = ev.summary
       else:
@@ -945,7 +949,7 @@ class _ForkRenderer:
       if ev.first:
         self._ensure_card()
       if ev.kind in ("thinking", "reasoning"):
-        # The ⏱ line follows the newest ACTIVITY text (same rule as the main
+        # The preview follows the newest activity text (same rule as the main
         # turn): a reasoning block produces no answer deltas, so without
         # this the line froze on an old narration while Thinking kept
         # growing. The next answer delta overwrites it.
@@ -972,6 +976,7 @@ class _ForkRenderer:
       self._update_working()
     elif isinstance(ev, DoneEvent):
       self._finish_clock()
+      elapsed = self._elapsed()
       # Keep EVERY step in the Thinking panel — including answer steps — the
       # way the main turn does. Filtering answer steps out here made a
       # narration block (text before a tool call) vanish: it was neither the
@@ -996,7 +1001,8 @@ class _ForkRenderer:
         final = "\n\n".join(rendered)
         card = cards.build_turn_card(
           "done", body=final, body_segments=rendered if segments else None,
-          steps=thinking, elapsed=self._elapsed(), usage=ev.usage, session_id=ev.session_id)
+          steps=thinking, elapsed=elapsed, has_tool_calls=self.has_tool_calls,
+          usage=ev.usage, session_id=ev.session_id)
       try:
         ref = self._card_ref
         if ref is not None:
@@ -1841,7 +1847,7 @@ class ForkManager:
       renderer = _ForkRenderer(
         self._ch, sess, self._loop, clear_ack=_clear_ack)
       sess.renderer = renderer
-      # Same cadence as the main turn: an entity card's ⏱ line is repainted
+      # Same cadence as the main turn: the timeline title is repainted
       # on a fixed clock, not only when an event happens to arrive.
       clock_task = renderer.start_clock()
       steering = (
@@ -1896,7 +1902,7 @@ class ForkManager:
           log.warning("fork turn failed: %s", e)
           card = cards.build_turn_card(
             "error", body=f"⚠️ fork turn failed: {e}",
-            elapsed=int(time.time() - renderer.start))
+            elapsed=int(time.time() - renderer.start), has_tool_calls=renderer.has_tool_calls)
           try:
             await renderer.render_final(card)
           except Exception as e2:

@@ -155,7 +155,7 @@ class _ThreadChannel:
     self.streamed.append((ref.message_id, text))
     return ref
 
-  async def tick_entity_clock(self, ref, content):
+  async def tick_entity_clock(self, ref, content, *, preview=None):
     if not ref.card_id:
       return False
     self.ticks.append((ref.message_id, content))
@@ -743,7 +743,7 @@ def test_fork_working_card_has_fork_scoped_stop_button(tmp_path):
 
 def test_a_fork_working_card_uses_the_entity_transport(tmp_path):
   """A fork renders the SAME card the main turn does — no header, native
-  Thinking panel, ⏱ on the answer line (the entity card, the only one).
+  and an elapsed title on the timeline (the entity card, the only one).
 
   Regression: the renderer used to call ``build_turn_card`` and
   ``update_card`` directly, so BOTH branches in oc_9d7ad8e2… carried the
@@ -779,6 +779,8 @@ def test_a_fork_working_card_uses_the_entity_transport(tmp_path):
     mid, done = ch.updates[-1]
     assert mid.startswith("om_t")
     assert "fork says hi" in str(done)
+    assert done["body"]["elements"][0]["header"]["title"]["content"].startswith(
+      "Worked for ")
   asyncio.run(_run())
 
 
@@ -914,7 +916,7 @@ def test_a_concurrent_replacement_survives_a_stale_working_write(
   assert renderer._card_ref is ch.replacement
 
 
-def test_a_fork_clock_ticks_the_entity_answer_element(tmp_path, monkeypatch):
+def test_a_fork_clock_ticks_the_timeline_title(tmp_path, monkeypatch):
   """The ⏱ clock is a per-element patch on the entity card, not a rebuild."""
   from nemo import fork as fork_module
 
@@ -938,7 +940,7 @@ def test_a_fork_clock_ticks_the_entity_answer_element(tmp_path, monkeypatch):
     # The turn is over, but a tick is still a valid operation on the card;
     # drive it directly so the assertion never races the wall clock.
     assert await renderer._elapsed_tick() is True
-    assert ch.ticks and "fork says hi" in ch.ticks[-1][1]
+    assert ch.ticks and ch.ticks[-1][1].startswith("Working for ")
   asyncio.run(_run())
 
 

@@ -619,32 +619,39 @@ def wait_for_shell_terminal_card(
   return None, time.time() - start
 
 
-#: The footer note's opening, as a finished turn card renders it. Mirrors
-#: ``nemo.cards._DONE_FOOTER_RE`` — this script runs standalone and cannot
-#: import nemo; ``tests/test_e2e_test.py`` pins the two together. It matches
-#: on CONTENT, not on markdown properties: Lark's message API strips
-#: ``text_size`` and re-assigns ``element_id`` on the card it returns, so a
-#: marker keyed on either never matches what a reader actually sees.
+# Lark's message API strips text_size and reassigns element_id. Read the
+# visible title, and accept the old footer on cards sent by earlier versions.
+_DONE_TITLE = r"(?:Worked|Thought) for (?:\d+m )?\d+s"
+_DONE_TITLE_RE = re.compile(_DONE_TITLE)
+_DONE_NOTE_RE = re.compile(rf"<font color=['\"]grey['\"]>{_DONE_TITLE}</font>")
 _DONE_FOOTER_RE = re.compile(r"^<font color=['\"]grey['\"]>(\d+m )?\d+s\b")
 
 
-def _is_finished_turn_card(body: dict) -> bool:
-  """True for a card the daemon rendered as a COMPLETED turn.
+def _is_finished_turn_card(card: dict) -> bool:
+  """True when ``card`` is the FINAL card of a completed turn.
 
-  A done card carries NO header (the answer is the content) and ENDS with the
-  grey footer note, whose content starts with the elapsed time. Mirrors
-  ``nemo.cards.is_done_card``: the entity working card is header-less too but
-  ends with its stop button, and error / stopped / "Earlier progress" /
-  picker / shell / monitor cards all carry a header.
+  Mirrors ``nemo.cards.is_done_card`` in this standalone harness.
   """
-  if body.get("header"):
+  if card.get("header"):
     return False
-  card_body = body.get("body")
-  if not isinstance(card_body, dict):
+  body = card.get("body")
+  if not isinstance(body, dict):
     return False
-  elements = card_body.get("elements")
+  elements = body.get("elements")
   if not isinstance(elements, list) or not elements:
     return False
+  first = elements[0]
+  if isinstance(first, dict):
+    if first.get("tag") == "collapsible_panel":
+      header = first.get("header")
+      title = header.get("title") if isinstance(header, dict) else None
+      content = title.get("content") if isinstance(title, dict) else None
+      if isinstance(content, str) and _DONE_TITLE_RE.fullmatch(content):
+        return True
+    elif first.get("tag") == "markdown":
+      content = first.get("content")
+      if isinstance(content, str) and _DONE_NOTE_RE.fullmatch(content):
+        return True
   last = elements[-1]
   if not isinstance(last, dict) or last.get("tag") != "markdown":
     return False

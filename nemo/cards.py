@@ -204,6 +204,20 @@ def _elapsed_text(elapsed: int) -> str:
   return f"{elapsed // 60}m {elapsed % 60}s"
 
 
+def turn_duration_title(
+  elapsed: int, *, has_tool_calls: bool, finished: bool = False,
+) -> str:
+  if has_tool_calls:
+    verb = "Worked" if finished else "Working"
+  else:
+    verb = "Thought" if finished else "Thinking"
+  return f"{verb} for {_elapsed_text(elapsed)}"
+
+
+def timeline_header(title: str) -> JsonObject:
+  return {"title": {"tag": "plain_text", "content": title}}
+
+
 def _usage_text(usage: JsonObject) -> str:
   """One-line PER-TURN token breakdown shown on the done card.
 
@@ -1604,7 +1618,7 @@ def timeline_overflows(steps: list[ThinkingStep]) -> bool:
 
 
 def _collapsible_thinking(
-  steps: list[ThinkingStep], *, expanded: bool = False,
+  steps: list[ThinkingStep], *, expanded: bool = False, title: str = "",
 ) -> JsonObject:
   """Build a collapsible_panel with grouped narrative text + tool lines.
 
@@ -1664,12 +1678,7 @@ def _collapsible_thinking(
   return {
     "tag": "collapsible_panel",
     "expanded": expanded,
-    "header": {
-      "title": {
-        "tag": "plain_text",
-        "content": f"Thinking ({total_groups})",
-      },
-    },
+    "header": timeline_header(title or f"Thinking ({total_groups})"),
     "vertical_spacing": "4px",
     "elements": elements,
   }
@@ -2037,24 +2046,9 @@ def _working_elements(
 # CardKit entity working card (CARDKIT_PLAN.md Stage A)
 # ---------------------------------------------------------------------------
 #
-# The entity transport does not PATCH the whole message — it updates
-# individual ELEMENTS of a card entity (or the whole card via PUT). The
-# working card is therefore reshaped into two stable, addressable pieces:
-#
-#   status   one markdown element carrying every volatile banner plus the
-#            current tool, so a progress refresh is ONE element-content op
-#            instead of a card-wide PATCH;
-#   timeline a collapsible_panel whose children are APPENDED per step
-#            (never rewritten), so growth costs one append op.
-#
-# Everything else (answered/pending questions, stop button) is structural:
-# when it changes, the card is rebuilt wholesale (build_entity_working_card
-# → PUT). The card carries NO header at all, unlike the legacy working
-# card: a header can only change via a whole PUT, and a PUT resets the
-# collapsible_panel's client-local open state — see
-# build_entity_working_card. The DONE card always goes through the
-# canonical build_turn_card, so the FINAL card is byte-identical to the
-# legacy transport's regardless of how the working phase was rendered.
+# CardKit can patch the timeline title, preview, tool status and compaction
+# notice by element ID and append new timeline steps. Structural changes
+# such as answered or pending questions use a whole-card PUT.
 #
 # The payload shapes this depends on were verified live 2026-12-11
 # (spike3): empty collapsible_panel at create, " " as a blank markdown
@@ -2097,11 +2091,6 @@ def entity_status_content(
   own element AFTER the Thinking panel (``entity_compact_content`` /
   ``COMPACT_ELEMENT_ID``), so the info text sits below thinking.
 
-  The grey elapsed time is deliberately NOT here — it lives on the answer
-  line instead (``entity_answer_content``), so the card reads
-  ``⏱ 12s  <answer>`` with the current-tool line below it. See that
-  function for why it is a separate element rather than the header.
-
   All empty → ``" "``: Lark rejects a markdown element with empty content,
   and a single space is the verified blank placeholder (spike3 S01 creates
   with it, S04 patches it into real content).
@@ -2131,57 +2120,14 @@ def entity_compact_content(compact_notice: str = "") -> str:
   return f"<font color='grey'>{compact_notice}</font>"
 
 
-#: A markdown line may not start with these once an inline time prefix is
-#: glued to it — the prefix would break the construct (a fence must open the
-#: line, a table needs its own row, a list marker needs to lead).
-_ANSWER_BLOCK_START = ("```", "~~~", "#", "|", ">", "---")
-
-
-def _answer_starts_block(answer: str) -> bool:
-  """True when ``answer``'s first non-empty line is a block-level construct."""
-  line = answer.lstrip("\n")
-  if not line:
-    return False
-  if line.startswith(_ANSWER_BLOCK_START):
-    return True
-  stripped = line.lstrip(" ")
-  if stripped.startswith(("- ", "* ", "+ ")):
-    return True
-  return re.match(r"\d+\.\s", stripped) is not None
-
-
-def entity_answer_content(answer: str = "", *, elapsed: int = 0) -> str:
-  """Render the working card's answer element: ``⏱ 12s  <answer>``.
-
-  The elapsed clock lives on THIS line, as a grey inline prefix, so it can be
-  repainted in place while sharing the line with the growing answer (the
-  earlier layout put it in the status element, below the current-tool line).
-  ``elapsed=0`` omits the prefix — that is the create frame and the
-  diff-normalised form the channel compares before planning an update, so the
-  answer element never forces a whole-card PUT just because a second passed.
-
-  A leading block construct (fence/heading/table/quote/list/hr) cannot take
-  an inline prefix without breaking its markdown, so those fall back to the
-  time on its own line above the answer; everything else keeps the time on
-  the answer's first line.
-
-  All-empty returns ``" "`` — Lark rejects an empty markdown element.
-  """
+def entity_answer_content(answer: str = "") -> str:
+  """Render the live preview or the blank placeholder required by Lark."""
   # The live reveal writes the model's text straight into a markdown
   # element, so apply the same inline formatting as the final card.
-  if answer:
-    answer = _normalize_inline_html(_normalize_markdown_images(answer))
-  if elapsed <= 0:
-    return (" " + answer) if answer else " "
-  time_prefix = f"<font color='grey'>⏱ {_elapsed_text(elapsed)}</font>"
-  if not answer:
-    return time_prefix
-  if _answer_starts_block(answer):
-    return f"{time_prefix}  \n{answer}"
-  return f"{time_prefix}  {answer}"
+  return _normalize_inline_html(_normalize_markdown_images(answer)) or " "
 
 
-#: How much of the newest thinking text the ⏱ preview line carries. One
+#: How much of the newest thinking text the preview line carries. One
 #: glanceable line on a phone; the timeline holds the full text.
 THINKING_PREVIEW_CHARS = 160
 
@@ -2193,7 +2139,7 @@ _PREVIEW_DROP_CHARS = "`"
 
 
 def thinking_preview(summary: str, limit: int = THINKING_PREVIEW_CHARS) -> str:
-  """One grey line previewing the newest thinking, for the ⏱ answer line.
+  """One grey line previewing the newest thinking.
 
   While the model reasons there are no answer deltas, so the live answer
   element used to sit on an old narration (or stay blank) even though the
@@ -2280,6 +2226,8 @@ def entity_timeline_children(steps: list[ThinkingStep]) -> list[JsonObject]:
 def build_entity_working_card(
   *,
   steps: list[ThinkingStep] | None = None,
+  elapsed: int = 0,
+  has_tool_calls: bool | None = None,
   current_tool: str = "",
   chat_id: str = "",
   stop_action: str = "__stop__",
@@ -2297,37 +2245,22 @@ def build_entity_working_card(
   a PUT carries the current steps as the panel's children, and the entity
   keeps their ids (Phase 0 Q2: PUT preserves element_id + sequence).
 
-  Phase mirror of ``build_turn_card(phase="working")``: same stop button,
-  same answered/pending renderers. Two deliberate differences:
-
-  * The card carries NO header. The old grey "Working..." band only repeated
-    what the body already shows (the ⏱ clock, the current-tool line, the stop
-    button), and any header is a whole-card PUT to change — a PUT rebuilds
-    the card server-side and resets the Thinking panel's CLIENT-local open
-    state, so the header could never carry live information without
-    collapsing the panel under the user's finger. With no header there is no
-    title to keep constant and that risk class is gone entirely. The DONE
-    card has no header either (the answer is the content); only FAILED /
-    ABORTED turns keep a band, where the state is the point. A finished card
-    is recognised structurally by ``is_done_card``. Pinned by
-    ``test_the_entity_working_card_has_no_header``.
-  * The timeline header carries NO group count (legacy shows
-    "Thinking (N)"): the header cannot change on an append without an
-    extra op per group boundary, and the Done card shows the canonical
-    count.
-
-  The ANSWER element comes FIRST, above the status (banners + current tool)
-  element, so the live line reads ``⏱ 12s  <answer>`` with the current-tool
-  line beneath it. The builder leaves it blank; the live stream and the
-  elapsed clock write it directly once the turn produces text or a second
-  passes.
+  The timeline comes first. Its header carries the elapsed clock so each
+  tick can patch that element in place. The preview and tool status follow.
   """
   steps = steps or []
   answered_questions = answered_questions or []
+  if has_tool_calls is None:
+    has_tool_calls = any(step.kind == "tool" for step in steps)
   elements: list[JsonObject] = [{
-    # Stage B/C target. Blank placeholder until the live stream (or the
-    # elapsed clock) writes the ⏱-prefixed answer line. Above the status
-    # element on purpose — see the docstring.
+    "tag": "collapsible_panel",
+    "element_id": TIMELINE_ELEMENT_ID,
+    "expanded": False,
+    "header": timeline_header(turn_duration_title(
+      elapsed, has_tool_calls=has_tool_calls)),
+    "vertical_spacing": "4px",
+    "elements": entity_timeline_children(steps),
+  }, {
     "tag": "markdown",
     "element_id": ANSWER_ELEMENT_ID,
     "content": " ",
@@ -2344,21 +2277,6 @@ def build_entity_working_card(
     elements.append(_answered_questions_element(answered_questions))
   if pending_question is not None and pending_question.questions:
     elements.extend(_pending_question_elements(pending_question, chat_id))
-  elements.append({
-    # The NATIVE collapsible_panel, exactly as the Done card renders it.
-    # Its open state is client-local, so it survives only as long as the
-    # card is not rebuilt wholesale: element PATCHes (status, the streamed
-    # answer) and ``add_elements`` appends leave it alone (measured live
-    # 2026-12-12 with two diagnostic cards), which is why the header title
-    # above must never change and why the answer streams into its own
-    # element. Declared COLLAPSED by default: the user's tap opens it.
-    "tag": "collapsible_panel",
-    "element_id": TIMELINE_ELEMENT_ID,
-    "expanded": False,
-    "header": {"title": {"tag": "plain_text", "content": "Thinking"}},
-    "vertical_spacing": "4px",
-    "elements": entity_timeline_children(steps),
-  })
   elements.append({
     # The grey compaction status line sits AFTER the Thinking panel (the
     # user asked for the info text below thinking). Its own addressable
@@ -2398,6 +2316,8 @@ def build_stale_card(reason: str = "") -> JsonObject:
 def build_working_card(
   *,
   steps: list[ThinkingStep] | None = None,
+  elapsed: int = 0,
+  has_tool_calls: bool | None = None,
   current_tool: str = "",
   chat_id: str = "",
   stop_action: str = "__stop__",
@@ -2424,6 +2344,8 @@ def build_working_card(
   """
   return build_entity_working_card(
     steps=steps,
+    elapsed=elapsed,
+    has_tool_calls=has_tool_calls,
     current_tool=current_tool,
     chat_id=chat_id,
     stop_action=stop_action,
@@ -2443,6 +2365,7 @@ def build_turn_card(
   steps: list[ThinkingStep] | None = None,
   current_tool: str = "",
   elapsed: int = 0,
+  has_tool_calls: bool | None = None,
   usage: JsonObject | None = None,
   chat_id: str = "",
   session_id: str = "",
@@ -2491,6 +2414,12 @@ def build_turn_card(
   steps = steps or []
   answered_questions = answered_questions or []
   elements: list[JsonObject] = []
+  if phase in ("done", "error"):
+    if has_tool_calls is None:
+      has_tool_calls = any(step.kind == "tool" for step in steps)
+    title = turn_duration_title(elapsed, has_tool_calls=has_tool_calls, finished=True)
+    duration = _collapsible_thinking(steps, title=title) if steps else _note_element(title)
+    elements.append(duration)
 
   if phase == "working":
     elements = _working_elements(
@@ -2582,31 +2511,21 @@ def build_turn_card(
         elements.extend(rich_elements(segment))
     elif body:
       elements.extend(rich_elements(body))
-    # Thinking timeline
-    if steps:
-      elements.append(_collapsible_thinking(steps))
-    # Compaction info line sits AFTER the Thinking panel (before the footer).
+    # Compaction info stays below the timeline and response.
     if compact_notice:
       elements.append({
         "tag": "markdown",
         "content": f"<font color='grey'>{compact_notice}</font>",
       })
-    # Note: duration + tokens + session
-    note_parts = [_elapsed_text(elapsed)]
+    note_parts: list[str] = []
     if usage:
       ut = _usage_text(usage)
       if ut:
         note_parts.append(ut)
     if session_id:
       note_parts.append(f"session: {session_id[:8]}")
-    elements.append(_note_element(" | ".join(note_parts)))
-    # NO header. A finished turn's content IS the answer, so the green
-    # "Done ✓" band only repeated what the body showed — and a card with no
-    # header reads as one clean answer bubble. A FAILED or ABORTED turn keeps
-    # its band (red "Error" / grey "Stopped"): there the state is the point,
-    # not an echo of the content. The footer note above is what structurally
-    # identifies a finished card (``is_done_card``) now that there is no
-    # title to match on.
+    if note_parts:
+      elements.append(_note_element(" | ".join(note_parts)))
     header = None
 
   elif phase == "error":
@@ -2617,12 +2536,6 @@ def build_turn_card(
     # Error message (inline)
     if body:
       elements.extend(rich_elements(body))
-    # Thinking timeline
-    if steps:
-      elements.append(_collapsible_thinking(steps))
-    # Note: duration
-    note_parts = [_elapsed_text(elapsed)]
-    elements.append(_note_element(" | ".join(note_parts)))
     # Red header
     header = {
       "title": {"tag": "plain_text", "content": "Error"},
@@ -2642,34 +2555,19 @@ def build_turn_card(
   return card
 
 
-#: The footer note's opening, as a finished turn card renders it. The marker
-#: MUST live in the CONTENT: Lark's message API strips markdown properties
-#: (``text_size``) and re-assigns ``element_id`` when it returns a card, so
-#: anything keyed on either is invisible in the JSON a reader actually gets
-#: back (verified live 2026-12-13 against a real send → list round trip).
-#: The elapsed value always leads the note, so this matches the daemon's own
-#: footer and nothing a model could plausibly write.
+# Lark's message API strips text_size and reassigns element_id. Read the
+# visible title, and accept the old footer on cards sent by earlier versions.
+_DONE_TITLE = r"(?:Worked|Thought) for (?:\d+m )?\d+s"
+_DONE_TITLE_RE = re.compile(_DONE_TITLE)
+_DONE_NOTE_RE = re.compile(rf"<font color=['\"]grey['\"]>{_DONE_TITLE}</font>")
 _DONE_FOOTER_RE = re.compile(r"^<font color=['\"]grey['\"]>(\d+m )?\d+s\b")
 
 
 def is_done_card(card: JsonObject) -> bool:
   """True when ``card`` is the FINAL card of a completed turn.
 
-  Structural, never textual in the "meaning" sense: a done card carries NO
-  header (see ``build_turn_card``) and ENDS with the grey footer note, whose
-  content starts with the elapsed time. Everything else fails this check —
-  the entity WORKING card has no header but ends with the stop button;
-  error / stopped / stopping / "Earlier progress" keep a header; the
-  model/agent/session pickers, shell cards and Monitor cards all carry a
-  title.
-
-  This exists because the "Done ✓" title used to be the only signal a turn
-  had finished — the e2e harness keyed on it (``is_done_response``). Removing
-  the band would have left the harness unable to tell a working card from a
-  finished one. ``scripts/e2e_test.py`` cannot import nemo (it runs as a
-  standalone script), so it keeps its own copy of this rule;
-  ``tests/test_e2e_test.py`` pins that copy against REAL builder output AND
-  the shape Lark returns, so the two cannot drift.
+  The headerless card starts with the past-tense duration title. Keep this
+  in sync with the standalone e2e harness.
   """
   if card.get("header"):
     return False
@@ -2679,6 +2577,18 @@ def is_done_card(card: JsonObject) -> bool:
   elements = body.get("elements")
   if not isinstance(elements, list) or not elements:
     return False
+  first = elements[0]
+  if isinstance(first, dict):
+    if first.get("tag") == "collapsible_panel":
+      header = first.get("header")
+      title = header.get("title") if isinstance(header, dict) else None
+      content = title.get("content") if isinstance(title, dict) else None
+      if isinstance(content, str) and _DONE_TITLE_RE.fullmatch(content):
+        return True
+    elif first.get("tag") == "markdown":
+      content = first.get("content")
+      if isinstance(content, str) and _DONE_NOTE_RE.fullmatch(content):
+        return True
   last = elements[-1]
   if not isinstance(last, dict) or last.get("tag") != "markdown":
     return False

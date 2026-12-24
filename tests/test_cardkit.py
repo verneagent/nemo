@@ -464,17 +464,13 @@ def test_plan_status_and_append_in_one_refresh():
 
 
 def test_plan_an_answer_element_diff_is_a_whole_put():
-  # The elapsed clock and the live stream write the ANSWER element DIRECTLY
-  # (one element PATCH); they never go through plan_entity_update. A raw
-  # answer-content difference is therefore structural here — which is exactly
-  # why the channel normalises BOTH diff sides to the same answer
-  # (``_inject_live_answer``) before planning, so a per-second clock tick can
-  # never degrade a working card into a whole PUT.
+  # Preview writes bypass planning. The channel copies the applied preview
+  # into an incoming working render before calling the planner.
   stored = _working()
   incoming = _working()
   for el in incoming["body"]["elements"]:
     if el.get("element_id") == ANSWER_ELEMENT_ID:
-      el["content"] = "<font color='grey'>⏱ 25s</font>  hi"
+      el["content"] = "hi"
   assert plan_entity_update(stored, incoming)["kind"] == "whole"
 
 

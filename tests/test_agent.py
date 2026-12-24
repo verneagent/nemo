@@ -189,7 +189,7 @@ class _FakeChannel:
   # The elapsed clock is always armed now; this fake has no answer element,
   # so a tick ends it. Spelled out because this fake is not a Channel
   # subclass and the conformance test below insists on it.
-  async def tick_entity_clock(self, _ref, _content):
+  async def tick_entity_clock(self, _ref, _content, *, preview=None):
     return False
 
   # The remaining Channel defaults the agent loop may reach. Present so the
@@ -1389,9 +1389,9 @@ def test_done_card_thinking_preserves_working_answer_steps(tmp_path):
   assert done_cards
   done_card = done_cards[-1]
   elements = done_card["body"]["elements"]
-  assert elements[0]["content"] == "Final visible answer"
+  assert elements[1]["content"] == "Final visible answer"
   panel = next(e for e in elements if e.get("tag") == "collapsible_panel")
-  assert panel["header"]["title"]["content"] == "Thinking (3)"
+  assert panel["header"]["title"]["content"].startswith("Worked for ")
   assert "First visible draft" in repr(panel)
   assert "Final visible answer" in repr(panel)
 
@@ -1534,7 +1534,9 @@ def test_the_preview_follows_the_newest_thinking_while_reasoning(tmp_path):
   assert "正在检查 cards.py" in first
   assert "先确认 header 有没有意义" * 12 not in first  # head was elided
   # The clock repaints that same preview while the model is silent.
-  assert any("<font color='grey'>" in tick for tick in channel.ticks)
+  assert any(tick and tick.startswith("<font color='grey'>")
+             for tick in channel.tick_previews)
+  assert all(title.startswith("Thinking for ") for title in channel.ticks)
   # The answer replaces the thinking preview once it arrives.
   assert channel.live[-1] == "final"
 
@@ -1564,6 +1566,7 @@ class _ClockChannel(_QueuedChannel):
       ),
     ])
     self.ticks: list[str] = []
+    self.tick_previews: list[str | None] = []
     self.working_updates = 0
     self._done_rendered = False
 
@@ -1588,8 +1591,9 @@ class _ClockChannel(_QueuedChannel):
         await asyncio.sleep(0.01)
     return await super().receive(timeout)
 
-  async def tick_entity_clock(self, _ref, content):
+  async def tick_entity_clock(self, _ref, content, *, preview=None):
     self.ticks.append(content)
+    self.tick_previews.append(preview)
     return True
 
 
@@ -1644,7 +1648,7 @@ def test_the_elapsed_clock_ticks_through_a_silent_turn(tmp_path):
   assert channel.working_updates >= 1  # the first event still painted the card
   assert len(channel.ticks) >= 5
   # The repaint carries the CURRENT elapsed time, not the frozen first value.
-  assert any("⏱ 1s" in c or "⏱ 2s" in c for c in channel.ticks)
+  assert any(c in ("Working for 1s", "Working for 2s") for c in channel.ticks)
 
 
 def test_control_without_the_clock_a_silent_turn_produces_no_repaint(tmp_path):
@@ -1677,7 +1681,7 @@ def _clock_write_order_at_turn_end(tmp_path) -> list[str]:
       await self.final_started.wait()
       self.writes.append("clock PATCH")
 
-    async def tick_entity_clock(self, _ref, _content):
+    async def tick_entity_clock(self, _ref, _content, *, preview=None):
       async with self.write_lock:
         # Like the urllib worker, this request survives cancellation of the
         # coroutine that owns the entity write lock.
@@ -1737,6 +1741,7 @@ class _RolloverChannel(_ClockChannel):
     self.sends = 0
     self.finished: set[str] = set()
     self.ticks_by_ref: list[tuple[str, str]] = []
+    self.done_title = ""
 
   async def send_turn_card(self, _chat_id, _card):
     self.sends += 1
@@ -1746,9 +1751,11 @@ class _RolloverChannel(_ClockChannel):
   async def update_turn_card(self, ref, card, *, force=False):
     if force:
       self.finished.add(ref.message_id)
+    if cards.is_done_card(card):
+      self.done_title = card["body"]["elements"][0]["header"]["title"]["content"]
     return await super().update_turn_card(ref, card, force=force)
 
-  async def tick_entity_clock(self, ref, content):
+  async def tick_entity_clock(self, ref, content, *, preview=None):
     if ref.message_id in self.finished:
       return True  # the real channel: a final card is skipped, not stopped
     self.ticks_by_ref.append((ref.message_id, content))
@@ -1763,7 +1770,7 @@ class _RolloverAgent(_FakeAgent):
       on_event(ProgressEvent(kind="tool", summary="Read: a.py", first=True))
 
     def _second():
-      on_event(ProgressEvent(kind="tool", summary="Read: b.py"))
+      on_event(ProgressEvent(kind="thinking", summary="Reviewing the result"))
 
     def _rest():
       on_event(AnswerEvent("done"))
@@ -1802,6 +1809,9 @@ def test_the_clock_survives_a_rollover(tmp_path):
   assert "om_card2" in refs  # and after it — the clock did not die
   # The frozen first part is never repainted; the new one carries the clock.
   assert refs.count("om_card2") >= 3
+  # The only tool call was on part 1. The whole turn still counts as work.
+  assert all(title.startswith("Working for ") for _, title in channel.ticks_by_ref)
+  assert channel.done_title.startswith("Worked for ")
 
 
 class _ToolThenThinkingAgent(_FakeAgent):
@@ -2554,7 +2564,7 @@ def test_steered_turn_shows_both_answers_in_the_done_body(tmp_path):
   done = [c for c in cards_sent if cards.is_done_card(c)]
   assert done, "no Done card"
   body = done[-1]["body"]["elements"]
-  contents = [e.get("content", "") for e in body if e.get("tag") == "markdown"]
+  contents = [e.get("content", "") for e in body]
   # Both answers are in the body; the panel is a separate collapsible element.
   assert "answering the first question" in contents
   assert "answering the second question" in contents
@@ -4708,9 +4718,8 @@ def test_done_card_fallback_preserves_compact_notice():
   assert result.message_id == "om_card1"
   _, card = channel.calls[0]
   elements = card["body"]["elements"]
-  assert elements[0]["content"] == "answer body"
-  # Body, then Thinking panel, then the compact info line, then the footer.
-  assert elements[1]["tag"] == "collapsible_panel"
+  assert elements[0]["tag"] == "collapsible_panel"
+  assert elements[1]["content"] == "answer body"
   assert "Context compacted" in elements[2]["content"]
   assert elements[2]["tag"] == "markdown"
   assert elements[-1] is elements[3]

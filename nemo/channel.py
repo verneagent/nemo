@@ -191,15 +191,11 @@ class Channel(ABC):
   # is the ONLY turn-card transport there (startup refuses without the
   # cardkit:card:write scope — see ``preflight.announce_cardkit_capability``).
 
-  async def tick_entity_clock(self, ref: CardRef, content: str) -> bool:
-    """Patch only the working card's answer element; False ends the clock.
-
-    ``content`` is the fully rendered answer line (``entity_answer_content``),
-    carrying the ⏱ prefix. Default False: the legacy transport has no answer
-    element (its ⏱ lives in the card header, which is rewritten by every
-    whole-card PATCH), so there is nothing to tick.
-    """
-    del ref, content
+  async def tick_entity_clock(
+    self, ref: CardRef, title: str, *, preview: str | None = None,
+  ) -> bool:
+    """Refresh the live timeline title and any coalesced preview."""
+    del ref, title, preview
     return False
 
   async def send_turn_card(self, chat_id: str, card: JsonObject) -> CardRef:
@@ -243,11 +239,9 @@ class Channel(ABC):
     """Show the answer as it is actually being produced (Stage C).
 
     ``text`` is the accumulated answer text so far, fed from real model
-    deltas (``AnswerDeltaEvent``); ``elapsed`` is the turn's wall-clock
-    seconds, rendered as the ⏱ prefix on the answer line. It is NOT a cue to
-    pace anything: an implementation may coalesce updates, but it must never
-    sleep to stretch the reveal, and it must never invent text that has not
-    arrived. A channel whose card cannot grow in place simply returns.
+    deltas (``AnswerDeltaEvent``). Implementations may coalesce updates and
+    should show only the text already received. A channel whose card cannot
+    grow in place simply returns.
 
     Never raises: the answer is still delivered by the Done card, so a
     failed live update must not fail the turn.
@@ -260,9 +254,8 @@ class Channel(ABC):
   ) -> CardRef:
     """Write the complete answer onto the turn card before the Done PUT.
 
-    Called once per turn with the final answer; ``elapsed`` is the turn's
-    wall-clock seconds, rendered as the ⏱ prefix on the answer line. On an
-    entity card this puts the text on the card immediately (Done follows and
+    Called once per turn with the final answer. On an entity card this puts
+    the text on the card immediately (Done follows and
     renders the same body); on a legacy card it is a no-op. It must not
     delay the Done card: with Stage C the text was already revealed live, and
     without a token stream the answer arrived complete — in both cases there

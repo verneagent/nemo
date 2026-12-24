@@ -610,10 +610,8 @@ def test_done_card_basic():
   assert "header" not in card
   assert is_done_card(card)
   elements = card["body"]["elements"]
-  assert any(e["tag"] == "markdown" and e["content"] == "All done." for e in elements)
-  # Footer note is now a markdown element with text_size="notation"
-  footer = [e for e in elements if e.get("text_size") == "notation"][0]
-  assert "15s" in footer["content"]
+  assert [e["content"] for e in elements] == [
+    "<font color='grey'>Thought for 15s</font>", "All done."]
 
 
 def test_only_a_failed_or_aborted_turn_keeps_a_header():
@@ -636,8 +634,7 @@ def test_is_done_card_rejects_the_working_cards():
   """Permanent shape check: only the finished card passes ``is_done_card``.
 
   The ENTITY working card also carries no header, so "header-less" alone
-  would call a live turn finished — the trailing grey footer is what
-  separates them. A card with a header is never done, whatever its body.
+  would call a live turn finished — the past-tense duration separates them. A card with a header is never done, whatever its body.
   """
   entity_working = build_entity_working_card()
   assert "header" not in entity_working
@@ -686,9 +683,10 @@ def test_done_card_with_usage():
       "total_tokens": 6500,
     },
   )
-  footer = [e for e in card["body"]["elements"] if e.get("text_size") == "notation"][0]
-  text = footer["content"]
-  assert "1m 30s" in text
+  elements = card["body"]["elements"]
+  assert elements[0]["content"] == "<font color='grey'>Thought for 1m 30s</font>"
+  text = elements[-1]["content"]
+  assert "1m 30s" not in text
   # Per-turn breakdown: i / cr / o (cw omitted because it's 0 here; total
   # omitted entirely — see _usage_text docstring).
   assert "total" not in text
@@ -702,10 +700,22 @@ def test_done_card_with_steps():
   steps = [ThinkingStep("tool", "Read: x.py"), ThinkingStep("answer", "Found it")]
   card = build_turn_card("done", body="Done.", steps=steps, elapsed=5)
   elements = card["body"]["elements"]
-  # Body inline, then thinking collapsible, then note
-  assert elements[0]["content"] == "Done."
-  assert elements[1]["tag"] == "collapsible_panel"
-  assert "Thinking (2)" in elements[1]["header"]["title"]["content"]
+  assert elements[0]["tag"] == "collapsible_panel"
+  assert elements[0]["header"]["title"]["content"] == "Worked for 5s"
+  assert elements[1]["content"] == "Done."
+  assert len(elements) == 2
+
+
+def test_control_ignoring_a_tool_on_an_earlier_part_changes_the_title():
+  steps = [ThinkingStep("thinking", "Reviewing the result")]
+
+  def title(has_tool_calls):
+    card = build_turn_card("done", steps=steps, elapsed=5,
+                           has_tool_calls=has_tool_calls)
+    return card["body"]["elements"][0]["header"]["title"]["content"]
+
+  assert title(True) == "Worked for 5s"
+  assert title(None) == "Thought for 5s"
 
 
 def test_done_card_preserves_compact_notice():
@@ -716,13 +726,10 @@ def test_done_card_preserves_compact_notice():
     compact_notice="🗜 Context compacted: 12k → 4k tokens",
   )
   elements = card["body"]["elements"]
-  # Body, thinking panel, then the compact info line, then the footer note.
-  assert elements[0]["content"] == "Done."
-  assert elements[1]["tag"] == "collapsible_panel"
-  assert elements[2]["tag"] == "markdown"
+  assert elements[0]["tag"] == "collapsible_panel"
+  assert elements[1]["content"] == "Done."
   assert "Context compacted" in elements[2]["content"]
-  assert elements[3]["tag"] == "markdown"
-  assert elements[3] == elements[-1]
+  assert len(elements) == 3
 
 
 # ---------------------------------------------------------------------------
@@ -734,14 +741,15 @@ def test_error_card_basic():
   assert card["header"]["template"] == "red"
   assert card["header"]["title"]["content"] == "Error"
   elements = card["body"]["elements"]
-  assert elements[0]["content"] == "**Timeout**"
+  assert elements[0]["content"] == "<font color='grey'>Thought for 30s</font>"
+  assert elements[1]["content"] == "**Timeout**"
 
 
 def test_error_card_with_steps():
   steps = [ThinkingStep("tool", "$ long-running-cmd")]
   card = build_turn_card("error", body="**Timed out**", steps=steps, elapsed=60)
   elements = card["body"]["elements"]
-  assert elements[1]["tag"] == "collapsible_panel"
+  assert elements[0]["tag"] == "collapsible_panel"
 
 
 # ---------------------------------------------------------------------------
@@ -1683,9 +1691,9 @@ def test_control_without_color_normalization_the_card_sends_a_string():
 def test_local_image_is_a_caption_in_live_and_done_cards():
   body = f"鼻梁检查\n\n{_LOCAL_IMAGE}\n\n保留这段正文。"
   expected = "鼻梁检查\n\n鼻梁截图（图片未嵌入）\n\n保留这段正文。"
-  assert entity_answer_content(body, elapsed=3).endswith(expected)
+  assert entity_answer_content(body) == expected
   done = build_turn_card("done", body=body, steps=[ThinkingStep("thinking", body)])
-  assert done["body"]["elements"][0]["content"] == expected
+  assert done["body"]["elements"][1]["content"] == expected
   assert _LOCAL_IMAGE not in json.dumps(done, ensure_ascii=False)
 
 
@@ -2431,7 +2439,7 @@ def test_a_text_tag_on_a_done_card_is_downgraded_to_font():
   contents = [
     el["content"] for el in card["body"]["elements"]
     if el.get("tag") == "markdown"]
-  assert contents[0] == "<font color='red'>流传的 IPO 信息均不属实</font>"
+  assert contents[1] == "<font color='red'>流传的 IPO 信息均不属实</font>"
   assert not any("text_tag" in c for c in contents)
 
 
@@ -2911,36 +2919,14 @@ def test_entity_status_content_blank_placeholder_when_all_empty():
   assert entity_status_content(current_tool="") == " "
 
 
-def test_entity_answer_content_prefixes_the_time_on_the_answer_line():
-  """The timer shares the line with the answer (``⏱ 12s  <answer>``).
-
-  It cannot live in the header title (where the legacy card puts it): a
-  header change is the only way CardKit can change it, a header change is a
-  whole-card PUT, and a PUT rebuilds the card server-side — which resets the
-  Thinking panel's client-local open state under the user's finger.
-  """
-  assert entity_answer_content("", elapsed=75) == (
-    "<font color='grey'>⏱ 1m 15s</font>")
-  assert entity_answer_content("hi", elapsed=5) == (
-    "<font color='grey'>⏱ 5s</font>  hi")
-  # elapsed=0 is the create/normalised form: no prefix, just the placeholder.
-  assert entity_answer_content("", elapsed=0) == " "
-  assert entity_answer_content("hi", elapsed=0) == " hi"
-
-
-def test_entity_answer_content_keeps_a_block_leading_answer_on_its_own_line():
-  # A fence cannot take an inline prefix without breaking its markdown, so the
-  # time falls back to its own line above the answer.
-  answer = "```py\nprint(1)\n```"
-  assert entity_answer_content(answer, elapsed=3) == (
-    "<font color='grey'>⏱ 3s</font>  \n" + answer)
-  # A list marker would likewise be swallowed by an inline prefix.
-  assert entity_answer_content("- one\n- two", elapsed=1) == (
-    "<font color='grey'>⏱ 1s</font>  \n- one\n- two")
+@pytest.mark.parametrize("preview", ["hi", "### Heading", "- one\n- two"])
+def test_entity_answer_content_preserves_preview_markdown(preview):
+  assert entity_answer_content(preview) == preview
+  assert entity_answer_content() == " "
 
 
 def test_thinking_preview_is_a_grey_one_line_tail():
-  """The ⏱ line previews the NEWEST thinking while no answer streams.
+  """The live preview shows the NEWEST thinking while no answer streams.
 
   Thinking is not the user's markdown: it is flattened to one line, escaped
   (a stray ``<``/``*`` must not leak formatting onto the card) and greyed so
@@ -2969,7 +2955,7 @@ def test_control_without_the_strip_a_cut_leaves_one_backtick():
 
   The tail cut can land between a code span's opening and closing backtick.
   With the strip switched off the preview carries exactly one, which opens
-  an inline-code span that swallows the rest of the ⏱ line.
+  an inline-code span that swallows the rest of the preview.
   """
   from nemo import cards as cards_mod
 
@@ -3062,18 +3048,13 @@ def test_build_entity_working_card_structure():
   # Thinking panel). See test_the_entity_working_card_has_no_header.
   assert "header" not in card
   elements = card["body"]["elements"]
-  # The answer element comes FIRST so ``⏱ 12s  <answer>`` sits above the
-  # current-tool line (the status element). The compact element sits AFTER
-  # the Thinking panel and before the stop button.
   assert [el.get("element_id") or el["tag"] for el in elements] == [
-    ANSWER_ELEMENT_ID, STATUS_ELEMENT_ID, TIMELINE_ELEMENT_ID,
+    TIMELINE_ELEMENT_ID, ANSWER_ELEMENT_ID, STATUS_ELEMENT_ID,
     COMPACT_ELEMENT_ID, "column_set"]
-  # Stage B/C target: blank placeholder until the live stream / clock writes.
-  assert elements[0]["content"] == " "
-  assert elements[1]["content"] == "`Bash`"
-  # Empty steps → an empty timeline (verified acceptable at create, spike3).
-  assert elements[2]["elements"] == []
-  assert elements[2]["header"]["title"]["content"] == "Thinking"
+  assert elements[0]["elements"] == []
+  assert elements[0]["header"]["title"]["content"] == "Thinking for 0s"
+  assert elements[1]["content"] == " "
+  assert elements[2]["content"] == "`Bash`"
   # No compaction → the blank placeholder (Lark rejects empty markdown).
   assert elements[3]["content"] == " "
   assert card["config"]["update_multi"] is True
@@ -3081,7 +3062,7 @@ def test_build_entity_working_card_structure():
 
 def test_entity_working_card_puts_the_compact_notice_after_thinking():
   """The context-compaction info text renders BELOW the Thinking panel —
-  its own element after the timeline, never inside status (above thinking)."""
+  its own element after the timeline, never inside the tool status."""
   card = build_entity_working_card(
     steps=[ThinkingStep(kind="tool", content="Bash: ls")],
     current_tool="Bash",
@@ -3093,10 +3074,10 @@ def test_entity_working_card_puts_the_compact_notice_after_thinking():
   compact_idx = ids.index(COMPACT_ELEMENT_ID)
   timeline_idx = ids.index(TIMELINE_ELEMENT_ID)
   status_idx = ids.index(STATUS_ELEMENT_ID)
-  assert compact_idx > timeline_idx > status_idx
+  assert compact_idx > status_idx > timeline_idx
   assert elements[compact_idx]["content"] == (
     "<font color='grey'>🗜 上下文自动压缩中…</font>")
-  # The notice is not duplicated in the status element (above thinking).
+  # The notice is not duplicated in the tool status element.
   assert "压缩" not in elements[status_idx]["content"]
   # Nor inside the Thinking panel's children.
   assert "压缩" not in repr(elements[timeline_idx])

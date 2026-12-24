@@ -32,7 +32,7 @@ CARDKIT_PROGRESS_MIN_INTERVAL = float(
   os.environ.get("NEMO_CARDKIT_MIN_INTERVAL", "0.25"))
 # Cadence of the working card's elapsed clock (entity transport only). The
 # status element used to be repainted only when the turn produced an event, so
-# a silent stretch (a long tool call, a slow first token) froze the ⏱ line and
+# a silent stretch (a long tool call, a slow first token) froze the clock and
 # the next event made it LEAP two or three seconds at once — which reads as
 # "the timer runs fast" even though every value is a true second count
 # (2026-12-12, oc_623b670a…). A fixed tick makes the clock a clock instead of
@@ -136,10 +136,10 @@ async def run_elapsed_clock(
   tick: Callable[[], Awaitable[bool]],
   interval: float,
 ) -> None:
-  """Repaint the working card's ⏱ line once per ``interval``.
+  """Repaint the working card's elapsed title once per ``interval``.
 
-  ``tick`` returns False when there is nothing left to tick (the card was
-  finalized or is not an entity card), which ends the clock. A failing tick is
+  ``tick`` returns False when there is no addressable working element, which
+  ends the clock. A failing tick is
   logged and the clock keeps going: the elapsed line is cosmetic, and one bad
   patch must not cost the rest of the turn its clock.
   """

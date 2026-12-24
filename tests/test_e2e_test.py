@@ -57,19 +57,13 @@ def test_is_done_response_distinguishes_working_and_done_cards() -> None:
 
 
 def test_the_harness_recognises_a_real_done_card() -> None:
-  """The harness's finished-card rule is pinned to the REAL builder.
-
-  A done card carries no header — the answer is the content — so the "Done ✓"
-  title the harness used to key on no longer exists. It recognises the shape
-  instead (no header + trailing grey footer, ``nemo.cards.is_done_card``) but
-  cannot import nemo, so it keeps a copy. Rendering real cards here is what
-  keeps the copy honest: if the done card's shape changes, this fails instead
-  of the live suite timing out on every turn.
-  """
-  from nemo.cards import build_turn_card, is_done_card
+  """Keep the harness in sync with the actual finished card shapes."""
+  from nemo.cards import ThinkingStep, build_turn_card, is_done_card
 
   for card in (
     build_turn_card("done", body="answer", elapsed=3),
+    build_turn_card("done", body="answer", elapsed=3,
+                    steps=[ThinkingStep("tool", "Read: a.py")]),
     build_turn_card(
       "done", body="", elapsed=0, session_id="abc12345",
       usage={"input_tokens": 5, "output_tokens": 2, "total_tokens": 7}),

@@ -1309,6 +1309,7 @@ from nemo.cards import (
   _elapsed_title,
   build_entity_working_card,
   build_turn_card,
+  timeline_header,
 )
 from nemo.channel import CardRef, PendingQuestion
 from nemo.lark.cardkit import CardEntity, CardKitDegradedError
@@ -1377,31 +1378,41 @@ def test_send_turn_card_returns_an_entity_ref_and_registers_the_writer():
   assert ch._cardkit_entities["om_e1"] == (entity, card)
 
 
-def test_the_elapsed_clock_patches_only_the_answer_element():
-  """The clock's write is ONE element content patch — never a plan or a PUT.
-
-  The elapsed time shares the line with the streaming answer, so the clock
-  patch targets the ANSWER element. A cosmetic tick must be incapable of the
-  damage a whole-card write could do (re-collapsing the Thinking panel,
-  resurrecting a finished card), so it does not go through
-  ``update_turn_card`` at all.
-  """
+def test_the_elapsed_clock_patches_the_timeline_without_touching_the_preview():
   ch = _entity_channel()
   card = _work_card()
   ref, entity = _register_entity_card(ch, card)
+  title = "Working for 4s"
+  header = timeline_header(title)
 
-  ok = asyncio.run(ch.tick_entity_clock(ref, "<font color='grey'>⏱ 4s</font>"))
+  assert asyncio.run(ch.tick_entity_clock(ref, title)) is True
 
-  assert ok is True
   entity.patch_element.assert_called_once_with(
-    "answer", {"content": "<font color='grey'>⏱ 4s</font>"},
-    source="elapsed-clock")
+    TIMELINE_ELEMENT_ID, {"header": header}, source="elapsed-clock")
   entity.update_whole.assert_not_called()
   entity.add_elements.assert_not_called()
-  # The stored render now holds what the server holds, so the next plan diffs
-  # against the truth instead of the card's creation-time answer.
-  assert _entity_answer_text(ch._cardkit_entities["om_e1"][1]) == (
-    "<font color='grey'>⏱ 4s</font>")
+  stored = ch._cardkit_entities["om_e1"][1]
+  assert stored["body"]["elements"][0]["header"] == header
+  assert _entity_answer_text(stored) == " "
+
+
+def test_progress_refresh_preserves_the_clock_and_preview():
+  ch = _entity_channel()
+  ref, entity = _register_entity_card(ch, _work_card())
+  title = "Thinking for 4s"
+
+  async def scenario():
+    assert await ch.tick_entity_clock(ref, title, preview="recent preview")
+    await ch.update_turn_card(ref, _work_card(current_tool="Read"))
+
+  with _cardkit_ok():
+    asyncio.run(scenario())
+
+  entity.update_whole.assert_not_called()
+  assert _patch_contents(entity) == ["recent preview"]
+  stored = ch._cardkit_entities[ref.message_id][1]
+  assert stored["body"]["elements"][0]["header"] == timeline_header(title)
+  assert _entity_answer_text(stored) == "recent preview"
 
 
 _CARDKIT_TIMEOUT = {"code": 2200, "msg": "Gateway timeout. Please try again later."}
@@ -1416,7 +1427,7 @@ def _clock_timeout_before_done(retry_response):
   done = build_turn_card("done", body="final answer", elapsed=5)
 
   async def scenario():
-    tick = await ch.tick_entity_clock(ref, "<font color='grey'>⏱ 4s</font>")
+    tick = await ch.tick_entity_clock(ref, "Thinking for 4s")
     return tick, await ch.update_turn_card(ref, done, force=True)
 
   with mock.patch.object(lark_api, "_request", side_effect=[
@@ -1477,13 +1488,12 @@ def test_a_persistent_gateway_timeout_on_done_recovers_at_the_original_anchor():
       anchor=ref.anchor, retire_stale=True)
 
 
-def test_the_clock_skips_an_answer_it_already_painted():
+def test_the_clock_skips_a_title_it_already_painted():
   ch = _entity_channel()
   card = _work_card()
   ref, entity = _register_entity_card(ch, card)
 
-  same = _entity_answer_text(card)
-  assert same is not None
+  same = card["body"]["elements"][0]["header"]["title"]["content"]
   assert asyncio.run(ch.tick_entity_clock(ref, same)) is True
 
   entity.patch_element.assert_not_called()
@@ -1505,13 +1515,13 @@ def test_the_clock_never_repaints_a_final_card():
   entity.patch_element.reset_mock()
 
   assert asyncio.run(
-    ch.tick_entity_clock(ref, "<font color='grey'>⏱ 9s</font>")) is True
+    ch.tick_entity_clock(ref, "Thinking for 9s")) is True
   entity.patch_element.assert_not_called()
 
 
-def test_the_clock_skips_a_card_without_an_answer_element():
+def test_the_clock_skips_a_card_without_an_addressable_timeline():
   """An interrupt card (``build_turn_card("stopping")``) can travel as an
-  entity but has no answer element; patching a missing element is a business
+  entity without an addressable timeline. Patching a missing element is a business
   error, and an unclassified one DEGRADES a healthy entity — which replaces
   the card with a duplicate."""
   ch = _entity_channel()
@@ -1520,23 +1530,23 @@ def test_the_clock_skips_a_card_without_an_answer_element():
   entity.patch_element.reset_mock()
 
   assert asyncio.run(
-    ch.tick_entity_clock(ref, "<font color='grey'>⏱ 9s</font>")) is False
+    ch.tick_entity_clock(ref, "Thinking for 9s")) is False
   entity.patch_element.assert_not_called()
 
 
-def test_control_without_the_answer_guard_a_tick_patches_a_missing_element():
-  """Permanent control: with the answer lookup patched to 'found', the same
+def test_control_without_the_timeline_guard_a_tick_patches_a_missing_element():
+  """Permanent control: with the timeline lookup patched to 'found', the same
   tick goes straight at the missing element — the degrade path."""
   ch = _entity_channel()
   stopping = build_turn_card("stopping", elapsed=3)
   ref, entity = _register_entity_card(ch, stopping)
   entity.patch_element.reset_mock()
 
-  with mock.patch("nemo.lark_channel._entity_answer_text", return_value=""):
+  with mock.patch("nemo.lark_channel._entity_element", return_value={}):
     assert asyncio.run(
-      ch.tick_entity_clock(ref, "<font color='grey'>⏱ 9s</font>")) is True
+      ch.tick_entity_clock(ref, "Thinking for 9s")) is True
   entity.patch_element.assert_called_once_with(
-    "answer", {"content": "<font color='grey'>⏱ 9s</font>"},
+    TIMELINE_ELEMENT_ID, {"header": timeline_header("Thinking for 9s")},
     source="elapsed-clock")
 
 
@@ -1544,7 +1554,7 @@ def test_the_clock_ignores_a_legacy_card():
   """A legacy ref has no element transport: the ⏱ lives in its header."""
   ch = _entity_channel()
   assert asyncio.run(ch.tick_entity_clock(
-    CardRef(message_id="om_legacy"), "⏱ 9s")) is False
+    CardRef(message_id="om_legacy"), "Thinking for 9s")) is False
 
 
 def test_control_without_the_finished_marker_a_late_tick_repaints_the_card():
@@ -1565,7 +1575,7 @@ def test_control_without_the_finished_marker_a_late_tick_repaints_the_card():
   entity.patch_element.reset_mock()
 
   ok = asyncio.run(
-    ch.tick_entity_clock(ref, "<font color='grey'>⏱ 9s</font>"))
+    ch.tick_entity_clock(ref, "Thinking for 9s"))
 
   assert ok is True
   entity.patch_element.assert_called_once()
@@ -1762,20 +1772,18 @@ def test_a_step_arriving_mid_stream_never_rebuilds_the_card():
 
 
 def test_the_elapsed_timer_never_costs_a_whole_put():
-  """The timer shares the ANSWER line, so it ticks by an element patch. In
-  the header it would be a PUT — which resets the panel (see
-  test_the_entity_header_title_never_escalates)."""
+  """The timeline title ticks by an element patch."""
   ch = _entity_channel()
   ref, entity = _register_entity_card(ch, _work_card())
   entity.patch_element.reset_mock()
 
   assert asyncio.run(ch.tick_entity_clock(
-    ref, "<font color='grey'>⏱ 1m 35s</font>")) is True
+    ref, "Thinking for 1m 35s")) is True
   entity.update_whole.assert_not_called()
   entity.patch_element.assert_called_once()
   element_id, payload = entity.patch_element.call_args[0]
-  assert element_id == "answer"
-  assert "1m 35s" in payload["content"]
+  assert element_id == TIMELINE_ELEMENT_ID
+  assert payload["header"] == timeline_header("Thinking for 1m 35s")
 
 
 def test_control_an_escalating_title_would_rebuild_the_card():
@@ -1858,9 +1866,9 @@ def test_rejected_media_retries_with_text_on_the_same_entity(code):
   rendered = second.args[2]
   assert ch._cardkit_entities[ref.message_id] == (entity, rendered)
   elements = rendered["body"]["elements"]
-  assert elements[0]["content"] == "完整正文\n\n截图（图片未嵌入）"
-  assert elements[1]["tag"] == "collapsible_panel"
-  chart_text = elements[1]["elements"][0]["content"]
+  assert elements[1]["content"] == "完整正文\n\n截图（图片未嵌入）"
+  assert elements[2]["tag"] == "collapsible_panel"
+  chart_text = elements[2]["elements"][0]["content"]
   assert json.loads(chart_text.splitlines()[1])["data"]["values"] == [
     {"d": "Mon", "n": 3}]
 
@@ -2421,10 +2429,10 @@ def test_stream_turn_answer_writes_the_answer_in_one_patch():
   assert entity.set_settings.call_count == 0
   assert entity.update_content.call_count == 0
   entity.patch_element.assert_called_once_with(
-    "answer", {"content": " final answer"}, source="final-answer")
+    "answer", {"content": "final answer"}, source="final-answer")
   # The local snapshot is no longer allowed to believe the answer is blank.
   assert _answer_element(
-    ch._cardkit_entities["om_e1"][1])["content"] == " final answer"
+    ch._cardkit_entities["om_e1"][1])["content"] == "final answer"
   assert ch._live_answers == {}
 
 
@@ -2463,13 +2471,13 @@ def test_live_turn_answer_grows_the_element_as_text_arrives():
       await state.task
       # Inside the coalescing window: text accumulates, no extra PATCH.
       await ch.live_turn_answer(ref, "Hello")
-      assert _patch_contents(entity) == [" Hel"]
+      assert _patch_contents(entity) == ["Hel"]
       clock["t"] += 0.2
       await ch.live_turn_answer(ref, "Hello world")
       await ch._live_answers[ref.message_id].task
     asyncio.run(scenario())
 
-  assert _patch_contents(entity) == [" Hel", " Hello world"]
+  assert _patch_contents(entity) == ["Hel", "Hello world"]
 
 
 def test_live_turn_answer_backs_off_after_a_rate_limit():
@@ -2519,7 +2527,7 @@ def test_stream_turn_answer_drains_a_pending_live_patch_first():
       await ch.live_turn_answer(ref, "partial")
       await ch.stream_turn_answer(ref, "partial and the rest")
     asyncio.run(scenario())
-  assert _patch_contents(entity)[-1] == " partial and the rest"
+  assert _patch_contents(entity)[-1] == "partial and the rest"
   assert ch._live_answers == {}
 
 
@@ -2634,7 +2642,7 @@ def test_a_working_card_refresh_keeps_the_live_answer_visible():
     asyncio.run(scenario())
   assert entity.update_whole.call_count == 1
   put = entity.update_whole.call_args.args[0]
-  assert _answer_element(put)["content"] == " half an ans"
+  assert _answer_element(put)["content"] == "half an ans"
 
 
 def test_control_without_injection_a_refresh_wipes_the_answer():
@@ -2789,7 +2797,7 @@ def test_stream_turn_answer_retries_after_a_lark_token_error():
   invalidate.assert_called_once()
   assert entity.refresh_token.call_count == 1
   assert entity.patch_element.call_count == 2
-  assert entity.patch_element.call_args.args[1] == {"content": " text"}
+  assert entity.patch_element.call_args.args[1] == {"content": "text"}
 
 
 def test_stream_turn_answer_gives_up_on_an_edge_403_without_refreshing():
