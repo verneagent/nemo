@@ -5411,9 +5411,7 @@ async def main_loop(
       # The turn is over (SDK finished, interrupted, or about to raise): the
       # final card write is already behind us or is about to happen, so no
       # tick may land after it. Every exit from the turn passes here.
-      _elapsed_clock.finished = True
-      if elapsed_task is not None:
-        elapsed_task.cancel()
+      _elapsed_clock.finish(elapsed_task)
 
       if watcher in done_tasks and signal_detected:
         if signal_detected in ("esc", "stop", "autoesc"):
@@ -5525,17 +5523,17 @@ async def main_loop(
       _requeue_pending(_pending_msgs, channel)
 
     except KeyboardInterrupt:
+      _elapsed_clock.finish(elapsed_task)
       running = False
     except asyncio.CancelledError:
+      _elapsed_clock.finish(elapsed_task)
       log.warning("Loop cancelled (CancelledError)")
       running = False
     except Exception as e:
       log.error("Loop error: %s", e)
       # An escape past the turn's own cleanup must not leave the clock
       # repainting a working card forever.
-      _elapsed_clock.finished = True
-      if elapsed_task is not None:
-        elapsed_task.cancel()
+      _elapsed_clock.finish(elapsed_task)
       try:
         err_card = cards.build_card("Error", body=f"```\n{str(e)[:500]}\n```", color="red")
         msg_id = await channel.send_card(chat_id, err_card)

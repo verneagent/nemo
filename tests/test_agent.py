@@ -1662,6 +1662,70 @@ def test_control_without_the_clock_a_silent_turn_produces_no_repaint(tmp_path):
   assert channel.ticks == []
 
 
+def _clock_write_order_at_turn_end(tmp_path) -> list[str]:
+  class _InFlightClockChannel(_ClockChannel):
+    def __init__(self):
+      super().__init__()
+      self.write_lock = asyncio.Lock()
+      self.clock_started = asyncio.Event()
+      self.final_started = asyncio.Event()
+      self.writes: list[str] = []
+      self.clock_request: asyncio.Task[None] | None = None
+
+    async def _send_clock_patch(self):
+      self.clock_started.set()
+      await self.final_started.wait()
+      self.writes.append("clock PATCH")
+
+    async def tick_entity_clock(self, _ref, _content):
+      async with self.write_lock:
+        # Like the urllib worker, this request survives cancellation of the
+        # coroutine that owns the entity write lock.
+        self.clock_request = asyncio.create_task(self._send_clock_patch())
+        await asyncio.shield(self.clock_request)
+        return True
+
+    async def stream_turn_answer(self, ref, _text, *, elapsed=0):
+      self.final_started.set()
+      async with self.write_lock:
+        self.writes.append("final answer PATCH")
+      assert self.clock_request is not None
+      await self.clock_request
+      return ref
+
+  channel = _InFlightClockChannel()
+
+  class _AgentFinishingDuringClockPatch(_FakeAgent):
+    async def run_turn(self, _prompt, on_event):
+      await asyncio.to_thread(on_event, ProgressEvent(
+        kind="tool", summary="Read: a.py", first=True))
+      await asyncio.wait_for(channel.clock_started.wait(), timeout=3)
+      await asyncio.to_thread(on_event, AnswerEvent("done"))
+      on_event(DoneEvent(cost=0.0, usage={"input_tokens": 1}))
+      return 0.0, {"input_tokens": 1}
+
+  _run_clock_turn(tmp_path, channel, agent=_AgentFinishingDuringClockPatch())
+  assert channel._done_rendered
+  return channel.writes
+
+
+def test_turn_end_keeps_the_clock_write_lock_until_the_request_finishes(tmp_path):
+  assert _clock_write_order_at_turn_end(tmp_path) == [
+    "clock PATCH", "final answer PATCH"]
+
+
+def test_control_cancelling_the_active_clock_lets_the_final_answer_overtake_it(
+    tmp_path):
+  def _cancel_clock(clock, task):
+    clock.finished = True
+    if task is not None:
+      task.cancel()
+
+  with mock.patch("nemo.agent._ElapsedClock.finish", _cancel_clock):
+    assert _clock_write_order_at_turn_end(tmp_path) == [
+      "final answer PATCH", "clock PATCH"]
+
+
 class _RolloverChannel(_ClockChannel):
   """Emulates the REAL channel's rollover contract: a ``force=True`` write
   FINISHES that card (later ticks skip it, never repaint), and

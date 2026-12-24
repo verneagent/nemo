@@ -35,7 +35,9 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 import uuid as uuidlib
+from collections import deque
 from collections.abc import Callable
 from typing import NoReturn
 
@@ -61,6 +63,7 @@ log = logging.getLogger(__name__)
 #: One retry, same uuid + same sequence. A second consecutive failure
 #: re-raises the original exception — loud, never a silent third attempt.
 _MAX_TRANSIENT_ATTEMPTS = 1
+_WRITE_HISTORY_LIMIT = 16
 
 
 class CardKitDegradedError(RuntimeError):
@@ -87,6 +90,8 @@ class CardEntity:
     self._lock = threading.Lock()
     self._sequence = 0
     self._degraded = False
+    self._write_history: deque[tuple[float, str]] = deque(
+        maxlen=_WRITE_HISTORY_LIMIT)
 
   @property
   def card_id(self) -> str:
@@ -133,7 +138,7 @@ class CardEntity:
   def update_whole(self, card: JsonObject) -> None:
     """Whole-card update (``PUT /cards/:card_id``). Terminal for streaming:
     Q1 (§2.5) — a whole PUT resets ``streaming_mode`` to off."""
-    self._execute(
+    self._execute("update-card",
         lambda token, cid, seq, u: api.cardkit_update_card(
             token, cid, card, sequence=seq, uuid=u))
 
@@ -143,40 +148,69 @@ class CardEntity:
     Requires ``streaming_mode`` ON (300309 otherwise) — Stage B/C only;
     Stage A status updates go through ``patch_element``.
     """
-    self._execute(
+    self._execute(f"update-content/{element_id}",
         lambda token, cid, seq, u: api.cardkit_update_element_content(
             token, cid, element_id, content, sequence=seq, uuid=u))
 
   def add_elements(self, *, mode: str, target: str,
                    elements: list[JsonObject]) -> None:
     """Append (or insert_before/insert_after) elements into a container."""
-    self._execute(
+    self._execute(f"add-elements/{mode}/{target}",
         lambda token, cid, seq, u: api.cardkit_add_elements(
             token, cid, mode=mode, target=target, elements=elements,
             sequence=seq, uuid=u))
 
-  def patch_element(self, element_id: str, patch: JsonObject) -> None:
+  def patch_element(self, element_id: str, patch: JsonObject, *,
+                    source: str = "") -> None:
     """Update one element's attributes — does NOT require streaming."""
-    self._execute(
+    operation = f"patch-element/{element_id}"
+    if source:
+      operation = f"{operation}/{source}"
+    self._execute(operation,
         lambda token, cid, seq, u: api.cardkit_patch_element(
             token, cid, element_id, patch, sequence=seq, uuid=u))
 
   def set_settings(self, settings: JsonObject) -> None:
     """Update entity settings (e.g. ``{"config": {"streaming_mode": …}}``)."""
-    self._execute(
+    self._execute("set-settings",
         lambda token, cid, seq, u: api.cardkit_set_settings(
             token, cid, settings, sequence=seq, uuid=u))
 
   # -- machinery -----------------------------------------------------------
 
-  def _execute(self, op: Callable[[str, str, int, str], None]) -> None:
+  def _record_write(self, operation: str, sequence: int, op_uuid: str,
+                    result: str) -> None:
+    # Keep metadata in memory so normal clock ticks do not flood the log.
+    with self._lock:
+      self._write_history.append((time.monotonic(),
+          f"{operation} seq={sequence} uuid={op_uuid} {result}"))
+
+  def _perform_write(self, operation: str,
+                     op: Callable[[str, str, int, str], None],
+                     sequence: int, op_uuid: str) -> None:
+    self._record_write(operation, sequence, op_uuid, "sent")
+    try:
+      op(self._token, self._card_id, sequence, op_uuid)
+    except Exception as error:
+      if isinstance(error, api.CardKitError):
+        result = f"code={error.code}"
+      elif isinstance(error, api.HTTPErrorWithBody):
+        result = f"HTTP {error.code}"
+      else:
+        result = type(error).__name__
+      self._record_write(operation, sequence, op_uuid, result)
+      raise
+    self._record_write(operation, sequence, op_uuid, "ok")
+
+  def _execute(self, operation: str,
+               op: Callable[[str, str, int, str], None]) -> None:
     """Run one logical operation: allocate, retry, classify. Never silent."""
     sequence = self.next_sequence()
     op_uuid = uuidlib.uuid4().hex
     transient_attempts = 0
     while True:
       try:
-        op(self._token, self._card_id, sequence, op_uuid)
+        self._perform_write(operation, op, sequence, op_uuid)
         return
       except api.HTTPErrorWithBody:
         # Edge/WAF or HTTP-level failure. The channel's edge-403 rules own
@@ -204,15 +238,18 @@ class CardEntity:
       except api.CardKitEntityAbsentError as e:
         self._degrade("entity absent", e)
       except api.CardKitServerError as e:
-        # 300308 Server Internal Error: the server failed, the request and
-        # the entity are not implicated. Retry with the SAME uuid — if the
-        # first attempt did apply, the server answers 200770 (idempotent
-        # no-op) instead of acting twice. Only a PERSISTENT server error
-        # means this entity can no longer be written.
+        # The first attempt may have applied before the error. Reuse both
+        # UUID and sequence so 200770 confirms it without applying it twice.
         transient_attempts += 1
         if transient_attempts > _MAX_TRANSIENT_ATTEMPTS:
+          if isinstance(e, api.CardKitGatewayTimeoutError):
+            # A gateway can time out on a healthy entity. Let the caller
+            # decide whether the write was cosmetic or needed for delivery.
+            log.warning("cardkit %s: gateway timeout persisted (seq=%d)",
+                        self._card_id, sequence)
+            raise
           self._degrade(f"server error persisted (code={e.code})", e)
-        log.warning("cardkit %s: server internal error (%s) — retrying "
+        log.warning("cardkit %s: server error (%s) — retrying "
                     "with same uuid=%s seq=%d", self._card_id, e, op_uuid,
                     sequence)
       except api.CardKitError as e:
@@ -238,9 +275,17 @@ class CardEntity:
   def _degrade(self, reason: str, cause: BaseException) -> NoReturn:
     with self._lock:
       self._degraded = True
+      history = list(self._write_history) if isinstance(
+          cause, api.CardKitSequenceError) else []
     log.warning("cardkit %s DEGRADED (%s: %s) — the card must be replaced "
                 "with a new entity + new card; never legacy-PATCH it",
                 self._card_id, reason, cause)
+    if history:
+      started = history[0][0]
+      log.warning("cardkit %s recent writes at sequence conflict: %s",
+                  self._card_id, " | ".join(
+                      f"+{(when - started) * 1000:.1f}ms {event}"
+                      for when, event in history))
     raise CardKitDegradedError(
         f"entity {self._card_id} degraded: {reason}") from cause
 

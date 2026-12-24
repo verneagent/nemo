@@ -198,6 +198,54 @@ def test_unrecoverable_errors_degrade_the_entity(error, match):
   assert entity.degraded
 
 
+def _overlap_clock_and_answer(entity, clock_payload, answer_payload):
+  def patch_element(_token, _card_id, _element_id, payload, *, sequence, uuid):
+    if sequence == 1:
+      # The final answer gets a successful response while the earlier clock
+      # request is still in flight. The clock response then comes back stale.
+      assert payload == clock_payload
+      entity.patch_element(ANSWER_ELEMENT_ID, answer_payload,
+                           source="final-answer")
+      raise api.CardKitSequenceError(300317, "sequence number compare failed")
+    assert sequence == 2
+    assert payload == answer_payload
+
+  with patch.object(api, "cardkit_patch_element", side_effect=patch_element) as send:
+    with pytest.raises(CardKitDegradedError, match="sequence conflict"):
+      entity.patch_element(ANSWER_ELEMENT_ID, clock_payload,
+                           source="elapsed-clock")
+  return [call.kwargs["uuid"] for call in send.call_args_list]
+
+
+def test_sequence_conflict_logs_overlapping_writes_in_event_order(caplog):
+  entity = CardEntity("private-token", "card_1")
+  clock_uuid, answer_uuid = _overlap_clock_and_answer(
+      entity, {"content": "private clock"}, {"content": "private answer"})
+
+  assert entity.degraded
+  history, = (line for line in caplog.messages
+              if "cardkit card_1 recent writes at sequence conflict" in line)
+  events = [part.split("ms ", maxsplit=1)[1] for part in history.split(" | ")]
+  assert events == [
+      f"patch-element/answer/elapsed-clock seq=1 uuid={clock_uuid} sent",
+      f"patch-element/answer/final-answer seq=2 uuid={answer_uuid} sent",
+      f"patch-element/answer/final-answer seq=2 uuid={answer_uuid} ok",
+      f"patch-element/answer/elapsed-clock seq=1 uuid={clock_uuid} code=300317",
+  ]
+  assert "private" not in caplog.text
+
+
+def test_control_without_write_history_the_sequence_conflict_loses_its_context(caplog):
+  entity = CardEntity("tok", "card_1")
+  with patch.object(entity, "_record_write"):
+    _overlap_clock_and_answer(entity, {"content": "clock"}, {"content": "answer"})
+
+  assert entity.degraded
+  assert "300317" in caplog.text
+  assert "elapsed-clock" not in caplog.text
+  assert "final-answer" not in caplog.text
+
+
 def test_a_degraded_entity_is_never_written_to_again():
   """After degradation every further op fails loudly WITHOUT a network
   call — the channel must replace the card, not keep writing to a

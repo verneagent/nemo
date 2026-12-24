@@ -119,6 +119,16 @@ class ElapsedClock:
   """
 
   finished: bool = False
+  _ticking: bool = dataclasses.field(default=False, init=False)
+
+  def finish(self, task: asyncio.Task[None] | None) -> None:
+    """Stop future ticks and wake a sleeping ticker on its event loop."""
+    self.finished = True
+    # An active tick may own the card's write lock while its HTTP request
+    # runs in a worker thread. Cancelling it would release the lock without
+    # stopping the request, letting the final answer overtake its sequence.
+    if task is not None and not self._ticking:
+      task.cancel()
 
 
 async def run_elapsed_clock(
@@ -137,6 +147,7 @@ async def run_elapsed_clock(
     await asyncio.sleep(interval)
     if clock.finished:
       return
+    clock._ticking = True
     try:
       if not await tick():
         return
@@ -144,6 +155,8 @@ async def run_elapsed_clock(
       raise
     except Exception as e:
       log.debug("Elapsed clock tick failed: %s", e)
+    finally:
+      clock._ticking = False
 
 
 def done_body_segments(

@@ -1394,13 +1394,87 @@ def test_the_elapsed_clock_patches_only_the_answer_element():
 
   assert ok is True
   entity.patch_element.assert_called_once_with(
-    "answer", {"content": "<font color='grey'>⏱ 4s</font>"})
+    "answer", {"content": "<font color='grey'>⏱ 4s</font>"},
+    source="elapsed-clock")
   entity.update_whole.assert_not_called()
   entity.add_elements.assert_not_called()
   # The stored render now holds what the server holds, so the next plan diffs
   # against the truth instead of the card's creation-time answer.
   assert _entity_answer_text(ch._cardkit_entities["om_e1"][1]) == (
     "<font color='grey'>⏱ 4s</font>")
+
+
+_CARDKIT_TIMEOUT = {"code": 2200, "msg": "Gateway timeout. Please try again later."}
+
+
+def _clock_timeout_before_done(retry_response):
+  ch = _entity_channel()
+  ref = CardRef(message_id="om_e1", card_id="card_1", anchor="om_thread_root")
+  replacement = CardRef(message_id="om_e2", card_id="card_2", anchor=ref.anchor)
+  entity = CardEntity(TOKEN, ref.card_id)
+  ch._register_cardkit_entity(ref.message_id, entity, _work_card())
+  done = build_turn_card("done", body="final answer", elapsed=5)
+
+  async def scenario():
+    tick = await ch.tick_entity_clock(ref, "<font color='grey'>⏱ 4s</font>")
+    return tick, await ch.update_turn_card(ref, done, force=True)
+
+  with mock.patch.object(lark_api, "_request", side_effect=[
+      _CARDKIT_TIMEOUT, retry_response, {"code": 0}]) as request, \
+       mock.patch.object(ch, "_cardkit_recover", return_value=replacement) as recover:
+    tick, result = asyncio.run(scenario())
+  return ref, result, tick, entity, request.call_args_list, recover
+
+
+@pytest.mark.parametrize("retry_response", [
+    {"code": 0}, {"code": 200770, "msg": "recently consumed"}, _CARDKIT_TIMEOUT,
+])
+def test_clock_gateway_timeout_keeps_the_final_answer_on_the_original_card(
+    retry_response):
+  ref, result, tick, entity, calls, recover = _clock_timeout_before_done(retry_response)
+
+  assert tick is True
+  assert result == ref
+  assert not entity.degraded
+  recover.assert_not_called()
+  first, retry, done = calls
+  assert first == retry  # same PATCH, including its original sequence and UUID
+  assert first.kwargs["method"] == "PATCH"
+  assert done.kwargs["method"] == "PUT"
+  assert done.args[0].endswith(f"/cards/{ref.card_id}")
+  assert done.args[2]["sequence"] == first.args[2]["sequence"] + 1
+  assert done.args[2]["uuid"] != first.args[2]["uuid"]
+
+
+def test_control_unclassified_clock_gateway_timeout_replaces_the_card():
+  with mock.patch.object(lark_api, "_cardkit_error",
+                         new=lambda code, msg: lark_api.CardKitError(code, msg)):
+    ref, result, tick, entity, calls, recover = _clock_timeout_before_done({"code": 0})
+
+  assert tick is False
+  assert result.message_id != ref.message_id
+  assert entity.degraded
+  assert len(calls) == 1
+  recover.assert_awaited_once()
+  assert recover.call_args.kwargs["stale_message_id"] == ref.message_id
+
+
+def test_a_persistent_gateway_timeout_on_done_recovers_at_the_original_anchor():
+  ch = _entity_channel()
+  ref = CardRef(message_id="om_e1", card_id="card_1", anchor="om_thread_root")
+  replacement = CardRef(message_id="om_e2", card_id="card_2", anchor=ref.anchor)
+  ch._register_cardkit_entity(ref.message_id, CardEntity(TOKEN, ref.card_id), _work_card())
+  done = build_turn_card("done", body="final answer", elapsed=5)
+  with mock.patch.object(lark_api, "_request", return_value=_CARDKIT_TIMEOUT) as request, \
+       mock.patch.object(ch, "_cardkit_recover", return_value=replacement) as recover:
+    result = asyncio.run(ch.update_turn_card(ref, done, force=True))
+
+  assert result == replacement
+  first, retry = request.call_args_list
+  assert first == retry
+  recover.assert_awaited_once_with(
+      done, "gateway timeout persisted", stale_message_id=ref.message_id,
+      anchor=ref.anchor, retire_stale=True)
 
 
 def test_the_clock_skips_an_answer_it_already_painted():
@@ -1462,7 +1536,8 @@ def test_control_without_the_answer_guard_a_tick_patches_a_missing_element():
     assert asyncio.run(
       ch.tick_entity_clock(ref, "<font color='grey'>⏱ 9s</font>")) is True
   entity.patch_element.assert_called_once_with(
-    "answer", {"content": "<font color='grey'>⏱ 9s</font>"})
+    "answer", {"content": "<font color='grey'>⏱ 9s</font>"},
+    source="elapsed-clock")
 
 
 def test_the_clock_ignores_a_legacy_card():
@@ -2345,8 +2420,8 @@ def test_stream_turn_answer_writes_the_answer_in_one_patch():
   assert out is ref
   assert entity.set_settings.call_count == 0
   assert entity.update_content.call_count == 0
-  assert entity.patch_element.call_args.args == (
-    "answer", {"content": " final answer"})
+  entity.patch_element.assert_called_once_with(
+    "answer", {"content": " final answer"}, source="final-answer")
   # The local snapshot is no longer allowed to believe the answer is blank.
   assert _answer_element(
     ch._cardkit_entities["om_e1"][1])["content"] == " final answer"

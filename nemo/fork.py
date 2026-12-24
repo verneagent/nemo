@@ -890,7 +890,7 @@ class _ForkRenderer:
   def start_clock(self) -> "asyncio.Task[None]":
     """Arm the ⏱ ticker for this turn.
 
-    Returns the task so the caller can cancel it when the turn ends. The
+    Returns the task so the caller can stop it when the turn ends. The
     clock patches only the answer element, so it is safe on every card.
     """
     self._clock = turn_cards.ElapsedClock()
@@ -1030,9 +1030,9 @@ class _ForkRenderer:
       self._steps.append(cards.ThinkingStep("reasoning", f"⚠️ {ev.message}"))
       self._update_working()
 
-  def _finish_clock(self) -> None:
+  def _finish_clock(self, task: asyncio.Task[None] | None = None) -> None:
     if self._clock is not None:
-      self._clock.finished = True
+      self._clock.finish(task)
 
 
 class ForkManager:
@@ -1903,8 +1903,7 @@ class ForkManager:
             log.warning("fork: failed to render error card: %s", e2)
       finally:
         await _clear_ack()
-        renderer._finish_clock()
-        clock_task.cancel()
+        renderer._finish_clock(clock_task)
         sess.renderer = None
         sess.steering = None
         if sess.active_seq == seq:

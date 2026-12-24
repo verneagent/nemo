@@ -1071,15 +1071,17 @@ class LarkChannel(Channel):
           # Replace the render in place so no append or PATCH is replayed.
           err = await self._cardkit_apply(
             entity, {"kind": "whole", "card": card})
-      except CardKitDegradedError as e:
-        # The entity's CardKit state is known-bad (sequence conflict,
-        # expiry, absence, unclassified business error). Replace the card —
-        # the degraded entity is never written to again, and never
-        # legacy-PATCHed.
-        log.warning("entity %s degraded during turn-card update (%s) — "
+      except (CardKitDegradedError, lark_api.CardKitGatewayTimeoutError) as e:
+        # After a render has timed out through the retry, an append may
+        # already exist remotely. Replace the card rather than replay a
+        # diff against that uncertain snapshot. A clock tick never reaches
+        # this path, and can leave the card for the next render.
+        reason = ("entity degraded" if isinstance(e, CardKitDegradedError)
+                  else "gateway timeout persisted")
+        log.warning("entity %s failed during turn-card update (%s) — "
                     "replacing with a new card", entity.card_id, e)
         return await self._cardkit_recover(
-          card, "entity degraded", stale_message_id=ref.message_id,
+          card, reason, stale_message_id=ref.message_id,
           anchor=ref.anchor, retire_stale=True)
       if err is None:
         self._edge_park = (0.0, "")
@@ -1173,7 +1175,7 @@ class LarkChannel(Channel):
     "skip this one", not "the turn is over" — a rollover freezes the old part
     with force=True mid-turn, and the clock must move on to the next part
     rather than freeze there for the rest of the turn. The clock's real stop
-    is the agent cancelling the task at the turn's end.
+    is the agent stopping the ticker at the turn's end.
 
     Deliberately narrow — it never builds a card, never plans, and never
     replaces one. The elapsed line is cosmetic, so it must be incapable of
@@ -1210,11 +1212,14 @@ class LarkChannel(Channel):
         return True
       try:
         await asyncio.to_thread(
-          entity.patch_element, ANSWER_ELEMENT_ID, {"content": content})
+          entity.patch_element, ANSWER_ELEMENT_ID, {"content": content},
+          source="elapsed-clock")
       except CardKitDegradedError as e:
         log.warning("elapsed clock: entity %s degraded (%s) — stopping clock",
                     entity.card_id, e)
         return False
+      except lark_api.CardKitGatewayTimeoutError:
+        return True  # the transport logged both attempts; the next tick can try
       except urllib.error.HTTPError as e:
         if self._is_edge_403(e):
           return True  # edge blip: the next tick retries
@@ -1322,7 +1327,8 @@ class LarkChannel(Channel):
       async with self._entity_write_lock(state.message_id):
         await asyncio.to_thread(
           state.entity.patch_element, ANSWER_ELEMENT_ID,
-          {"content": entity_answer_content(text, elapsed=state.elapsed)})
+          {"content": entity_answer_content(text, elapsed=state.elapsed)},
+          source="live-answer")
       state.last_patch = time.monotonic()
     except lark_api.CardKitRateLimitError as e:
       # 230020: the per-card frequency limit. The card is healthy; back off
@@ -1392,7 +1398,8 @@ class LarkChannel(Channel):
     try:
       async with self._entity_write_lock(message_id):
         await asyncio.to_thread(
-          entity.patch_element, ANSWER_ELEMENT_ID, {"content": content})
+          entity.patch_element, ANSWER_ELEMENT_ID, {"content": content},
+          source="final-answer")
       return True
     except lark_api.CardKitAuthError as e:
       log.info("answer reveal: auth rejected (%s) — refreshing token", e)
@@ -1414,7 +1421,8 @@ class LarkChannel(Channel):
     try:
       async with self._entity_write_lock(message_id):
         await asyncio.to_thread(
-          entity.patch_element, ANSWER_ELEMENT_ID, {"content": content})
+          entity.patch_element, ANSWER_ELEMENT_ID, {"content": content},
+          source="final-answer")
       return True
     except Exception as e:  # noqa: BLE001 - reported, never fatal
       log.warning("answer reveal failed after token refresh (%s: %s) — "
@@ -1591,6 +1599,9 @@ class LarkChannel(Channel):
                   type(e).__name__, e)
       raise
     self._register_cardkit_entity(message_id, entity, card)
+    log.info("replacement turn card posted (previous_message=%s message=%s "
+             "card=%s reason=%s)", stale_message_id or "unknown", message_id,
+             entity.card_id, reason)
     # Only once the replacement exists is the abandoned message turned into
     # the one-line pointer note.
     if stale_message_id and retire_stale:

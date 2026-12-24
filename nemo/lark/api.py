@@ -831,6 +831,10 @@ class CardKitServerError(CardKitError):
   """
 
 
+class CardKitGatewayTimeoutError(CardKitServerError):
+  """2200 — the gateway timed out, so the result of the write is unknown."""
+
+
 class CardKitRateLimitError(CardKitError):
   """230020 — the per-card update frequency limit was hit.
 
@@ -862,6 +866,8 @@ def _cardkit_error(code: object, msg: str) -> CardKitError:
     return CardKitRateLimitError(230020, msg)
   if code == 300308:
     return CardKitServerError(300308, msg)
+  if code == 2200:
+    return CardKitGatewayTimeoutError(2200, msg)
   if isinstance(code, int) and code in (200550, 200570):
     return CardKitContentError(code, msg)
   return CardKitError(code if isinstance(code, int) else -1, msg)
