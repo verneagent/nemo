@@ -1241,7 +1241,6 @@ def _update_done_card_with_fallback(
   has_tool_calls: bool | None = None,
   body_segments: list[str] | None = None,
   usage,
-  session_id: str,
   await_channel,
   register_msg,
   compact_notice: str = "",
@@ -1273,7 +1272,7 @@ def _update_done_card_with_fallback(
     return cards.build_turn_card(
       "done", body=body, body_segments=segments, steps=thinking,
       elapsed=elapsed, has_tool_calls=has_tool_calls,
-      usage=usage, session_id=session_id,
+      usage=usage,
       compact_notice=compact_notice,
       answered_questions=answered_questions,
     )
@@ -4738,7 +4737,6 @@ async def main_loop(
               elapsed=elapsed,
               has_tool_calls=_turn_saw_tool,
               usage=event.usage,
-              session_id=_sdk_session_id,
               compact_notice=_turn_compact_notice,
               await_channel=_await_channel,
               register_msg=_register_msg,

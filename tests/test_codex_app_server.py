@@ -73,6 +73,9 @@ def _fake_server():
         reply(thread={"id": thread_id})
       else:
         refuse("no rollout found for thread id" if case == "missing" else "invalid settings")
+    elif method == "thread/inject_items":
+      assert params["threadId"] == thread_id
+      reply()
     elif method == "turn/start":
       if case == "startup_eof":
         return
@@ -155,9 +158,9 @@ def app_server(tmp_path, monkeypatch):
   monkeypatch.setattr(codex_agent, "_CODEX_SESSIONS", tmp_path)
   monkeypatch.setattr(codex_agent, "_CODEX_BACKEND_RETRY_DELAYS", (0.01, 0.01))
 
-  def setup(case):
+  def setup(case, *, system_prompt=""):
     (tmp_path / "scenario").write_text(case)
-    return CodexCodingAgent({}, "oc_chat", None, None)
+    return CodexCodingAgent({}, "oc_chat", None, None, system_prompt=system_prompt)
 
   return setup
 
@@ -181,8 +184,66 @@ def test_codex_app_server_routes_out_of_order_notices_and_large_events(tmp_path,
     init, initialized, start, turn = _requests(tmp_path)
     assert init["method"] == "initialize" and initialized == {"method": "initialized"}
     assert start["method"] == "thread/start" and "model" not in start["params"]
-    prompt = turn["params"]["input"][0]["text"]
+    assert "```chart" in start["params"]["developerInstructions"]
+    assert turn["params"]["input"] == [{"type": "text", "text": "inspect"}]
+
+  asyncio.run(run())
+
+
+def test_control_codex_user_text_contains_instructions_with_the_old_prefix(
+  tmp_path, app_server, monkeypatch,
+):
+  original = CodexCodingAgent._turn_params
+
+  def prefix_instructions(agent, prompt):
+    instructions = agent._developer_instructions()
+    return original(agent, f"<system_instructions>\n{instructions}\n</system_instructions>\n\n{prompt}")
+
+  monkeypatch.setattr(CodexCodingAgent, "_turn_params", prefix_instructions)
+
+  async def run():
+    agent = app_server("long")
+    await agent.start(str(tmp_path), "default")
+    await agent.run_turn("inspect", lambda _: None)
+    prompt = _requests(tmp_path)[-1]["params"]["input"][0]["text"]
+    assert prompt.startswith("<system_instructions>\n")
     assert "```chart" in prompt and prompt.endswith("inspect")
+
+  asyncio.run(run())
+
+
+def test_codex_resume_applies_current_developer_instructions_once(tmp_path, app_server):
+  from nemo.lark_channel import LarkChannel
+
+  async def run():
+    rules = f"Use the current house style.\n\n{LarkChannel.reply_format_hint}"
+    agent = app_server("resume", system_prompt=rules)
+    await agent.start(str(tmp_path), "default", resume="fixture-thread")
+    await agent.run_turn("show the diff", lambda _: None)
+    await agent.run_turn("continue", lambda _: None)
+
+    requests = _requests(tmp_path)
+    resumes = [r for r in requests if r["method"] == "thread/resume"]
+    updates = [r["params"] for r in requests if r["method"] == "thread/inject_items"]
+    turns = [r["params"] for r in requests if r["method"] == "turn/start"]
+    assert len(resumes) == 2
+    instructions = resumes[0]["params"]["developerInstructions"]
+    assert instructions.startswith(rules)
+    assert "```diff post" in instructions and "```chart" in instructions
+    assert resumes[1]["params"]["developerInstructions"] == instructions
+    assert updates == [{
+      "threadId": "fixture-thread",
+      "items": [{"type": "message", "role": "developer",
+                 "content": [{"type": "input_text", "text": instructions}]}],
+    }]
+    assert [r["method"] for r in requests if r["method"] != "initialize"
+            and r["method"] != "initialized"] == [
+      "thread/resume", "thread/inject_items", "turn/start", "thread/resume", "turn/start",
+    ]
+    assert [turn["input"] for turn in turns] == [
+      [{"type": "text", "text": "show the diff"}],
+      [{"type": "text", "text": "continue"}],
+    ]
 
   asyncio.run(run())
 
@@ -201,7 +262,7 @@ def test_codex_preset_logs_in_ephemerally_without_changing_the_saved_provider(
     agent.set_endpoint(EndpointConfig("http://localhost:1234/v1", preset_key))
     await agent.start(str(tmp_path), "default", resume="fixture-thread")
     await agent.run_turn("resume preset", lambda _: None)
-    _, _, login, resume, _ = _requests(tmp_path)
+    _, _, login, resume, _, _ = _requests(tmp_path)
     assert login["method"] == "account/login/start"
     assert resume["params"]["config"]["openai_base_url"] == "http://localhost:1234/v1"
     assert "modelProvider" not in resume["params"]
@@ -217,26 +278,23 @@ def _run_codex_missing_fork_rollout(tmp_path, app_server, monkeypatch, *, restor
     agent._read_only = True
     agent._workspace = ForkWorkspaceSpec(str(tmp_path), full_access=True)
     await agent.start("/user/live/project", "default", resume="missing-fork-thread")
-    # The old thread already received its fork directive. Codex reports a
-    # different error when the explicitly selected private file disappeared.
-    agent._fork_note_pending = False
+    # Codex reports a different error when the selected private file disappears.
     agent._fork_rollout_path = str(tmp_path / "rollout-missing-fork-thread.jsonl")
     if not restore_directive:
-      open_thread = agent._open_thread
-
-      async def lose_directive(connection):
-        await open_thread(connection)
-        agent._fork_note_pending = False
-
-      monkeypatch.setattr(agent, "_open_thread", lose_directive)
+      original = agent._developer_instructions
+      monkeypatch.setattr(agent, "_developer_instructions", lambda *, inherited_fork_context=False:
+                          original(inherited_fork_context=True) if inherited_fork_context else "")
     await agent.run_turn("continue", lambda _: None)
     requests = _requests(tmp_path)
     resume = next(r for r in requests if r.get("method") == "thread/resume")
     assert resume["params"]["path"] == agent._fork_rollout_path
-    turn = requests[-1]
-    prompt = turn["params"]["input"][0]["text"]
-    assert ("FORK MODE" in prompt) == restore_directive
-    assert ("/user/live/project" in prompt) == restore_directive
+    assert "branched from the main session" in resume["params"]["developerInstructions"]
+    start = next(r for r in requests if r["method"] == "thread/start")
+    instructions = start["params"]["developerInstructions"]
+    assert ("FORK MODE" in instructions) == restore_directive
+    assert ("/user/live/project" in instructions) == restore_directive
+    assert ("started without the main conversation" in instructions) == restore_directive
+    assert requests[-1]["params"]["input"] == [{"type": "text", "text": "continue"}]
 
   asyncio.run(run())
 
@@ -252,38 +310,40 @@ def test_control_missing_codex_fork_directive_exposes_the_live_checkout(
 
 
 def _run_codex_fork_with_unconfirmed_start(tmp_path, app_server, monkeypatch, *, preserve_prompt):
+  from nemo.codex_app_server import AppServer
   from nemo.coding_agent import ForkWorkspaceSpec
 
   async def run():
     agent = app_server("startup_eof")
     agent._read_only = True
-    agent._fork_note_pending = True
     agent._workspace = ForkWorkspaceSpec(str(tmp_path), full_access=True)
     await agent.start("/live/project", "default", resume="fixture-thread")
     private = tmp_path / "rollout-fixture-thread.jsonl"
     private.touch()
     agent._fork_rollout_path = str(private)
     if not preserve_prompt:
-      original = agent._run_app_server
+      original = AppServer.request
 
-      async def forget_after_failure(*args):
-        try:
-          return await original(*args)
-        except RuntimeError:
-          agent._fork_note_pending = False
-          raise
+      async def skip_developer_update(connection, method, params, **kwargs):
+        if method == "thread/inject_items":
+          return {}
+        return await original(connection, method, params, **kwargs)
 
-      monkeypatch.setattr(agent, "_run_app_server", forget_after_failure)
+      monkeypatch.setattr(AppServer, "request", skip_developer_update)
     with pytest.raises(RuntimeError, match="closed stdout"):
       await agent.run_turn("never replay this", lambda _: None)
     (tmp_path / "scenario").write_text("resume")
     await agent.run_turn("new inbound message", lambda _: None)
-    starts = [r for r in _requests(tmp_path) if r.get("method") == "turn/start"]
-    assert len(starts) == 2
-    first, second = [r["params"]["input"][0]["text"] for r in starts]
-    assert "FORK MODE" in first and first.endswith("never replay this")
-    assert ("FORK MODE" in second) == preserve_prompt
-    assert second.endswith("new inbound message")
+    requests = _requests(tmp_path)
+    turns = [r["params"]["input"][0]["text"] for r in requests if r["method"] == "turn/start"]
+    assert turns == ["never replay this", "new inbound message"]
+    resume = next(r for r in requests if r["method"] == "thread/resume")
+    instructions = resume["params"]["developerInstructions"]
+    assert "FORK MODE" in instructions and "/live/project" in instructions
+    updates = [r["params"] for r in requests if r["method"] == "thread/inject_items"]
+    assert len(updates) == int(preserve_prompt)
+    if preserve_prompt:
+      assert updates[0]["items"][0]["content"][0]["text"] == instructions
 
   asyncio.run(run())
 
@@ -294,10 +354,30 @@ def test_codex_unconfirmed_fork_start_preserves_the_directive_without_replay(
   _run_codex_fork_with_unconfirmed_start(tmp_path, app_server, monkeypatch, preserve_prompt=True)
 
 
-def test_control_unconfirmed_fork_start_loses_the_directive_when_the_pending_flag_is_cleared(
+def test_control_codex_resume_override_alone_cannot_update_the_saved_fork_directive(
   tmp_path, app_server, monkeypatch,
 ):
   _run_codex_fork_with_unconfirmed_start(tmp_path, app_server, monkeypatch, preserve_prompt=False)
+
+
+def test_cleared_codex_fork_gets_a_fresh_developer_directive(tmp_path, app_server):
+  async def run():
+    agent = app_server("resume")
+    agent._read_only = True
+    agent._fork_rollout_path = str(tmp_path / "rollout-fixture-thread.jsonl")
+    (tmp_path / "rollout-fixture-thread.jsonl").touch()
+    await agent.start(str(tmp_path), "default", resume="fixture-thread")
+    await agent.run_turn("inspect", lambda _: None)
+    await agent.reset(str(tmp_path), "default")
+    await agent.run_turn("start over", lambda _: None)
+    requests = _requests(tmp_path)
+    start = next(r for r in requests if r["method"] == "thread/start")
+    instructions = start["params"]["developerInstructions"]
+    assert "FORK MODE — read-only branch" in instructions
+    assert "started without the main conversation" in instructions
+    assert requests[-1]["params"]["input"] == [{"type": "text", "text": "start over"}]
+
+  asyncio.run(run())
 
 
 def test_codex_rpc_timeout_leaves_the_connection_usable(tmp_path, app_server):
@@ -334,7 +414,7 @@ def test_codex_resume_diffs_session_usage_and_reads_its_own_answer(tmp_path, app
     assert usage == {"input_tokens": 40, "cache_read_input_tokens": 20,
                      "cache_creation_input_tokens": 0, "output_tokens": 8, "total_tokens": 68}
     assert events[-2] == AnswerEvent("next answer")
-    _, _, resume, start = _requests(tmp_path)
+    _, _, resume, _, start = _requests(tmp_path)
     assert resume["method"] == "thread/resume"
     assert resume["params"]["model"] == "gpt-codex"
     assert start["params"]["input"] == [{"type": "text", "text": "next answer"}]

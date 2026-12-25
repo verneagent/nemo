@@ -2368,7 +2368,6 @@ def build_turn_card(
   has_tool_calls: bool | None = None,
   usage: JsonObject | None = None,
   chat_id: str = "",
-  session_id: str = "",
   stop_action: str = "__stop__",
   status_notice: str = "",
   rate_limit_notice: str = "",
@@ -2517,15 +2516,9 @@ def build_turn_card(
         "tag": "markdown",
         "content": f"<font color='grey'>{compact_notice}</font>",
       })
-    note_parts: list[str] = []
-    if usage:
-      ut = _usage_text(usage)
-      if ut:
-        note_parts.append(ut)
-    if session_id:
-      note_parts.append(f"session: {session_id[:8]}")
-    if note_parts:
-      elements.append(_note_element(" | ".join(note_parts)))
+    usage_text = _usage_text(usage or {})
+    if usage_text:
+      elements.append(_note_element(usage_text))
     header = None
 
   elif phase == "error":

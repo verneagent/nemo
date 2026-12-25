@@ -1002,7 +1002,7 @@ class _ForkRenderer:
         card = cards.build_turn_card(
           "done", body=final, body_segments=rendered if segments else None,
           steps=thinking, elapsed=elapsed, has_tool_calls=self.has_tool_calls,
-          usage=ev.usage, session_id=ev.session_id)
+          usage=ev.usage)
       try:
         ref = self._card_ref
         if ref is not None:

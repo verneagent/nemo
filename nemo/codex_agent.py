@@ -54,9 +54,8 @@ _CODEX_BACKEND_FAILURE_MARKERS = (
   "error sending request for url",
 )
 
-# Prepended to a read-only fork's first turn. The Codex sandbox physically
-# blocks writes (sandboxMode=read-only), but telling the model up front saves
-# it from burning a turn discovering it can't write.
+# The read-only sandbox blocks writes. Tell the model up front so it can
+# investigate without trying to edit files.
 _CODEX_FORK_DIRECTIVE = (
   "FORK MODE — read-only branch. You are a forked side-conversation. "
   "{context} This branch is ephemeral — nothing you do is written back to the "
@@ -66,8 +65,8 @@ _CODEX_FORK_DIRECTIVE = (
   "attempts will fail). Investigate and answer; do not attempt edits."
 )
 
-# Prepended to a WRITABLE fork's first turn. cwd is the fork's isolated
-# snapshot; the project directory stays outside the sandbox's writable roots.
+# An isolated writable fork runs in its snapshot. The project directory
+# stays outside the sandbox's writable roots.
 _CODEX_FORK_WRITE_DIRECTIVE = (
   "FORK MODE — writable isolated branch. You are a forked side-conversation. "
   "{context} You MAY edit files, run tests and run builds, but ONLY "
@@ -80,9 +79,8 @@ _CODEX_FORK_WRITE_DIRECTIVE = (
   "the workspace when the branch closes."
 )
 
-# Prepended to a DEFAULT writable fork's first turn. The branch inherits the
-# parent session's settings, so its sandbox is the same as the main chat
-# (normally none); the project is read-only to it by instruction.
+# A default writable fork inherits the parent session's sandbox. Its
+# instructions tell it to treat the project as read-only.
 _CODEX_FORK_INHERIT_DIRECTIVE = (
   "FORK MODE — writable branch inheriting this session's settings. You are a "
   "forked side-conversation. {context} You run with the SAME permissions and "
@@ -99,8 +97,8 @@ _CODEX_FORK_INHERIT_DIRECTIVE = (
 # parent transcript, so it must not be told it inherited one.
 _CODEX_FORK_CONTEXT_INHERITED = "You branched from the main session's context."
 _CODEX_FORK_CONTEXT_FRESH = (
-  "You started with NO prior conversation — the task below is all the "
-  "context you have, so read the project to orient yourself.")
+  "This branch started without the main conversation's history. "
+  "Use this branch's messages and read the project to orient yourself.")
 
 
 def _uuid7() -> str:
@@ -364,12 +362,11 @@ class CodexCodingAgent(CodingAgent):
     del credentials, chat_id, db, channel
     self._permission_mode = permission_mode
     self._system_prompt = system_prompt
-    self._system_prompt_pending = bool(system_prompt)
     self._endpoint = endpoint or EndpointConfig()
     self._project_dir = ""
     self._model = ""
     self._session_id = ""
-    self._fresh_thread = True
+    self._instructions_thread_id = ""
     self._effort = ""
     self._active: _AppTurn | None = None
     # Codex reports usage as a SESSION-CUMULATIVE total each turn, so we keep
@@ -384,7 +381,6 @@ class CodexCodingAgent(CodingAgent):
     # (danger-full-access) or workspace-write for `--isolated`.
     self._read_only = read_only
     self._workspace = workspace
-    self._fork_note_pending = read_only
     self._fork_rollout_path = ""
 
   _native_effort = ""
@@ -449,7 +445,6 @@ class CodexCodingAgent(CodingAgent):
     self._project_dir = project_dir
     self._model = model
     self._session_id = resume
-    self._fresh_thread = not bool(resume)
     # Resuming an existing thread: recover the cumulative baseline so the first
     # turn's per-turn delta is correct. A fresh thread has no rollout yet → {}.
     self._cum_usage = _read_codex_cumulative(resume) if resume else {}
@@ -524,9 +519,7 @@ class CodexCodingAgent(CodingAgent):
       active.thread_id = self._session_id
       if active.interrupted.is_set():
         return {}
-      fork_note, system_prompt = self._fork_note_pending, self._system_prompt_pending
-      # A new thread already has an ID, but its first input still needs the hint.
-      params = self._turn_params(self._prepare_prompt(prompt, fresh=self._fresh_thread))
+      params = self._turn_params(prompt)
       active.starting = True
       try:
         result = await connection.request("turn/start", params)
@@ -535,16 +528,12 @@ class CodexCodingAgent(CodingAgent):
           raise RuntimeError("Codex App Server returned no turn ID")
         if active.turn_id and active.turn_id != turn_id:
           raise RuntimeError("Codex App Server returned a different active turn ID")
-      except (OSError, RuntimeError, asyncio.CancelledError) as exc:
-        # A lost or invalid reply leaves startup unresolved. Preserve the
-        # instructions for the next prompt without replaying this one.
-        self._fork_note_pending, self._system_prompt_pending = fork_note, system_prompt
+      except AppServerError as exc:
         retryable = (
-          isinstance(exc, AppServerError) and exc.code in (-32600, -32602)
-          and not active.turn_id and _is_codex_backend_failure(exc.message)
+          exc.code in (-32600, -32602) and not active.turn_id
+          and _is_codex_backend_failure(exc.message)
         )
         raise
-      self._fresh_thread = False
       active.turn_id = turn_id
       active.ready.set()
       return await self._turn_events(active, connection, on_event)
@@ -572,9 +561,12 @@ class CodexCodingAgent(CodingAgent):
   async def _open_thread(self, connection: AppServer) -> None:
     params = self._thread_params()
     if self._session_id:
-      resume = {**params, "threadId": self._session_id, "excludeTurns": True}
-      if self._fork_rollout_path and self._session_id in self._fork_rollout_path:
-        resume["path"] = self._fork_rollout_path
+      path = self._fork_rollout_path if self._session_id in self._fork_rollout_path else ""
+      instructions = self._developer_instructions(inherited_fork_context=bool(path))
+      resume = {**params, "threadId": self._session_id, "excludeTurns": True,
+                "developerInstructions": instructions}
+      if path:
+        resume["path"] = path
       try:
         result = await connection.request("thread/resume", resume)
       except AppServerError as exc:
@@ -592,14 +584,24 @@ class CodexCodingAgent(CodingAgent):
         thread_id = json_object(result.get("thread")).get("id")
         if thread_id != self._session_id:
           raise RuntimeError("Codex returned a different thread ID on resume")
+        # A resumed rollout can retain its old developer context despite the
+        # override. Apply the current instructions once when adopting it.
+        if self._instructions_thread_id != self._session_id:
+          await connection.request("thread/inject_items", {
+            "threadId": self._session_id,
+            "items": [{"type": "message", "role": "developer",
+                       "content": [{"type": "input_text", "text": instructions}]}],
+          })
+          self._instructions_thread_id = self._session_id
         return
-    result = await connection.request("thread/start", params)
+    result = await connection.request("thread/start", {
+      **params, "developerInstructions": self._developer_instructions(),
+    })
     thread_id = json_object(result.get("thread")).get("id")
     if not isinstance(thread_id, str) or not thread_id:
       raise RuntimeError("Codex App Server returned no thread ID")
     self._session_id = thread_id
-    self._fresh_thread = True
-    self._fork_note_pending = self._read_only
+    self._instructions_thread_id = thread_id
 
   async def _turn_events(
     self, active: _AppTurn, connection: AppServer, on_event: Callable[[TurnEvent], None],
@@ -726,15 +728,7 @@ class CodexCodingAgent(CodingAgent):
     self._project_dir = project_dir
     self._model = model
     self._session_id = resume
-    self._fresh_thread = not bool(resume)
     self._cum_usage = _read_codex_cumulative(resume) if resume else {}
-    # A fork's directives ride the FIRST turn of a thread (Codex has no
-    # system-prompt field, and later turns inherit them via thread context).
-    # `/clear` in a branch starts a NEW thread (resume=""), which inherits
-    # nothing — re-arm them, or the fresh thread never learns it runs in an
-    # isolated workspace and must never touch the project.
-    if self._read_only and not resume:
-      self._fork_note_pending = True
 
   def supports_fork(self) -> bool:
     return True
@@ -833,48 +827,27 @@ class CodexCodingAgent(CodingAgent):
       output_tokens=delta_out,
     )
 
-  def _prepare_prompt(self, prompt: str, *, fresh: bool = False) -> str:
-    # A read-only fork resumes a copied rollout (so _session_id is already
-    # set) — the system-prompt-injection branch below wouldn't fire. Prepend
-    # the fork directive once, on the fork's first turn.
-    if self._read_only and self._fork_note_pending:
-      self._fork_note_pending = False
-      # A fresh branch has no rollout to resume, so _session_id is "" on its
-      # first turn; an inherited fork resumed a copied rollout and is not.
-      context = (_CODEX_FORK_CONTEXT_INHERITED if self._session_id and not fresh
-                 else _CODEX_FORK_CONTEXT_FRESH)
-      if self._workspace is not None:
-        tracking = (
-          f"on branch `{self._workspace.branch}`"
-          if self._workspace.branch else
-          "(no git branch — the project is not a git repository)")
-        template = (
-          _CODEX_FORK_INHERIT_DIRECTIVE if self._workspace.full_access
-          else _CODEX_FORK_WRITE_DIRECTIVE)
-        note = template.format(
-          project=self._project_dir, workspace=self._workspace.path,
-          tracking=tracking, context=context)
-      else:
-        note = _CODEX_FORK_DIRECTIVE.format(
-          project=self._project_dir, context=context)
-      prompt = f"{note}\n\n{prompt}"
-      if not self._system_prompt_pending:
-        return prompt
-    # Codex SDK has no system-prompt field, so inject instructions by
-    # prepending to the first turn. Also send configured instructions once
-    # on resume so a saved thread picks up the daemon's current capabilities.
-    if fresh or not self._session_id or self._system_prompt_pending:
-      self._system_prompt_pending = False
-      instructions = CARD_RENDERING_HINT
-      if self._system_prompt:
-        instructions = f"{self._system_prompt}\n\n{instructions}"
-      return (
-        "<system_instructions>\n"
-        f"{instructions}\n"
-        "</system_instructions>\n\n"
-        f"{prompt}"
-      )
-    return prompt
+  def _developer_instructions(self, *, inherited_fork_context: bool = False) -> str:
+    instructions = "\n\n".join(filter(None, (self._system_prompt, CARD_RENDERING_HINT)))
+    if not self._read_only:
+      return instructions
+
+    context = (_CODEX_FORK_CONTEXT_INHERITED if inherited_fork_context
+               else _CODEX_FORK_CONTEXT_FRESH)
+    if self._workspace is None:
+      note = _CODEX_FORK_DIRECTIVE.format(project=self._project_dir, context=context)
+    else:
+      tracking = (
+        f"on branch `{self._workspace.branch}`"
+        if self._workspace.branch else
+        "(no git branch — the project is not a git repository)")
+      template = (
+        _CODEX_FORK_INHERIT_DIRECTIVE if self._workspace.full_access
+        else _CODEX_FORK_WRITE_DIRECTIVE)
+      note = template.format(
+        project=self._project_dir, workspace=self._workspace.path,
+        tracking=tracking, context=context)
+    return f"{instructions}\n\n{note}"
 
   @property
   def _working_directory(self) -> str:

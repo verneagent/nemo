@@ -504,13 +504,10 @@ def test_codex_consult_thread_uses_read_only_sandbox(monkeypatch):
   assert normal._thread_params()["sandbox"] == "danger-full-access"
 
 
-def test_codex_fork_prompt_prepends_directive_once():
-  """The fork directive is injected on the fork's first turn only (the
-  resume-a-copy path skips the normal system-prompt injection)."""
+def test_codex_fork_directive_identifies_the_inherited_project():
   from nemo.codex_agent import CodexCodingAgent
   a = CodexCodingAgent({}, "", None, None, read_only=True)
-  a._project_dir, a._session_id = "/Users/me/proj", "fork_abc"
-  p1 = a._prepare_prompt("hello")
-  assert "FORK MODE" in p1 and "/Users/me/proj" in p1 and p1.endswith("hello")
-  p2 = a._prepare_prompt("again")
-  assert "FORK MODE" not in p2
+  a._project_dir = "/Users/me/proj"
+  instructions = a._developer_instructions(inherited_fork_context=True)
+  assert "FORK MODE" in instructions and "/Users/me/proj" in instructions
+  assert "branched from the main session's context" in instructions

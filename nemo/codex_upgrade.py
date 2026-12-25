@@ -28,7 +28,7 @@ INTERVAL = 24 * 60 * 60
 SNOOZE = 7 * INTERVAL
 ACTION_PREFIX = "codex_upgrade:"
 _SCHEMA_METHODS = (
-  "initialize", "account/login/start", "thread/start", "thread/resume",
+  "initialize", "account/login/start", "thread/start", "thread/resume", "thread/inject_items",
   "turn/start", "turn/steer", "turn/interrupt",
 )
 

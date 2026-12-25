@@ -377,7 +377,7 @@ _CODEX_INJECTED_PREFIXES = (
   "<INSTRUCTIONS>",
   "<environment_context>",
 )
-# CodexCodingAgent prepends this wrapper to the first turn's user text.
+# Older Nemo Codex adapters prepended this wrapper to the first turn's user text.
 # Strip the leading block before truncation so the prompt after it survives.
 _CODEX_SYSTEM_INSTRUCTIONS_RE = re.compile(
   r"\A\s*<system_instructions>\n.*?\n</system_instructions>(?:\n\n|\s*\Z)",

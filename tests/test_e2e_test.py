@@ -65,7 +65,7 @@ def test_the_harness_recognises_a_real_done_card() -> None:
     build_turn_card("done", body="answer", elapsed=3,
                     steps=[ThinkingStep("tool", "Read: a.py")]),
     build_turn_card(
-      "done", body="", elapsed=0, session_id="abc12345",
+      "done", body="", elapsed=0,
       usage={"input_tokens": 5, "output_tokens": 2, "total_tokens": 7}),
   ):
     assert is_done_card(card) is True

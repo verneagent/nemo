@@ -185,45 +185,26 @@ def test_claude_build_options_passes_native_effort():
   asyncio.run(_run())
 
 
-def test_codex_prepare_prompt_injects_system_prompt_on_first_turn():
+def test_codex_developer_instructions_include_configured_prompt_and_card_hint():
   agent = CodexCodingAgent(
     {}, "oc_1", _DummyDB(), _DummyChannel(),
     system_prompt="Be extra polite.",
   )
-  # No session_id yet → first turn gets the instructions prepended.
-  out = agent._prepare_prompt("hello")
-  assert "<system_instructions>" in out
-  assert "Be extra polite." in out
-  # The card hint rides along even when a user prompt file is configured.
-  assert "```chart" in out
-  assert out.endswith("hello")
-  # After a session is established, subsequent turns do NOT re-inject.
-  agent._session_id = "sess-1"
-  assert agent._prepare_prompt("next") == "next"
+  instructions = agent._developer_instructions()
+  assert "Be extra polite." in instructions
+  assert "```chart" in instructions and "```fold" in instructions
 
 
-def test_codex_prepare_prompt_always_injects_the_card_hint():
-  """Codex has no Nemo system prompt, so the card-rendering hint is the ONLY
-  way the model learns that ```chart / ```panel / ```fold render."""
-  agent = CodexCodingAgent({}, "oc_1", _DummyDB(), _DummyChannel())
-  out = agent._prepare_prompt("hello")
-  assert "<system_instructions>" in out
-  assert "```chart" in out and "```fold" in out
-  assert out.endswith("hello")
-
-
-def test_resumed_codex_thread_gets_current_reply_instructions_once():
+def test_codex_developer_instructions_teach_marked_diffs():
   from nemo.lark_channel import LarkChannel
 
   agent = CodexCodingAgent(
     {}, "oc_1", _DummyDB(), _DummyChannel(),
     system_prompt=LarkChannel.reply_format_hint,
   )
-  agent._session_id = "saved-thread"
-  prompt = agent._prepare_prompt("show the diff")
-  assert "```diff post" in prompt
-  assert prompt.count("```diff") == prompt.count("```diff post")
-  assert agent._prepare_prompt("continue") == "continue"
+  instructions = agent._developer_instructions()
+  assert "```diff post" in instructions
+  assert instructions.count("```diff") == instructions.count("```diff post")
 
 
 def test_control_stale_card_hint_also_teaches_an_unmarked_diff(monkeypatch):
@@ -240,10 +221,9 @@ def test_control_stale_card_hint_also_teaches_an_unmarked_diff(monkeypatch):
     {}, "oc_1", _DummyDB(), _DummyChannel(),
     system_prompt=LarkChannel.reply_format_hint,
   )
-  agent._session_id = "saved-thread"
-  prompt = agent._prepare_prompt("show the diff")
-  assert "```diff post" in prompt
-  assert prompt.count("```diff") > prompt.count("```diff post")
+  instructions = agent._developer_instructions()
+  assert "```diff post" in instructions
+  assert instructions.count("```diff") > instructions.count("```diff post")
 
 
 def test_control_without_the_hint_constant_codex_promises_no_chart(monkeypatch):
@@ -251,8 +231,7 @@ def test_control_without_the_hint_constant_codex_promises_no_chart(monkeypatch):
   CARD_RENDERING_HINT, not from anything else in the prompt."""
   monkeypatch.setattr("nemo.codex_agent.CARD_RENDERING_HINT", "")
   agent = CodexCodingAgent({}, "oc_1", _DummyDB(), _DummyChannel())
-  out = agent._prepare_prompt("hello")
-  assert "```chart" not in out
+  assert "```chart" not in agent._developer_instructions()
 
 
 def test_claude_system_prompt_appended_to_agent_prompt():
@@ -422,9 +401,8 @@ def test_codex_writable_fork_runs_in_its_workspace(tmp_path):
   assert params["cwd"] == ws
   assert params["sandbox"] == "workspace-write"
   assert agent._turn_params("go")["sandboxPolicy"]["writableRoots"] == [git_dir]
-  # The prompt tells the model where it may write and where it may only read.
-  prompt = agent._prepare_prompt("go")
-  assert ws in prompt and project in prompt and "READ-ONLY" in prompt
+  instructions = agent._developer_instructions()
+  assert ws in instructions and project in instructions and "READ-ONLY" in instructions
 
 
 def test_a_default_codex_branch_inherits_full_access(tmp_path):
@@ -446,8 +424,7 @@ def test_a_default_codex_branch_inherits_full_access(tmp_path):
 
   assert params["cwd"] == ws
   assert params["sandbox"] == "danger-full-access"
-  prompt = agent._prepare_prompt("go")
-  assert "inheriting this session's settings" in prompt
+  assert "inheriting this session's settings" in agent._developer_instructions()
 
 
 def test_control_codex_fork_without_a_workspace_stays_read_only(tmp_path):
@@ -462,25 +439,6 @@ def test_control_codex_fork_without_a_workspace_stays_read_only(tmp_path):
   assert params["cwd"] == str(tmp_path / "proj")
   assert params["sandbox"] == "read-only"
   assert "sandboxPolicy" not in agent._turn_params("go")
-
-
-def test_a_cleared_codex_fork_gets_its_isolation_directive_again():
-  """A fork's directives ride the FIRST turn of a Codex thread. `/clear` in a
-  branch resets with resume="" — a brand-new thread that inherits nothing —
-  so reset must re-arm them, or the fresh thread never learns it runs in an
-  isolated workspace and must never touch the project."""
-  agent = CodexCodingAgent({}, "oc_1", _DummyDB(), _DummyChannel(),
-                           read_only=True)
-  first = agent._prepare_prompt("hi")
-  assert "FORK MODE — read-only branch" in first
-  # Later turns of the SAME thread carry the directive via thread context,
-  # so it is (correctly) not re-injected.
-  agent._session_id = "sess-1"
-  assert "FORK MODE" not in agent._prepare_prompt("next")
-
-  asyncio.run(agent.reset("/proj", "m", resume=""))
-  again = agent._prepare_prompt("after clear")
-  assert "FORK MODE — read-only branch" in again
 
 
 def test_claude_official_and_deepseek_get_different_native_options(monkeypatch):

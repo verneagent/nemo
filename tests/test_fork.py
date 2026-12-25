@@ -781,6 +781,7 @@ def test_a_fork_working_card_uses_the_entity_transport(tmp_path):
     assert "fork says hi" in str(done)
     assert done["body"]["elements"][0]["header"]["title"]["content"].startswith(
       "Worked for ")
+    assert done["body"]["elements"][-1]["content"] == "fork says hi"
   asyncio.run(_run())
 
 

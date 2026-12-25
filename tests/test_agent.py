@@ -3565,7 +3565,7 @@ def test_shell_complex_command_e2e_injects_real_subprocess_result(tmp_path):
   )
 
 
-def test_main_loop_threads_agent_through_db_calls(tmp_path):
+def test_main_loop_saves_the_agent_session_and_only_displays_usage(tmp_path):
   """Per-agent session storage requires the daemon's --agent to
   reach both db.get_sdk_session_id (resume lookup at startup) and
   db.set_sdk_session_id (write back from DoneEvent.session_id). A
@@ -3593,6 +3593,7 @@ def test_main_loop_threads_agent_through_db_calls(tmp_path):
   class _SessionEmittingAgent(_FakeAgent):
     async def run_turn(self, _prompt, on_event):
       def _emit():
+        on_event(ProgressEvent(kind="tool", summary="Read a.py"))
         on_event(AnswerEvent("ok"))
         # Non-empty session_id is what triggers set_sdk_session_id.
         on_event(DoneEvent(cost=0.01, usage={"input_tokens": 1},
@@ -3600,8 +3601,13 @@ def test_main_loop_threads_agent_through_db_calls(tmp_path):
       await asyncio.to_thread(_emit)
       return 0.01, {"input_tokens": 1}
 
+  class _TurnChannel(_QueuedChannel):
+    async def update_card(self, card_id, card):
+      self.cards.append(card)
+      return card_id
+
   agent = _SessionEmittingAgent()
-  queued = _QueuedChannel("oc_test", [
+  queued = _TurnChannel("oc_test", [
     IncomingMessage(
       event_type="im.message.receive_v1",
       chat_id="oc_test", sender_id="ou_user",
@@ -3637,6 +3643,9 @@ def test_main_loop_threads_agent_through_db_calls(tmp_path):
   # Write path: DoneEvent.session_id reaches the codex column, not a
   # agent-blind one. Default endpoint stays under endpoint_key="".
   assert ("oc_test", "codex-thread-xyz", "codex", "") in recorded_set, recorded_set
+  done = next(card for card in queued.cards if cards.is_done_card(card))
+  assert done["body"]["elements"][-1]["content"] == (
+    "<font color='grey'>i 1 · cr 0 · o 0</font>")
 
 
 _PRE_CLEAR_SESSION = "0cacc878-12e4-4c46-bdfe-0d5c76f97fd4"
@@ -4660,7 +4669,6 @@ def _run_fallback(channel, final_text="answer body", compact_notice="",
     thinking=thinking or [],
     elapsed=1,
     usage={"input_tokens": 1},
-    session_id="sess_x",
     await_channel=lambda x: x,
     register_msg=lambda msg_id, chat_id: register_calls.append((msg_id, chat_id)),
     compact_notice=compact_notice,
@@ -4706,6 +4714,17 @@ def test_done_card_full_body_success_single_update():
   result = _run_fallback(channel)
   assert result.message_id == "om_card1"
   assert len(channel.calls) == 1
+
+
+def test_control_legacy_done_footer_displays_the_session_prefix(monkeypatch):
+  usage_text = cards._usage_text
+  monkeypatch.setattr(cards, "_usage_text",
+                      lambda usage: f"{usage_text(usage)} | session: codex-th")
+  channel = _FakeUpdateChannel(outcomes=["om_card1"])
+  _run_fallback(channel)
+  _, card = channel.calls[0]
+  assert card["body"]["elements"][-1]["content"] == (
+    "<font color='grey'>i 1 · cr 0 · o 0 | session: codex-th</font>")
 
 
 def test_done_card_fallback_preserves_compact_notice():

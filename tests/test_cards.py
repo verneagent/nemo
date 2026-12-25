@@ -361,14 +361,14 @@ def test_done_card_with_huge_timeline_not_oversized():
   card = build_turn_card(
     "done", body="All 5 phases complete and committed.",
     steps=_huge_single_group(), elapsed=9000,
-    usage={"input_tokens": 6}, session_id="262948fd",
+    usage={"input_tokens": 6},
   )
   assert is_card_oversized(card) is False
   assert "All 5 phases complete" in json.dumps(card, ensure_ascii=False)
 
 
 def test_is_card_oversized_for_huge_body():
-  big = build_turn_card("done", body="Z" * 40000, elapsed=1, session_id="x")
+  big = build_turn_card("done", body="Z" * 40000, elapsed=1)
   assert is_card_oversized(big) is True
   assert card_content_bytes(big) > LARK_CARD_BYTE_LIMIT
 
