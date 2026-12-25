@@ -193,6 +193,7 @@ def test_codex_developer_instructions_include_configured_prompt_and_card_hint():
   instructions = agent._developer_instructions()
   assert "Be extra polite." in instructions
   assert "```chart" in instructions and "```fold" in instructions
+  assert "Avoid local Markdown links and :codex-file-citation directives in Lark." in instructions
 
 
 def test_codex_developer_instructions_teach_marked_diffs():

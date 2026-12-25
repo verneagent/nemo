@@ -152,6 +152,11 @@ CARD_RENDERING_HINT = (
   "Inline Markdown images require an uploaded Feishu image key. To show a "
   "local image, send it with the available image tool and describe it in the "
   "reply. Keep local paths out of Markdown image syntax.\n"
+  "For local files, give the filename and save location in plain text. "
+  "Use inline code for paths and source locations, for example `src/app.py:42`. "
+  "Avoid local Markdown links and :codex-file-citation directives in Lark. "
+  "When the user asks for a file in Lark, use an available attachment tool "
+  "and confirm delivery after it succeeds.\n"
   "Markdown tables need the | --- | separator row after the header; one "
   "markdown block renders at most 4 tables (we split the rest "
   "automatically)."
@@ -362,7 +367,7 @@ def _sanitize_markdown_keep_newlines(text: str) -> str:
 
 def _sanitize_markdown(text: str) -> str:
   """Same as above but collapses newlines (for inline truncated rendering)."""
-  text = _normalize_markdown_images(text)
+  text = _normalize_file_references(_normalize_markdown_images(text))
   return " ".join(_sanitize_markdown_keep_newlines(text).split("\n"))
 
 
@@ -698,10 +703,11 @@ def _outside_fences(text: str) -> list[tuple[bool, str]]:
   return [(kind, "\n".join(lines)) for kind, lines in segments]
 
 
+_MARKDOWN_TARGET = r"<[^>\n]*>|(?:[^()\n]|\([^()\n]*\))*"
 _MARKDOWN_IMAGE_RE = re.compile(
   rf"{_INLINE_CODE_SPAN_RE.pattern}|"
   r"(?<!\\)!\[(?P<alt>[^\]\n]*)\]"
-  r"\((?P<target><[^>\n]*>|(?:[^()\n]|\([^()\n]*\))*)\)")
+  rf"\((?P<target>{_MARKDOWN_TARGET})\)")
 _LARK_IMAGE_KEY_RE = re.compile(r"img_[A-Za-z0-9_-]+")
 
 
@@ -721,6 +727,72 @@ def _normalize_markdown_images(text: str, *, as_text: bool = False) -> str:
 
   return "\n".join(
     chunk if inside else _MARKDOWN_IMAGE_RE.sub(_caption, chunk)
+    for inside, chunk in _outside_fences(text))
+
+
+_CODEX_FILE_CITATION = ":codex-file-citation"
+_CODEX_CITATION_OPEN = rf"{_CODEX_FILE_CITATION}(?:\[codex-file-citation\])?\{{"
+_CITATION_QUOTED = r'"(?:\\[^\n]|[^"\\\n])*"' r"|'(?:\\[^\n]|[^'\\\n])*'"
+_CITATION_VALUE = rf"{_CITATION_QUOTED}|[^\s{{}}\"']+"
+_CITATION_ATTRIBUTE_RE = re.compile(rf"(?P<key>\w+)\s*=\s*(?P<value>{_CITATION_VALUE})")
+_FILE_REFERENCE_RE = re.compile(
+  r"(?<!`)(?P<ticks>`+)(?!`)[^\n]*?(?<!`)(?P=ticks)(?!`)"
+  r"|\\[\[!:]"  # Escaped markup is literal.
+  rf"|(?P<image>!)?\[(?:\\[^\n]|[^\]\\\n])*\]\((?P<target>{_MARKDOWN_TARGET})\)"
+  # Skip braces inside quoted attributes, such as a filename containing }.
+  rf"|{_CODEX_CITATION_OPEN}(?P<citation>(?:[^{{}}\"'\n]|{_CITATION_QUOTED})*)\}}"
+)
+_LOCAL_LINK_TARGET_RE = re.compile(
+  r"(?:/(?!/)|~/|\.{1,2}/|[A-Za-z]:[/\\]|\\\\|file:|sandbox:/)", re.IGNORECASE)
+_PARTIAL_CITATION_RE = re.compile(
+  rf"{_CODEX_CITATION_OPEN}[^}}\n]*\Z|(?P<prefix>:codex-file[-a-z]*)\Z")
+
+
+def _reference_as_code(value: str) -> str:
+  ticks = "`" * (1 + max((len(run) for run in re.findall(r"`+", value)), default=0))
+  if len(ticks) > 1:
+    return f"{ticks} {value} {ticks}"
+  return f"`{value}`"
+
+
+def _normalize_file_references(text: str, *, streaming: bool = False) -> str:
+  """Render local file references as copyable text outside code examples."""
+  if "](" not in text and ":codex-file" not in text:
+    return text
+
+  def replace(match: re.Match[str]) -> str:
+    if (target := match["target"]) is not None and match["image"] is None:
+      path = target.strip().removeprefix("<").removesuffix(">").strip()
+      if _LOCAL_LINK_TARGET_RE.match(path):
+        return _reference_as_code(path)
+    if (citation := match["citation"]) is not None:
+      attributes = {}
+      for attribute in _CITATION_ATTRIBUTE_RE.finditer(citation):
+        value = attribute["value"]
+        if value.startswith(('"', "'")):
+          quote = value[0]
+          value = value[1:-1].replace(f"\\{quote}", quote)
+        attributes[attribute["key"]] = value
+      if path := attributes.get("path", "").strip():
+        if attributes.get("purpose") == "output":
+          path = path.replace("\\", "/").rsplit("/", 1)[-1] or path
+        elif (line := attributes.get("line_range_start", "")).isdigit():
+          path = f"{path}:{line}"
+        return _reference_as_code(path)
+    return match[0]
+
+  def normalize(chunk: str) -> str:
+    # Match known syntax as a whole, including protected spans, before
+    # suppressing a pending directive at the end of a live answer.
+    if streaming and (partial := _PARTIAL_CITATION_RE.search(chunk)):
+      prefix = partial["prefix"] or ""
+      if _CODEX_FILE_CITATION.startswith(prefix) and not any(
+          m.end() > partial.start() for m in _FILE_REFERENCE_RE.finditer(chunk)):
+        chunk = chunk[:partial.start()]
+    return _FILE_REFERENCE_RE.sub(replace, chunk)
+
+  return "\n".join(
+    chunk if inside else normalize(chunk)
     for inside, chunk in _outside_fences(text))
 
 
@@ -1300,8 +1372,7 @@ def _split_overflow_tables(content: str) -> list[str]:
 def _container_children(payload: str, depth: int) -> list[JsonObject]:
   """Render a container's body; nested containers stop at the depth cap."""
   if depth >= _MAX_RICH_DEPTH:
-    content = _balance_font_tags(
-      _normalize_inline_html(_normalize_markdown_images(payload))).strip("\n")
+    content = _balance_font_tags(_normalize_card_markdown(payload)).strip("\n")
     return [{"tag": "markdown", "content": content}] if content.strip() else []
   return rich_elements(payload, depth=depth + 1)
 
@@ -1392,6 +1463,12 @@ def _fold_element(info: str, payload: str, depth: int) -> JsonObject:
   }
 
 
+def _normalize_card_markdown(text: str, *, streaming: bool = False) -> str:
+  text = _normalize_markdown_images(text)
+  text = _normalize_file_references(text, streaming=streaming)
+  return _normalize_inline_html(text)
+
+
 def rich_elements(text: str, *, depth: int = 0) -> list[JsonObject]:
   """Render a reply as card elements.
 
@@ -1404,7 +1481,7 @@ def rich_elements(text: str, *, depth: int = 0) -> list[JsonObject]:
   for kind, info, payload in _split_rich_fences(
       _normalize_html_containers(text)):
     if kind == "markdown":
-      payload = _normalize_inline_html(_normalize_markdown_images(payload))
+      payload = _normalize_card_markdown(payload)
       foreign = _foreign_html_tags(payload)
       if foreign:
         logger.warning(
@@ -2124,7 +2201,7 @@ def entity_answer_content(answer: str = "") -> str:
   """Render the live preview or the blank placeholder required by Lark."""
   # The live reveal writes the model's text straight into a markdown
   # element, so apply the same inline formatting as the final card.
-  return _normalize_inline_html(_normalize_markdown_images(answer)) or " "
+  return _normalize_card_markdown(answer, streaming=True) or " "
 
 
 #: How much of the newest thinking text the preview line carries. One

@@ -1708,6 +1708,69 @@ def test_control_without_image_normalization_feishu_receives_the_local_path():
     assert rich_elements(_LOCAL_IMAGE)[0]["content"] == _LOCAL_IMAGE
 
 
+_ACSM_PATH = "/Users/example/Downloads/ACSM - Resistance Training Position Stand 2026.pdf"
+_NSCA_CITATION = (
+  ':codex-file-citation{path="/Users/example/Downloads/'
+  'NSCA - Foundations of Fitness Programming.pdf" purpose="output"}'
+)
+_NSCA_SITE = "[NSCA 官方页面](https://www.nsca.com/education/tools-and-resources)"
+
+
+@pytest.mark.parametrize(("reference", "expected"), [
+  (f"[打开 ACSM PDF]({_ACSM_PATH})", f"`{_ACSM_PATH}`"),
+  (f"[打开 ACSM PDF](<{_ACSM_PATH}>)", f"`{_ACSM_PATH}`"),
+  (_NSCA_CITATION, "`NSCA - Foundations of Fitness Programming.pdf`"),
+])
+def test_local_file_references_render_in_preview_answer_and_timeline(reference, expected):
+  body = f"已保存 {reference}\n\n{_NSCA_SITE}"
+  rendered = f"已保存 {expected}\n\n{_NSCA_SITE}"
+  timeline_text = f"已保存 {expected} {_NSCA_SITE}"
+  step = ThinkingStep("answer", body)
+  assert entity_answer_content(body) == rendered
+  assert entity_step_element(0, step)["content"] == timeline_text
+
+  done = build_turn_card("done", body=body, steps=[step])
+  timeline, answer = done["body"]["elements"][:2]
+  assert timeline["elements"][0]["content"] == timeline_text
+  assert answer["content"] == rendered
+
+
+def test_control_without_file_reference_normalization_both_forms_reach_lark():
+  body = f"[打开 ACSM PDF]({_ACSM_PATH})\n\n{_NSCA_CITATION}"
+  with mock.patch("nemo.cards._normalize_file_references", side_effect=lambda text, **_: text):
+    assert entity_answer_content(body) == body
+    assert rich_elements(body)[0]["content"] == body
+    assert _NSCA_CITATION in entity_step_element(0, ThinkingStep("answer", body))["content"]
+
+
+def test_file_reference_normalization_preserves_code_and_remote_links():
+  local_link = r"[local](C:\work\notes.pdf)"
+  body = (f"``{local_link} and {_NSCA_CITATION}``\n\n"
+          f"```md\n{local_link}\n{_NSCA_CITATION}\n```\n\n"
+          rf"\{local_link} \{_NSCA_CITATION}" "\n\n"
+          "[Lark](lark://client/chat/open) [Web](//example.com/file.pdf)")
+  assert entity_answer_content(body) == body
+  assert rich_elements(body)[0]["content"] == body
+
+
+def test_file_references_in_fold_keep_paths_and_source_lines():
+  body = ("```fold Files\n"
+          "[download](file:///tmp/report.pdf) [workspace](./src/app.py:42)\n"
+          ':codex-file-citation[codex-file-citation]{path="src/{archive}/app.py" '
+          'purpose="source" line_range_start=42}\n```')
+  fold = rich_elements(body)[0]
+  assert fold["elements"][0]["content"] == (
+    "`file:///tmp/report.pdf` `./src/app.py:42`\n`src/{archive}/app.py:42`")
+
+
+def test_live_preview_holds_an_unfinished_file_citation():
+  start = '已保存 :codex-file-citation{path="/tmp/Report.pdf"'
+  assert entity_answer_content("已保存 :codex-file-cit") == "已保存 "
+  assert entity_answer_content(start) == "已保存 "
+  assert entity_answer_content(start + ' purpose="output"}') == "已保存 `Report.pdf`"
+  assert rich_elements(start)[0]["content"] == start
+
+
 def test_horizontal_bar_fields_are_corrected_when_reversed():
   """Horizontal bars need xField=value / yField=category.
 
