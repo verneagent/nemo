@@ -1415,6 +1415,54 @@ def test_progress_refresh_preserves_the_clock_and_preview():
   assert _entity_answer_text(stored) == "recent preview"
 
 
+def _tick_with_answer_summary():
+  channel = _entity_channel()
+  working = build_entity_working_card(summary="检查首页预览", has_tool_calls=True)
+  ref, entity = _register_entity_card(channel, working)
+  title = "Working for 4s"
+
+  async def scenario():
+    await channel.tick_entity_clock(ref, title, preview="reasoning")
+    entity.set_settings.assert_not_called()
+    await channel.tick_entity_clock(ref, title, answer_summary="可以独立设置会话摘要。")
+    await channel.tick_entity_clock(ref, "Working for 5s", answer_summary="可以独立设置会话摘要。")
+    await channel.update_turn_card(ref, build_entity_working_card(
+      summary="检查首页预览", current_tool="Read", has_tool_calls=True))
+
+  asyncio.run(scenario())
+  return channel, ref, entity
+
+
+def test_working_summary_refreshes_in_place_and_done_replaces_it():
+  channel, ref, entity = _tick_with_answer_summary()
+  entity.set_settings.assert_called_once_with(
+    {"config": {"summary": {"content": "可以独立设置会话摘要。"}}})
+  entity.update_whole.assert_not_called()
+  stored = channel._cardkit_entities[ref.message_id][1]
+  assert stored["config"]["summary"]["content"] == "可以独立设置会话摘要。"
+  assert stored["body"]["elements"][0]["header"] == timeline_header("Working for 5s")
+
+  done = build_turn_card("done", body="首页现在显示最终答复。", elapsed=6, has_tool_calls=True)
+
+  async def finish():
+    assert await channel.update_turn_card(ref, done, force=True) == ref
+    await channel.tick_entity_clock(ref, "Working for 7s", answer_summary="stale excerpt")
+
+  asyncio.run(finish())
+  entity.update_whole.assert_called_once_with(done)
+  assert entity.set_settings.call_count == 1
+  stored = channel._cardkit_entities[ref.message_id][1]
+  assert stored["config"]["summary"]["content"] == "首页现在显示最终答复。"
+
+
+def test_control_without_summary_patch_working_summary_stays_on_the_prompt(monkeypatch):
+  monkeypatch.setattr(LarkChannel, "_patch_turn_summary", mock.AsyncMock())
+  channel, ref, entity = _tick_with_answer_summary()
+  entity.set_settings.assert_not_called()
+  stored = channel._cardkit_entities[ref.message_id][1]
+  assert stored["config"]["summary"]["content"] == "检查首页预览"
+
+
 _CARDKIT_TIMEOUT = {"code": 2200, "msg": "Gateway timeout. Please try again later."}
 
 

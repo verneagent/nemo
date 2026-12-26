@@ -130,6 +130,8 @@ class IncomingMessage:
   # bypasses the human-sender authorization + need_mention filters for
   # these so they reach the SDK as a normal turn.
   is_internal: bool = False
+  # Original message text as shown by the channel, before prompt enrichment.
+  display_text: str | None = None
 
 
 class Channel(ABC):
@@ -193,9 +195,10 @@ class Channel(ABC):
 
   async def tick_entity_clock(
     self, ref: CardRef, title: str, *, preview: str | None = None,
+    answer_summary: str = "",
   ) -> bool:
-    """Refresh the live timeline title and any coalesced preview."""
-    del ref, title, preview
+    """Refresh the timeline title, live preview and conversation-list summary."""
+    del ref, title, preview, answer_summary
     return False
 
   async def send_turn_card(self, chat_id: str, card: JsonObject) -> CardRef:

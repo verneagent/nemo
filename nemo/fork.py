@@ -231,6 +231,7 @@ def merge_button_label(target: str) -> str:
 class _ForkInput:
   prompt: str
   message_id: str
+  prompt_summary: str = ""
   run_as_turn: bool = True
   watch_wake: bool = False
   receipt: SteerReceipt | None = None
@@ -698,13 +699,15 @@ class _ForkRenderer:
 
   def __init__(self, channel: Channel, sess: ForkSession,
                loop: asyncio.AbstractEventLoop,
-               clear_ack: Callable[[], Awaitable[None]] | None = None):
+               clear_ack: Callable[[], Awaitable[None]] | None = None,
+               *, prompt_summary: str = ""):
     self._ch = channel
     self._sess = sess
     self._loop = loop
     # Clears the message's THINKING reaction once the working card exists —
     # same point the main turn drops its ack (`_ensure_card` → `_clear_ack`).
     self._clear_ack = clear_ack
+    self._prompt_summary = prompt_summary
     self._steps: list[cards.ThinkingStep] = []
     self.has_tool_calls = False
     self.steer_answers: list[str] = []
@@ -769,6 +772,7 @@ class _ForkRenderer:
         has_tool_calls=self.has_tool_calls,
         current_tool=self._status_tool,
         chat_id=self._sess.chat_id,
+        summary=self._live.summary or self._prompt_summary,
         stop_action=f"fork_stop:{self._sess.thread_id}")
     # stopping / stopped / error are terminal phase renders: they carry no
     # answer element, so the entity transport degrades them to one whole PUT.
@@ -888,7 +892,7 @@ class _ForkRenderer:
     return await self._ch.tick_entity_clock(
       ref,
       cards.turn_duration_title(self._elapsed(), has_tool_calls=self.has_tool_calls),
-      preview=self._preview)
+      preview=self._preview, answer_summary=self._live.summary)
 
   def start_clock(self) -> "asyncio.Task[None]":
     """Arm the elapsed ticker for this turn.
@@ -1507,6 +1511,7 @@ class ForkManager:
 
   def route(
     self, thread_id: str, prompt: str, message_id: str = "", *, steer: bool = True,
+    prompt_summary: str | None = None,
   ) -> bool:
     """Route a follow-up message (already known to be in this fork's thread)
     to a new fork turn. Returns False if the thread is not a live fork.
@@ -1535,7 +1540,8 @@ class ForkManager:
     # A real user message resets the watch wake-up budget (mirrors the main
     # chat's IdleTurnBudget reset on any genuine message).
     sess.watch_wake_turns = 0
-    self._spawn_turn(sess, prompt, message_id=message_id, steer=steer)
+    self._spawn_turn(sess, prompt, message_id=message_id, steer=steer,
+                     prompt_summary=prompt_summary)
     return True
 
   def wake_for_watch(self, watch: Watch) -> None:
@@ -1672,9 +1678,11 @@ class ForkManager:
 
   def _spawn_turn(
     self, sess: ForkSession, prompt: str, message_id: str = "", *,
-    steer: bool = False, watch_wake: bool = False,
+    steer: bool = False, watch_wake: bool = False, prompt_summary: str | None = None,
   ) -> None:
-    followup = _ForkInput(prompt, message_id, watch_wake=watch_wake)
+    if prompt_summary is None:
+      prompt_summary = "" if watch_wake else cards.turn_summary(prompt)
+    followup = _ForkInput(prompt, message_id, prompt_summary=prompt_summary, watch_wake=watch_wake)
     steering = sess.steering
     if steer and steering is not None and steering.accepting and not sess.interrupt_requested:
       steering.followups.append(followup)
@@ -1845,7 +1853,8 @@ class ForkManager:
       log.info("fork turn start: thread=%s", sess.thread_id)
       sess.interrupt_requested = False
       renderer = _ForkRenderer(
-        self._ch, sess, self._loop, clear_ack=_clear_ack)
+        self._ch, sess, self._loop, clear_ack=_clear_ack,
+        prompt_summary=followup.prompt_summary)
       sess.renderer = renderer
       # Same cadence as the main turn: the timeline title is repainted
       # on a fixed clock, not only when an event happens to arrive.

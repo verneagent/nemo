@@ -155,7 +155,7 @@ class _ThreadChannel:
     self.streamed.append((ref.message_id, text))
     return ref
 
-  async def tick_entity_clock(self, ref, content, *, preview=None):
+  async def tick_entity_clock(self, ref, content, *, preview=None, answer_summary=""):
     if not ref.card_id:
       return False
     self.ticks.append((ref.message_id, content))
@@ -517,8 +517,8 @@ def test_control_without_the_message_id_a_branch_message_gets_no_reaction(
     mgr = _mgr(ch, [], tmp_path)
     real_spawn = ForkManager._spawn_turn
 
-    def _drop_message_id(self, sess, prompt, message_id="", *, steer=False):
-      real_spawn(self, sess, prompt, steer=steer)
+    def _drop_message_id(self, sess, prompt, message_id="", *, steer=False, prompt_summary=None):
+      real_spawn(self, sess, prompt, steer=steer, prompt_summary=prompt_summary)
 
     with mock.patch.object(ForkManager, "_spawn_turn", _drop_message_id):
       await mgr.open(isolated=False, main_agent=_GatedMainAgent(agent),
@@ -1002,15 +1002,15 @@ class _ManyStepMainAgent(_FakeMainAgent):
 def _rollover_test_limit() -> int:
   """A byte cap that fits the 2-step working card and the 3-step active
   view (two tools + the answer) but is exceeded by three progress steps."""
-  def _card(steps, tool):
+  def _card(steps, tool, summary="go"):
     return cards.card_content_bytes(cards.build_working_card(
-      steps=steps, current_tool=tool, chat_id="oc_test",
+      steps=steps, current_tool=tool, chat_id="oc_test", summary=summary,
       stop_action="fork_stop:omt_1"))
   s1, s2, s3, s4 = (
     cards.ThinkingStep("tool", f"step-{i}") for i in range(1, 5))
   limit = max(
     _card([s1, s2], "step-2"),
-    _card([s3, s4, cards.ThinkingStep("answer", "fork final answer")], ""))
+    _card([s3, s4, cards.ThinkingStep("answer", "fork final answer")], "", "fork final answer"))
   assert _card([s1, s2, s3], "step-3") > limit
   return limit
 
@@ -1050,6 +1050,7 @@ def test_a_fork_card_rolls_over_before_it_outgrows_larks_cap(
   assert len(working) == 2, "the turn must roll over onto a second card"
   assert all(anchor == "om_t1" for anchor, _ in working)
   first_card, second_card = working[0][1], working[1][1]
+  assert first_card["config"]["summary"]["content"] == "go"
   rendered_first, rendered_second = str(first_card), str(second_card)
 
   # The frozen part carries an "Earlier progress · part 1" header and was
@@ -1077,6 +1078,7 @@ def test_a_fork_card_rolls_over_before_it_outgrows_larks_cap(
   assert later and all(mid == "om_t3" for mid in later)
   done_mid, done = ch.updates[-1]
   assert done_mid == "om_t3"
+  assert done["config"]["summary"]["content"] == "fork final answer"
   done_rendered = str(done)
   assert "fork final answer" in done_rendered
   assert "step-3" in done_rendered and "step-4" in done_rendered
@@ -1118,7 +1120,7 @@ def test_control_without_the_transport_choice_a_fork_card_has_a_header(
   fork card regains the header — proving the selection is what removes it."""
   from nemo import fork as fork_module
 
-  def _legacy_only(*, elapsed=0, **kwargs):
+  def _legacy_only(*, elapsed=0, summary="", **kwargs):
     return fork_module.cards.build_turn_card(
       "working", elapsed=elapsed, **kwargs)
 
@@ -3748,8 +3750,9 @@ def _exercise_watch_wake_steering(tmp_path, monkeypatch, *, allow_watch_steer):
   if allow_watch_steer:
     spawn = ForkManager._spawn_turn
 
-    def drop_watch_origin(self, sess, prompt, message_id="", *, steer=False, watch_wake=False):
-      spawn(self, sess, prompt, message_id, steer=steer)
+    def drop_watch_origin(self, sess, prompt, message_id="", *, steer=False,
+                          watch_wake=False, prompt_summary=None):
+      spawn(self, sess, prompt, message_id, steer=steer, prompt_summary=prompt_summary)
 
     monkeypatch.setattr(ForkManager, "_spawn_turn", drop_watch_origin)
 

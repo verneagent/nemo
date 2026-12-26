@@ -376,6 +376,7 @@ def _to_incoming(
     operator_id=event.operator_id,
     raw=dict(event.raw),
     is_internal=event.is_internal,
+    display_text=event.text,
   )
 
 
@@ -1049,6 +1050,12 @@ class LarkChannel(Channel):
       incoming_timeline = _entity_element(card, TIMELINE_ELEMENT_ID)
       if stored_timeline is not None and incoming_timeline is not None:
         incoming_timeline["header"] = stored_timeline["header"]
+        stored_config, incoming_config = stored.get("config"), card.get("config")
+        if (isinstance(stored_config, dict) and "summary" in stored_config
+            and isinstance(incoming_config, dict)):
+          # The clock owns the applied summary. A working redraw may carry
+          # an earlier value, or a new one that has not been patched yet.
+          card["config"] = {**incoming_config, "summary": stored_config["summary"]}
       plan = plan_entity_update(stored, card)
       if plan["kind"] == "none":
         return ref
@@ -1135,8 +1142,9 @@ class LarkChannel(Channel):
 
   async def tick_entity_clock(
     self, ref: CardRef, title: str, *, preview: str | None = None,
+    answer_summary: str = "",
   ) -> bool:
-    """Patch the timeline title and catch up a coalesced preview if needed.
+    """Patch the duration, coalesced preview and conversation-list summary.
 
     Only working cards have an addressable timeline. Skip finalized parts
     so the next tick can follow a rollover to its new card.
@@ -1171,6 +1179,8 @@ class LarkChannel(Channel):
               entity.patch_element, ANSWER_ELEMENT_ID, {"content": content},
               source="clock-preview")
             _entity_set_answer(stored, content)
+        if answer_summary:
+          await self._patch_turn_summary(entity, stored, answer_summary)
       except CardKitDegradedError as e:
         log.warning("elapsed clock: entity %s degraded (%s) — stopping clock",
                     entity.card_id, e)
@@ -1190,6 +1200,16 @@ class LarkChannel(Channel):
                   type(e).__name__, e)
         return True
       return True
+
+  async def _patch_turn_summary(
+    self, entity: CardEntity, card: JsonObject, text: str,
+  ) -> None:
+    """Update an applied summary under the caller's entity write lock."""
+    config = card.get("config")
+    summary = {"content": text}
+    if isinstance(config, dict) and config.get("summary") != summary:
+      await asyncio.to_thread(entity.set_settings, {"config": {"summary": summary}})
+      card["config"] = {**config, "summary": summary}
 
   def _entity_write_lock(self, message_id: str) -> asyncio.Lock:
     """Per-message lock serialising every write to one entity."""

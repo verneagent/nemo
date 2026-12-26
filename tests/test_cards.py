@@ -2700,7 +2700,15 @@ def test_a_card_declares_the_panel_tints_it_uses():
 def test_a_card_without_panels_declares_no_custom_colors():
   card = build_turn_card("done", body="plain text", elapsed=1)
   assert "style" not in card["config"]
-  assert card["config"] == {"update_multi": True}
+  assert card["config"]["update_multi"] is True
+
+
+def test_done_summary_uses_visible_answer_prose_instead_of_the_duration():
+  card = build_turn_card(
+    "done", body="unused", elapsed=15, has_tool_calls=True,
+    body_segments=["```json\n{}\n```", "## **完成**\n看 [记录](https://example.com) 和 `日志`。"])
+  assert card["config"]["summary"] == {"content": "完成 看 记录 和 日志。"}
+  assert "Worked for 15s" in card["body"]["elements"][0]["content"]
 
 
 def test_every_panel_tint_a_card_references_is_declared_in_its_config():

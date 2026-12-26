@@ -2204,6 +2204,28 @@ def entity_answer_content(answer: str = "") -> str:
   return _normalize_card_markdown(answer, streaming=True) or " "
 
 
+_TURN_SUMMARY_CHARS = 100
+_SUMMARY_LINK_RE = re.compile(rf"!?\[([^\]\n]*)\]\((?:{_MARKDOWN_TARGET})\)")
+_SUMMARY_LINE_PREFIX_RE = re.compile(r"^\s*(?:#{1,6}|>|[-+*]|\d+[.)])\s+", re.MULTILINE)
+
+
+def turn_summary(text: str) -> str:
+  """A short plain-text excerpt for the Lark conversation list."""
+  chunks = _split_rich_fences(_normalize_html_containers(text[:4096]))
+  prose = "\n".join(
+    chunk for kind, _, payload in chunks if kind != "chart"
+    for fenced, chunk in _outside_fences(payload) if not fenced)
+  prose = _normalize_file_references(prose, streaming=True)
+  prose = _SUMMARY_LINK_RE.sub(r"\1", prose)
+  prose = _SUMMARY_LINE_PREFIX_RE.sub("", prose)
+  prose = _INLINE_TAG_STRIP_RE.sub("", prose)
+  prose = prose.replace("**", "").replace("`", "")
+  summary = " ".join(_sanitize_markdown_keep_newlines(prose).split())
+  if len(summary) > _TURN_SUMMARY_CHARS:
+    return summary[:_TURN_SUMMARY_CHARS - 1].rstrip() + "…"
+  return summary
+
+
 #: How much of the newest thinking text the preview line carries. One
 #: glanceable line on a phone; the timeline holds the full text.
 THINKING_PREVIEW_CHARS = 160
@@ -2313,6 +2335,7 @@ def build_entity_working_card(
   compact_notice: str = "",
   answered_questions: list["AnsweredQuestion"] | None = None,
   pending_question: "PendingQuestion | None" = None,
+  summary: str = "",
 ) -> JsonObject:
   """Build the working-phase card for the CardKit entity transport.
 
@@ -2364,12 +2387,14 @@ def build_entity_working_card(
     "content": entity_compact_content(compact_notice),
   })
   elements.append(_stop_button(chat_id, stop_action))
+  config = _card_config(elements)
+  config["summary"] = {"content": summary or "Working…"}
   return {
     "schema": "2.0",
     # No header on purpose — see the docstring: a header can only change via
     # a whole PUT, and a PUT collapses the Thinking panel the user opened.
     "body": {"direction": "vertical", "elements": elements},
-    "config": _card_config(elements),
+    "config": config,
   }
 
 
@@ -2403,6 +2428,7 @@ def build_working_card(
   compact_notice: str = "",
   answered_questions: list["AnsweredQuestion"] | None = None,
   pending_question: "PendingQuestion | None" = None,
+  summary: str = "",
 ) -> JsonObject:
   """Build the working-phase card — the entity card, on every path.
 
@@ -2431,6 +2457,7 @@ def build_working_card(
     compact_notice=compact_notice,
     answered_questions=answered_questions,
     pending_question=pending_question,
+    summary=summary,
   )
 
 
@@ -2615,9 +2642,13 @@ def build_turn_card(
   else:
     raise ValueError(f"Unknown phase: {phase}")
 
+  config = _card_config(elements)
+  if phase == "done":
+    excerpts = map(turn_summary, body_segments or [body])
+    config["summary"] = {"content": next(filter(None, excerpts), "Done.")}
   card: JsonObject = {
     "schema": "2.0",
-    "config": _card_config(elements),
+    "config": config,
     "body": {"direction": "vertical", "elements": elements},
   }
   if header:

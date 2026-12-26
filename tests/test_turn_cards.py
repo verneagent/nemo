@@ -13,6 +13,16 @@ def test_the_first_delta_pushes_immediately():
   assert live.text == "hello"
 
 
+def test_summary_uses_the_first_readable_answer_excerpt_and_stays_stable():
+  live = turn_cards.LiveAnswer()
+  live.on_delta("**正在查看", reset=True, now=100.0)
+  assert live.summary == ""
+  live.on_answer("**正在查看相关文件。**", now=101.0)
+  assert live.summary == "正在查看相关文件。"
+  live.on_delta("接下来" * 50, reset=True, now=102.0)
+  assert live.summary == "正在查看相关文件。"
+
+
 def test_a_burst_is_coalesced_between_pushes():
   live = turn_cards.LiveAnswer()
   live.on_delta("a", reset=True, now=100.0)

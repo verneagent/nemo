@@ -1230,6 +1230,14 @@ def _build_working_card(
   return cards.build_working_card(chat_id=chat_id, elapsed=elapsed, **kwargs)
 
 
+def _prompt_summary(message: IncomingMessage, bot_open_id: str) -> str:
+  if message.is_internal:
+    return ""
+  text = message.display_text if message.display_text is not None else message.text
+  visible = messages.strip_mentions_preserve_newlines(text, [message], bot_open_id=bot_open_id)
+  return cards.turn_summary(messages.strip_parent_quote(visible))
+
+
 def _update_done_card_with_fallback(
   *,
   channel: LarkChannel,
@@ -2935,7 +2943,8 @@ async def main_loop(
           _spawn_fork(
             fork_mgr.notice(msg.thread_id, commands.fork_refusal(arg)))
         return True
-      fork_mgr.route(msg.thread_id, fp, message_id=msg.message_id)
+      fork_mgr.route(msg.thread_id, fp, message_id=msg.message_id,
+                     prompt_summary=_prompt_summary(msg, bot_open_id))
     return True
   # One-shot flag: prepend a pacing hint to the next user prompt after an
   # SDK timeout. Cleared after use or on /clear.
@@ -4206,6 +4215,7 @@ async def main_loop(
       # or padded: no deltas → no reveal, and the answer lands whole with
       # Done (exactly as it arrived).
       _turn_live = turn_cards.LiveAnswer()
+      _turn_prompt_summary = _prompt_summary(reply, bot_open_id)
       # What the preview shows right now: the answer text as it
       # streams, or — while the model is still reasoning — a grey tail of the
       # newest thinking block (cards.thinking_preview). The answer stream, the
@@ -4326,6 +4336,7 @@ async def main_loop(
           has_tool_calls=_turn_saw_tool,
           answered_questions=list(channel.turn_ctx.answered_questions),
           pending_question=channel.turn_ctx.pending_question,
+          summary=_turn_live.summary or _turn_prompt_summary,
         )
         try:
           _adopt_turn_card(
@@ -4391,6 +4402,7 @@ async def main_loop(
           status_notice=_turn_status_notice,
           rate_limit_notice=_turn_rate_limit_notice,
           compact_notice=_turn_compact_notice,
+          summary=_turn_live.summary or _turn_prompt_summary,
           **ctx_kwargs,
         )
         try:
@@ -4431,6 +4443,7 @@ async def main_loop(
               status_notice=_turn_status_notice,
               rate_limit_notice=_turn_rate_limit_notice,
               compact_notice=_turn_compact_notice,
+              summary=_turn_live.summary or _turn_prompt_summary,
               **ctx_kwargs,
             )
             try:
@@ -4479,6 +4492,7 @@ async def main_loop(
           cards.turn_duration_title(
             int(time.time() - _turn_start), has_tool_calls=_turn_saw_tool),
           preview=_turn_preview,
+          answer_summary=_turn_live.summary,
         )
 
       # Wire the askq handler's redraw signal to _update_working. The
@@ -4777,6 +4791,7 @@ async def main_loop(
             chat_id,
             elapsed=int(time.time() - _turn_start),
             status_notice=_turn_status_notice,
+            summary="Reading the recalled session…",
             answered_questions=list(channel.turn_ctx.answered_questions),
             pending_question=channel.turn_ctx.pending_question,
           )

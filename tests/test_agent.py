@@ -189,7 +189,7 @@ class _FakeChannel:
   # The elapsed clock is always armed now; this fake has no answer element,
   # so a tick ends it. Spelled out because this fake is not a Channel
   # subclass and the conformance test below insists on it.
-  async def tick_entity_clock(self, _ref, _content, *, preview=None):
+  async def tick_entity_clock(self, _ref, _content, *, preview=None, answer_summary=""):
     return False
 
   # The remaining Channel defaults the agent loop may reach. Present so the
@@ -711,7 +711,7 @@ class _RecordingForkManager:
   async def open(self, **kwargs):
     self.opened.append(kwargs)
 
-  def route(self, thread_id, prompt, message_id=""):
+  def route(self, thread_id, prompt, message_id="", *, prompt_summary=None):
     self.routed.append((thread_id, prompt))
     return False
 
@@ -1591,7 +1591,7 @@ class _ClockChannel(_QueuedChannel):
         await asyncio.sleep(0.01)
     return await super().receive(timeout)
 
-  async def tick_entity_clock(self, _ref, content, *, preview=None):
+  async def tick_entity_clock(self, _ref, content, *, preview=None, answer_summary=""):
     self.ticks.append(content)
     self.tick_previews.append(preview)
     return True
@@ -1651,6 +1651,48 @@ def test_the_elapsed_clock_ticks_through_a_silent_turn(tmp_path):
   assert any(c in ("Working for 1s", "Working for 2s") for c in channel.ticks)
 
 
+def test_main_turn_passes_visible_prompt_and_answer_to_the_list_preview(tmp_path):
+  class _SummaryChannel(_ClockChannel):
+    def __init__(self):
+      super().__init__()
+      self._messages[0].text = "检查图片\n[image: /tmp/downloaded.png]"
+      self._messages[0].display_text = "检查图片"
+      self.saw_reasoning = asyncio.Event()
+      self.saw_answer_summary = asyncio.Event()
+      self.summary_values = []
+
+    async def send_turn_card(self, chat_id, card):
+      self.summary_values.append(card["config"]["summary"]["content"])
+      return await super().send_turn_card(chat_id, card)
+
+    async def tick_entity_clock(self, ref, content, *, preview=None, answer_summary=""):
+      if preview and "reasoning text" in preview:
+        self.summary_values.append(answer_summary)
+        self.saw_reasoning.set()
+      if answer_summary:
+        self.summary_values.append(answer_summary)
+        self.saw_answer_summary.set()
+      return True
+
+  channel = _SummaryChannel()
+
+  class _SummaryAgent(_FakeAgent):
+    async def run_turn(self, _prompt, on_event):
+      await asyncio.to_thread(on_event, ProgressEvent(
+        kind="thinking", summary="reasoning text", first=True))
+      await asyncio.wait_for(channel.saw_reasoning.wait(), timeout=5)
+      await asyncio.to_thread(on_event, AnswerEvent("**检查完成。**"))
+      await asyncio.wait_for(channel.saw_answer_summary.wait(), timeout=5)
+      await asyncio.to_thread(on_event, DoneEvent(cost=0.0, usage={}))
+      return 0.0, {}
+
+  _run_clock_turn(tmp_path, channel, agent=_SummaryAgent())
+
+  assert channel.summary_values[0] == "检查图片"
+  assert "" in channel.summary_values[1:]
+  assert channel.summary_values[-1] == "检查完成。"
+
+
 def test_control_without_the_clock_a_silent_turn_produces_no_repaint(tmp_path):
   """Permanent control: disarm the ticker and the SAME turn repaints nothing
   between its first event and Done — the frozen-then-leaping line the user
@@ -1681,7 +1723,7 @@ def _clock_write_order_at_turn_end(tmp_path) -> list[str]:
       await self.final_started.wait()
       self.writes.append("clock PATCH")
 
-    async def tick_entity_clock(self, _ref, _content, *, preview=None):
+    async def tick_entity_clock(self, _ref, _content, *, preview=None, answer_summary=""):
       async with self.write_lock:
         # Like the urllib worker, this request survives cancellation of the
         # coroutine that owns the entity write lock.
@@ -1755,7 +1797,7 @@ class _RolloverChannel(_ClockChannel):
       self.done_title = card["body"]["elements"][0]["header"]["title"]["content"]
     return await super().update_turn_card(ref, card, force=force)
 
-  async def tick_entity_clock(self, ref, content, *, preview=None):
+  async def tick_entity_clock(self, ref, content, *, preview=None, answer_summary=""):
     if ref.message_id in self.finished:
       return True  # the real channel: a final card is skipped, not stopped
     self.ticks_by_ref.append((ref.message_id, content))
@@ -2123,7 +2165,7 @@ def test_commands_inside_a_branch_thread_act_on_the_branch(tmp_path):
       self.interrupted.append(thread_id)
       return True
 
-    def route(self, thread_id, prompt, message_id="", *, steer=True):
+    def route(self, thread_id, prompt, message_id="", *, steer=True, prompt_summary=None):
       self.routed.append((thread_id, prompt, message_id))
       return True
 
@@ -2234,7 +2276,7 @@ def test_close_in_a_dead_branch_thread_says_it_already_ended(tmp_path):
     async def interrupt(self, _thread_id):
       return False
 
-    def route(self, _thread_id, _prompt, message_id=""):
+    def route(self, _thread_id, _prompt, message_id="", *, prompt_summary=None):
       raise AssertionError("must not route")
 
     async def close(self, _thread_id):

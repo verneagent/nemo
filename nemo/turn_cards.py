@@ -5,9 +5,8 @@ need the same two timing rules. They live here — not in ``agent.py`` — so th
 fork renderer can share them without importing the orchestration module
 (``agent`` imports ``fork``, so the other direction is a cycle).
 
-Nothing here knows about Lark, cards or events: the tick callback is supplied
-by the caller, which is what keeps the main turn and the fork on the same
-cadence.
+The caller supplies the tick callback, which keeps the main turn and the
+fork on the same cadence without doing transport I/O here.
 
 Constants are read from the environment at import time. The MAIN turn's
 call sites read these through ``nemo.agent`` globals (aliased at import), so
@@ -21,6 +20,8 @@ import dataclasses
 import logging
 import os
 from typing import Awaitable, Callable
+
+from .cards import turn_summary
 
 log = logging.getLogger(__name__)
 
@@ -58,6 +59,7 @@ TURN_CARD_ROLLOVER_BYTE_LIMIT = int(
 # /fork branch so the two cannot drift.
 LIVE_ANSWER_MIN_INTERVAL = 0.12
 LIVE_ANSWER_MIN_CHARS = 40
+_LIVE_SUMMARY_MIN_CHARS = 48
 
 
 @dataclasses.dataclass
@@ -75,6 +77,7 @@ class LiveAnswer:
   text: str = ""
   sent: int = 0
   at: float = 0.0
+  summary: str = ""
 
   def on_delta(self, delta: str, *, reset: bool, now: float,
                active: bool = True) -> bool:
@@ -91,6 +94,10 @@ class LiveAnswer:
       self.text = ""
       self.sent = 0
     self.text += delta
+    if not self.summary and len(self.text) >= _LIVE_SUMMARY_MIN_CHARS:
+      excerpt = turn_summary(self.text)
+      if len(excerpt) >= _LIVE_SUMMARY_MIN_CHARS:
+        self.summary = excerpt
     if not active:
       return False
     if (now - self.at >= LIVE_ANSWER_MIN_INTERVAL
@@ -105,6 +112,8 @@ class LiveAnswer:
     self.text = text
     self.sent = len(text)
     self.at = now
+    if not self.summary:
+      self.summary = turn_summary(text)
 
 
 @dataclasses.dataclass
