@@ -13,7 +13,7 @@ Nemo is a Lark-connected coding agent daemon. Keep this entrypoint comfortably b
 ## Invariants
 
 - Keep SDK calls on the client’s own loop and settle outstanding Claude Results before sending a query across a turn boundary. Stop and `/esc` preserve the client and session. A turn cancelling itself must not shut down the daemon.
-- A writable fork works in its own Git snapshot and merges only after an authorized Merge click. Preserve the live checkout and enforce the isolation and approval rules for each fork mode. An isolated or read-only fork cannot start a daemon-owned watch.
+- A writable fork works in its own Git snapshot. An authorized `/fork merge` lands reviewed work into `main` and keeps the fork open. `/fork close` requires confirmation to discard unpublished work. Preserve the live checkout and enforce the isolation and approval rules for each fork mode. An isolated or read-only fork cannot start a daemon-owned watch.
 - Use CardKit entities for turn cards. Share rendering and transport between the main chat and forks, coalesce progress updates, and preserve the thread anchor on replacement. Post a replacement before retiring a dead card. Keep the final answer deliverable if the card write fails.
 - Route Lark interactive actions through the actual webhook, relay and daemon contracts. Keep the prompt, renderer and client-visible limits aligned.
 

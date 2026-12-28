@@ -2134,6 +2134,8 @@ def test_commands_inside_a_branch_thread_act_on_the_branch(tmp_path):
       self.routed = []
       self.interrupted = []
       self.cleared = []
+      self.merged = []
+      self.decisions = []
 
     def get(self, thread_id):
       return object() if thread_id == "omt_live" else None
@@ -2172,6 +2174,13 @@ def test_commands_inside_a_branch_thread_act_on_the_branch(tmp_path):
     async def close(self, _thread_id):
       return False
 
+    async def merge(self, thread_id, message_id):
+      self.merged.append((thread_id, message_id))
+
+    async def branch_action(self, action, message_id):
+      self.decisions.append((action, message_id))
+      return True
+
     async def clear(self, thread_id):
       # `/clear` in a branch is the BRANCH's clear: routed here, never the
       # main session's __clear__.
@@ -2201,8 +2210,15 @@ def test_commands_inside_a_branch_thread_act_on_the_branch(tmp_path):
                     thread_id="omt_live", msg_type="text",
                     text="now run the tests", create_time="4"),
     IncomingMessage(event_type="im.message.receive_v1", chat_id="oc_test",
+                    sender_id="ou_user", message_id="om_merge",
+                    thread_id="omt_live", msg_type="text",
+                    text="/fork merge", create_time="5"),
+    IncomingMessage(event_type="card.action.trigger", chat_id="oc_test",
+                    operator_id="ou_user", message_id="om_decision",
+                    action_value={"action": "fork_close:cancel"}),
+    IncomingMessage(event_type="im.message.receive_v1", chat_id="oc_test",
                     sender_id="ou_user", message_id="om_exit", msg_type="text",
-                    text="/exit", create_time="5"),
+                    text="/exit", create_time="6"),
   ]
 
   class _BranchChannel(_QueuedChannel):
@@ -2242,6 +2258,8 @@ def test_commands_inside_a_branch_thread_act_on_the_branch(tmp_path):
                         ("omt_live", "now run the tests", "om_c")]
   # `/clear` acts on the branch, not on the main daemon session.
   assert spy.cleared == ["omt_live"]
+  assert spy.merged == [("omt_live", "om_merge")]
+  assert spy.decisions == [("fork_close:cancel", "om_decision")]
 
 
 def test_close_in_a_dead_branch_thread_says_it_already_ended(tmp_path):
@@ -8398,7 +8416,7 @@ def test_forks_lists_the_branches_with_a_button_for_each(tmp_path):
   assert listing, f"/forks must post a listing card, got {channel.cards}"
   text = _card_markdown(listing[0])
   assert "nemo/fork-20261220-230622-837b2d" in text
-  assert "awaiting Merge/Discard" in text
+  assert "stopped, cleanup pending" in text
   # Where the branch came from: base commit + open time; the single project
   # path is omitted (one project in this chat).
   assert "base e84add2 · opened 12-20 23:06" in text

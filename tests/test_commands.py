@@ -163,6 +163,14 @@ def test_fork_close():
   assert not is_fork_close("/fork closely look at this")
 
 
+def test_fork_merge_is_a_thread_command():
+  from nemo.commands import fork_thread_command
+
+  assert fork_thread_command("/fork merge") == ("merge", "")
+  handled, response = try_dispatch("/fork merge", _ctx())
+  assert handled and "inside the writable fork's thread" in response
+
+
 def test_a_flag_prefixed_close_still_closes():
   """A flag-stripped `close` closes, it does not open a branch whose prompt
   is the word "close" (which spawned a worktree + subprocess for it)."""
@@ -922,7 +930,7 @@ def test_help_marks_which_commands_a_branch_thread_accepts():
   assert cells["clear"] == "✅"
   assert cells["model"] == "❌"
   assert cells["session"] == "❌"
-  assert cells["fork"] == "✅ `/fork close`"
+  assert cells["fork"] == "✅ `/fork merge`, `/fork close`"
   assert cells["consult"] == "✅ `/consult close`"
 
 

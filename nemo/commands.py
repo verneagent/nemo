@@ -342,14 +342,16 @@ def try_dispatch(
     fresh, isolated, arg = strip_branch_flags(arg)
     if arg.lower() == "close":
       return True, "__fork_close__"
+    if arg.lower() == "merge":
+      return True, "Send `/fork merge` inside the writable fork's thread."
     if not arg:
       return True, (
         "Usage: `/fork <prompt>` — open a writable branch in a Lark "
         "sub-thread. It shares the current conversation context and inherits "
         "this session's settings (permission mode, sandbox, tools), and works "
         "in its own git worktree of the project, so it can edit and run "
-        "tests without racing your main workspace. Changes stay on branch "
-        "`nemo/fork-…` when you close it; nothing is merged automatically. "
+        "tests without racing your main workspace. Inside the thread, "
+        "`/fork merge` merges into `main` and keeps the fork open. "
         "Requires a git repository — use `/consult` for a read-only branch. "
         "`/fork close` ends it. Claude or Codex agent.\n\n"
         "Prefix `--fresh` to start the branch from a CLEAN context — it gets "
@@ -535,7 +537,7 @@ def try_dispatch(
        "Requires a git repo. Inherits this session's settings; "
        "`/fork --isolated` puts it in the OS sandbox instead. "
        "`/fork --fresh <prompt>` starts it with a clean context. Multi-turn; "
-       "`/fork close` to end (Claude/Codex)"),
+       "`/fork merge` to merge into `main`, `/fork close` to end (Claude/Codex)"),
       ("/forks",
        "List this chat's branches, **forks and consults in separate sections** "
        "— live and closed-awaiting-a-decision — each with a link into its "
@@ -869,7 +871,9 @@ def branch_usage(cmd: str) -> str:
   name = cmd.strip("`").split()[0].lstrip("/")
   if name in _BRANCH_ALLOWED:
     return "✅"
-  if name in ("fork", "consult"):
+  if name == "fork":
+    return "✅ `/fork merge`, `/fork close`"
+  if name == "consult":
     return f"✅ `/{name} close`"
   if name in _MAIN_ONLY_COMMANDS:
     return "❌"
@@ -880,7 +884,9 @@ FORK_THREAD_HELP = (
   "**Branch commands**\n\n"
   "| Command | Effect |\n"
   "|---|---|\n"
-  "| `/fork close` (`/consult close`) | End this branch — its work is committed and the branch is reported |\n"
+  "| `/fork merge` | Merge into `main` and keep the fork open |\n"
+  "| `/fork close` | Close the fork after checking for unpublished work |\n"
+  "| `/consult close` | End the consultation |\n"
   "| `/clear` | Forget THIS branch's conversation (same workspace, same branch; the main chat is untouched) |\n"
   "| `/esc` | Stop the running turn |\n"
   "| `/help` | This help |\n\n"
@@ -893,7 +899,7 @@ FORK_THREAD_HELP = (
 def fork_thread_command(text: str) -> tuple[str, str] | None:
   """Classify a slash command typed inside a branch thread.
 
-  Returns ``("close", "")``, ``("esc", follow_up_text)``, ``("help", "")``,
+  Returns ``("close", "")``, ``("merge", "")``, ``("esc", follow_up_text)``, ``("help", "")``,
   ``("clear", "")``, ``("refuse", command_name)``, or None when this is not
   a recognised command (unknown slash text goes to the model as a prompt,
   as before).
@@ -916,6 +922,8 @@ def fork_thread_command(text: str) -> tuple[str, str] | None:
       _, branch_rest = strip_fresh_flag(rest)
     if branch_rest.lower() == "close":
       return ("close", "")
+    if name == "fork" and branch_rest.lower() == "merge":
+      return ("merge", "")
   if name == "esc":
     return ("esc", rest)
   if name == "help":

@@ -984,6 +984,22 @@ class RelayTestCase(unittest.TestCase):
     self.assertNotIn("card", result)
     self.assertNotIn(token, str(result))
 
+  def test_button_action_fork_close_preserves_the_card_and_message_id(self):
+    token = "fork_close:discard"
+    result = self._webhook({
+      "header": {"token": "tok1", "event_type": "card.action.trigger"},
+      "event": {
+        "action": {"value": {"action": token, "chat_id": "oc_fork_a"}},
+        "operator": {"open_id": "ou_op"},
+        "context": {"open_chat_id": "oc_fork_a", "open_message_id": "om_close"},
+      },
+    })
+    self.assertNotIn("card", result)
+    self.assertNotIn(token, str(result))
+    reply = self._get("/replies/chat:oc_fork_a?since=")["replies"][0]
+    self.assertEqual(reply["text"], token)
+    self.assertEqual(reply["message_id"], "om_close")
+
   def test_button_action_fork_open_does_not_echo_its_token(self):
     """A /forks "▶ n" button lands ``fork_open:<token>``; the daemon posts
     into that branch's thread instead of replacing the listing. Same two

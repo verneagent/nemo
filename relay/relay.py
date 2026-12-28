@@ -621,7 +621,7 @@ async def _handle_card_action(event: dict) -> tuple[int, dict]:
     # echo it.
     BOT_OWNED_CARD_PREFIXES = (
       "askq:", "model_switch:", "model_picker_submit", "effort_switch:", "effort_picker_submit",
-      "session_recall:", "fork_merge:", "fork_drop:", "fork_open:", "codex_upgrade:",
+      "session_recall:", "fork_merge:", "fork_drop:", "fork_close:", "fork_open:", "codex_upgrade:",
     )
     if action_text.startswith(BOT_OWNED_CARD_PREFIXES):
         content = f"{toast_verb}: {action_text}"
@@ -629,6 +629,8 @@ async def _handle_card_action(event: dict) -> tuple[int, dict]:
             content = "正在合并分支…"
         elif action_text.startswith("fork_drop:"):
             content = "正在删除分支…"
+        elif action_text.startswith("fork_close:"):
+            content = "已收到关闭确认"
         elif action_text.startswith("fork_open:"):
             content = "已在该话题里定位"
         elif action_text.startswith(("effort_switch:", "effort_picker_submit")):

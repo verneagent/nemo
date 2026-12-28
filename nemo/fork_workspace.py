@@ -25,11 +25,10 @@ confined to the snapshot. The default branch inherits the main session's
 settings instead (``ForkWorkspaceSpec.full_access``), where the project is
 read-only by instruction only.
 
-The **daemon** commits the snapshot when the fork closes (see
+The **daemon** checkpoints the snapshot when preparing a merge (see
 ``ForkWorkspace.commit``) — an isolated fork's own ``git`` may be blocked by
 its OS sandbox, the daemon is not, and the branch is the same either way.
-The worktree stays available while the user decides whether to merge or
-discard the branch.
+The worktree stays available after merging so the fork can do more work.
 """
 
 from __future__ import annotations
@@ -109,9 +108,8 @@ class ForkWorkspace:
 
     Asked through the PROJECT, not the worktree: both endpoints are refs, and
     the worktree may already be gone (removed outside Nemo) while the branch
-    still holds the fork's commits — the close note must still be able to
-    list them. `git diff --name-only` prints repo-relative paths from a
-    subdirectory too.
+    still holds the fork's commits. `git diff --name-only` prints repo-relative
+    paths from a subdirectory too.
     """
     out = _git_out(self.project, "diff", "--name-only", self.base, self.branch)
     return [line for line in out.splitlines() if line.strip()]
@@ -124,27 +122,25 @@ class ForkWorkspace:
       raise ForkWorkspaceError(f"could not read fork branch {self.branch}")
     return tip != self.base
 
-  def commit(self, message: str) -> bool:
+  def commit(self, message: str, *, finish_merge: bool = False) -> bool:
     """Stage and commit everything in the workspace. Daemon-side on purpose:
     the fork's sandbox may block writes to the repo's git dir.
 
-    Returns True if a commit was created, False when there was NOTHING to
-    commit. A git FAILURE raises ``ForkWorkspaceError`` — the two must not be
-    conflated: the caller uses False to mean "this fork made no changes", and
-    a failure whose commit never landed leaves the branch identical to its
-    base (`changed_files()` empty), so a False there read as an empty fork:
-    its worktree was treated as nothing-to-land and the session was dropped,
-    losing the retry path the kept-worktree design exists for.
-
-    A worktree that is GONE is not a commit failure either: there is no
-    checkout left whose changes could be saved, and raising here turned a
-    close into an unretryable loop (the retry could never find the dir).
+    Returns True if a commit was created and False if there was nothing to
+    commit or the worktree is gone. Git failures raise ``ForkWorkspaceError``.
+    Only a reviewed merge may finalize an in-progress merge commit.
     """
     if not self.worktree_exists():
       log.warning(
         "fork workspace: %s is gone — nothing to commit",
         self.worktree_top or self.path)
       return False
+    merging = bool(self.merge_head())
+    if merging and not finish_merge:
+      raise ForkWorkspaceError("the fork has a merge in progress")
+    if merging:
+      self._check_conflict_markers()
+      self._check_conflict_markers("--cached")
     self._stage_all()
     # -c user.* : a daemon host may have no global git identity configured.
     commit = _run([
@@ -172,6 +168,88 @@ class ForkWorkspace:
     if staged.returncode != 0:
       detail = (staged.stderr or staged.stdout).strip()[:400]
       raise ForkWorkspaceError(f"git add failed: {detail or 'unknown error'}")
+
+  def merge_head(self) -> str:
+    return _git_out(self.worktree_top, "rev-parse", "--verify", "--quiet", "MERGE_HEAD").strip()
+
+  def _check_conflict_markers(self, *args: str) -> None:
+    # --check also reports whitespace warnings. Only leftover conflict
+    # markers block merge finalization here.
+    check = _run(["git", "-C", self.worktree_top, "diff", "--check", *args])
+    if check.returncode not in (0, 2) or any(
+        "leftover conflict marker" in line for line in check.stdout.splitlines()):
+      raise ForkWorkspaceError("could not verify that all conflict markers were resolved")
+
+  def pending_work(self) -> tuple[bool, bool]:
+    """Uncommitted work and unpublished commits, excluding the initial snapshot."""
+    dirty = False
+    if self.worktree_exists():
+      self._verify_checkout()
+      dirty = bool(_checked_git(self.worktree_top, "status", "--porcelain", "--untracked-files=normal")
+                   or self.merge_head())
+    tip = _git_out(self.project, "rev-parse", "--verify", "--quiet", f"refs/heads/{self.branch}").strip()
+    if not tip and self.worktree_exists():
+      raise ForkWorkspaceError("could not read the fork branch")
+    unpublished = bool(tip and tip != self.base and not _is_ancestor(
+      self.project, tip, "refs/heads/main"))
+    return dirty, unpublished
+
+  def prepare_merge(self, message: str) -> tuple[str, str] | None:
+    """Checkpoint the fork and put the target's merge in its worktree for review."""
+    self._verify_checkout()
+    if not any(self.pending_work()):
+      return None
+    if head_target(self.project) != "main":
+      raise ForkWorkspaceError("the project must be checked out on `main`")
+    target_tip = _checked_git(self.project, "rev-parse", "--verify", "refs/heads/main")
+    merge_head = self.merge_head()
+    if merge_head:
+      if not _is_ancestor(self.project, merge_head, target_tip):
+        raise ForkWorkspaceError("the fork has an in-progress merge from outside the history of `main`")
+    else:
+      self.commit(message)
+      if not _is_ancestor(self.worktree_top, target_tip):
+        result = _run([
+          "git", "-C", self.worktree_top, "-c", f"core.hooksPath={os.devnull}",
+          "merge", "--no-ff", "--no-commit", "--no-verify", "--no-autostash", target_tip,
+        ])
+        if result.returncode and self.merge_head() != target_tip:
+          raise ForkWorkspaceError((result.stderr or result.stdout).strip())
+    conflicts = _checked_git(self.worktree_top, "diff", "--name-only", "--diff-filter=U")
+    return target_tip, conflicts
+
+  def finish_merge(self, target_tip: str, message: str) -> None:
+    self._verify_checkout()
+    self.commit(message, finish_merge=True)
+    merge_branch(self.project, self.branch, "main", expected_tip=target_tip)
+
+  def remove(self, *, discard: bool = False) -> None:
+    """Remove only this registered fork, forcing removal after explicit discard."""
+    if not self.branch.startswith(FORK_BRANCH_PREFIX):
+      raise ForkWorkspaceError("the workspace does not own a fork branch")
+    if not discard and any(self.pending_work()):
+      raise ForkWorkspaceError("the fork has unmerged work")
+    registered = self.worktree_exists()
+    if registered:
+      self._verify_checkout()
+    elif branch_exists(self.project, self.branch):
+      records = _checked_git(self.project, "worktree", "list", "--porcelain", "-z").split("\0\0")
+      path = f"worktree {os.path.realpath(self.worktree_top)}"
+      branch = f"branch refs/heads/{self.branch}"
+      registered = any(record.startswith(path + "\0") and branch in record.split("\0")
+                       for record in records)
+    if registered:
+      args = ["worktree", "remove"]
+      if discard:
+        args.append("--force")
+      _checked_git(self.project, *args, self.worktree_top)
+    if branch_exists(self.project, self.branch):
+      drop_branch(self.project, self.branch)
+    _remove_quietly(self.meta_path)
+
+  def _verify_checkout(self) -> None:
+    if head_target(self.worktree_top) != self.branch or not self.branch.startswith(FORK_BRANCH_PREFIX):
+      raise ForkWorkspaceError("the fork worktree is no longer checked out on its own branch")
 
   def cleanup(self) -> str:
     """Release the workspace. Returns a non-empty path if it was kept.
@@ -306,7 +384,7 @@ def branch_merged(project: str, branch: str) -> bool:
   return _is_ancestor(top, branch)
 
 
-def merge_branch(project: str, branch: str, expected_target: str) -> str:
+def merge_branch(project: str, branch: str, expected_target: str, *, expected_tip: str = "") -> str:
   """Sync the fork with the target, then land the result in the project.
 
   Prepare the sync from the fork tip in a detached worktree. A sync conflict
@@ -361,16 +439,21 @@ def merge_branch(project: str, branch: str, expected_target: str) -> str:
   target_tip = _git_out(top, "rev-parse", "--verify", "HEAD").strip()
   if not target_tip:
     raise ForkWorkspaceError("could not read the merge target's HEAD")
+  if expected_tip and target_tip != expected_tip:
+    raise ForkWorkspaceError("`main` moved during preparation. Run `/fork merge` again")
   if _is_ancestor(top, tip, target_tip):
     return target
+  if expected_tip and not _is_ancestor(top, target_tip, tip):
+    raise ForkWorkspaceError("The fork no longer contains the reviewed `main` commit. Run `/fork merge` again")
+  retry = "Run `/fork merge` again." if expected_tip else "Click Merge again."
   with _sync_fork(top, tip, target_tip, feature, target) as prepared:
     if (head_target(top) != expected_target
         or _git_out(top, "rev-parse", "--verify", "HEAD").strip() != target_tip):
       raise ForkWorkspaceError(
-        f"the target `{target}` moved during preparation. Click Merge again.")
+        f"the target `{target}` moved during preparation. {retry}")
     if _git_out(top, "rev-parse", "--verify", feature_ref).strip() != tip:
       raise ForkWorkspaceError(
-        f"the fork branch `{feature}` moved during preparation. Click Merge again.")
+        f"the fork branch `{feature}` moved during preparation. {retry}")
     _merge_into_checkout(top, prepared, f"Merge {feature}")
   return target
 
@@ -872,6 +955,14 @@ def _git_out(cwd: str, *args: str) -> str:
   if done.returncode != 0:
     return ""
   return done.stdout
+
+
+def _checked_git(cwd: str, *args: str) -> str:
+  done = _run(["git", "-C", cwd, *args])
+  if done.returncode:
+    detail = (done.stderr or done.stdout).strip()
+    raise ForkWorkspaceError(detail[:800] or f"git {args[0]} failed")
+  return done.stdout.strip()
 
 
 def _git_ok(cwd: str, *args: str) -> bool:

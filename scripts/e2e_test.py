@@ -2907,14 +2907,14 @@ def run_fork_tests(chat_id: str, result: "E2EResult", agent: str = "claude",
   /fork opens a REAL Lark sub-thread (tenant-token send), the writable fork
   writes a file in its OWN git worktree, a follow-up injected with the
   Lark-assigned thread_id routes back to that fork (the round-trip the remote
-  relay can't do yet), /fork close keeps the branch, and the close card's
-  Merge / Discard buttons are clicked over the relay and proven on disk.
+  relay can't do yet), /fork merge lands the work and leaves the fork open,
+  and closing the isolated fork requires a confirmed discard.
   Manages its own relay + daemon + temp chat + throwaway git project — the
   merge MUST NOT touch the live repo, so the daemon runs against a temp one.
   """
   print(f"{Colors.BOLD}Phase 13: /fork (local-relay round-trip){Colors.RESET}")
   fork_proj = tempfile.mkdtemp(prefix="nemo_fork_proj_")
-  subprocess.run(["git", "init", "-q", fork_proj], check=False)
+  subprocess.run(["git", "init", "-q", "-b", "main", fork_proj], check=False)
   with open(os.path.join(fork_proj, "app.py"), "w", encoding="utf-8") as f:
     f.write("print('base')\n")
   subprocess.run(["git", "-C", fork_proj, "-c", "user.name=t", "-c",
@@ -2962,7 +2962,7 @@ def run_fork_tests(chat_id: str, result: "E2EResult", agent: str = "claude",
 
     # T101: /fork opens a real Lark sub-thread (capture the assigned id, the
     # worktree the branch runs in, and the branch itself). The first turn
-    # writes a file so the close card has a surviving branch to act on.
+    # writes a file for the merge command to land.
     print("  [T101] /fork opens a sub-thread...")
     m = log.mark()
     ts = str(int(time.time() * 1000))
@@ -3236,6 +3236,29 @@ def run_fork_tests(chat_id: str, result: "E2EResult", agent: str = "claude",
                       f"{wprobe} never appeared")
           log.dump_tail(40, "T111d")
 
+    print("  [T107] /fork merge lands the work and keeps the fork open...")
+    m_merge = log.mark()
+    ts_merge = str(int(time.time() * 1000))
+    _inject_local_webhook(relay_url, vtok, {
+      "chat_id": chat_id, "message_type": "text",
+      "content": json.dumps({"text": "/fork merge"}),
+      "create_time": ts_merge, "message_id": f"fork_merge_{ts_merge}",
+      "thread_id": thread_id})
+    if log.wait_for_since(r"fork merged: branch=", m_merge, timeout=120):
+      result.ok("T107 merge command", "fork merged")
+      merged = os.path.join(fork_proj, "e2e_fork_probe.txt")
+      if os.path.exists(merged) and os.path.isdir(fork_ws):
+        with open(merged, encoding="utf-8") as f:
+          body = f.read()
+        (result.ok if "hello from fork" in body else result.fail)(
+          "T107 merge lands the work and keeps its worktree", repr(body[:40]))
+      else:
+        result.fail("T107 merge lands the work and keeps its worktree",
+                    "missing probe or fork workspace")
+    else:
+      result.fail("T107 merge command", "no 'fork merged' in log")
+      log.dump_tail(30, "T107")
+
     # T104: /fork close (inside the thread) tears it down.
     print("  [T104] /fork close...")
     m3 = log.mark()
@@ -3252,10 +3275,6 @@ def run_fork_tests(chat_id: str, result: "E2EResult", agent: str = "claude",
       result.fail("T104 /fork close", "no 'fork closed' in log")
       log.dump_tail(20, "T104")
     closed = log.read_since(m3)
-    cm = re.search(r"fork closed: thread=\S+ branch=(\S*) card=(\S+)", closed)
-    close_branch = cm.group(1) if cm else ""
-    close_card = cm.group(2) if cm else ""
-
     if watch_id:
       # T112 — closing the branch STOPS the watch it armed: the worktree is
       # about to be committed, so the process must die first, its card must
@@ -3359,104 +3378,24 @@ def run_fork_tests(chat_id: str, result: "E2EResult", agent: str = "claude",
           "content": json.dumps({"text": "/fork close"}),
           "create_time": ts_ic, "message_id": f"fork_iso_close_{ts_ic}",
           "thread_id": iso_thread})
-        if log.wait_for_since(
-            r"fork closed: thread=" + re.escape(iso_thread), m_ic, timeout=30):
-          result.ok("T110 isolated branch closes", "torn down")
-          # A close that holds work is DEFERRED: the worktree stays until the
-          # Merge/Discard card is answered. Discard it here so the phase does
-          # not leak a worktree registered against a project that the finally
-          # block deletes underneath it.
-          icy = log.read_since(m_ic)
-          icm = re.search(r"fork closed: thread=\S+ branch=(\S*) card=(\S+)",
-                          icy)
-          iso_close_branch = icm.group(1) if icm else ""
-          iso_close_card = icm.group(2) if icm else ""
-          if not iso_close_branch or not iso_close_card:
-            result.fail("T110 isolated branch reclaims its worktree",
-                        f"no branch/card in the close line "
-                        f"(branch={iso_close_branch!r} "
-                        f"card={iso_close_card!r})")
+        confirm = r"fork close confirmation sent: thread=" + re.escape(iso_thread) + r" card=(\S+)"
+        if log.wait_for_since(confirm, m_ic, timeout=30):
+          card_match = re.search(confirm, log.read_since(m_ic))
+          assert card_match is not None
+          card_id = card_match.group(1)
+          _inject_local_card_action(
+            relay_url, vtok, chat_id, "fork_close:discard", card_message_id=card_id)
+          if log.wait_for_since(r"fork closed: thread=" + re.escape(iso_thread), m_ic, timeout=30):
+            (result.fail if os.path.exists(iso_ws) else result.ok)(
+              "T110 confirmed discard removes the worktree", iso_ws)
           else:
-            from nemo.fork import encode_branch_action as _enc
-            m_idrop = log.mark()
-            _inject_local_card_action(
-              relay_url, vtok, chat_id,
-              _enc("fork_drop", fork_proj, iso_close_branch, ""),
-              card_message_id=iso_close_card)
-            if log.wait_for_since(
-                r"fork dropped: branch=" + re.escape(iso_close_branch),
-                m_idrop, timeout=30):
-              result.ok("T110 isolated branch reclaims its worktree",
-                        f"dropped {iso_close_branch}")
-            else:
-              result.fail("T110 isolated branch reclaims its worktree",
-                          "no 'fork dropped' for the isolated branch")
-              log.dump_tail(30, "T110 drop")
+            result.fail("T110 confirmed discard", "no 'fork closed' in log")
         else:
-          result.fail("T110 isolated branch closes",
-                      "no 'fork closed' for the isolated branch")
+          result.fail("T110 isolated close", "no discard confirmation in log")
     else:
       result.fail("T110 isolated branch mode",
                   "no 'fork opened' for `/fork --isolated`")
       log.dump_tail(30, "T110")
-
-    # T107: the close card's Merge button — a fork_merge:<token> click over
-    # the relay must land the branch in the project's current checkout. The
-    # click carries the REAL close-card id, so the card is frozen (not
-    # duplicated) and the token carries project+branch (the session is gone).
-    print("  [T107] close card's Merge button merges the branch...")
-    if not close_branch or not close_card:
-      result.fail("T107 merge button",
-                  f"no branch/close-card to act on "
-                  f"(branch={close_branch!r} card={close_card!r})")
-    else:
-      from nemo.fork import encode_branch_action
-      from nemo import fork_workspace
-      m_merge = log.mark()
-      _inject_local_card_action(
-        relay_url, vtok, chat_id,
-        encode_branch_action(
-          "fork_merge", fork_proj, close_branch,
-          fork_workspace.head_target(fork_proj)),
-        card_message_id=close_card)
-      if log.wait_for_since(
-          r"fork merged: branch=" + re.escape(close_branch), m_merge,
-          timeout=30):
-        result.ok("T107 merge button", f"merged {close_branch}")
-      else:
-        result.fail("T107 merge button", "no 'fork merged' in log")
-        log.dump_tail(30, "T107")
-      merged = os.path.join(fork_proj, "e2e_fork_probe.txt")
-      if os.path.exists(merged):
-        with open(merged, encoding="utf-8") as f:
-          body = f.read()
-        (result.ok if "hello from fork" in body else result.fail)(
-          "T107 merge lands the work", repr(body[:40]))
-      else:
-        result.fail("T107 merge lands the work", "probe file not in project")
-
-      # T108: the Discard HANDLER, injected directly. The merge froze the
-      # close card (deleting a merged branch does not undo the merge), so the
-      # button is deliberately gone from the UI; the action is still live and
-      # must reach git for real, which is what this phase proves.
-      print("  [T108] Discard handler (injected) deletes the branch...")
-      m_drop = log.mark()
-      _inject_local_card_action(
-        relay_url, vtok, chat_id,
-        encode_branch_action("fork_drop", fork_proj, close_branch, ""),
-        card_message_id=close_card)
-      if log.wait_for_since(
-          r"fork dropped: branch=" + re.escape(close_branch), m_drop,
-          timeout=30):
-        result.ok("T108 discard button", f"deleted {close_branch}")
-      else:
-        result.fail("T108 discard button", "no 'fork dropped' in log")
-        log.dump_tail(30, "T108")
-      listed = subprocess.run(
-        ["git", "-C", fork_proj, "branch", "--list", close_branch],
-        capture_output=True, text=True).stdout
-      (result.ok if not listed.strip() else result.fail)(
-        "T108 branch is gone", listed.strip() or "no such branch")
     print()
     return chat_id
   finally:

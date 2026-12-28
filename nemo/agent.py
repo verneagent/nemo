@@ -33,7 +33,10 @@ from .coding_agent import (
   CodingAgent, EffortOptions, EndpointConfig, SteerReceipt, unknown_steer_message,
 )
 from .channel import CardRef, Channel, IncomingMessage, TurnCardCtx
-from .fork import FORK_OPEN_PREFIX, ForkManager, ForkSession, build_listing_card, fork_listing_markdown
+from .fork import (
+  FORK_ACTION_PREFIXES, FORK_OPEN_PREFIX, ForkManager, ForkSession,
+  build_listing_card, fork_listing_markdown,
+)
 from .config import load_credentials
 from .db import Database, is_truncated_text
 from .lark_channel import LarkChannel
@@ -2921,6 +2924,8 @@ async def main_loop(
         action, arg = kind
         if action == "close":
           _spawn_fork(fork_mgr.close(msg.thread_id))
+        elif action == "merge":
+          _spawn_fork(fork_mgr.merge(msg.thread_id, msg.message_id))
         elif action == "esc":
           # The interrupt is a separate task, so the follow-up is routed
           # right away; a late interrupt must not kill it — the manager
@@ -3372,10 +3377,9 @@ async def main_loop(
             continue
           _spawn_fork(fork_mgr.interrupt(action_str.split(":", 1)[1]))
           continue
-        if action_str.startswith(("fork_merge:", "fork_drop:")):
-          # A closed fork's Merge / Discard button. The branch may be long
-          # gone from memory (the card outlives the session), so everything
-          # needed is encoded in the action itself.
+        if action_str.startswith(FORK_ACTION_PREFIXES):
+          # Close confirmations and legacy merge/discard cards require the
+          # same sender authorization as the fork's text commands.
           from .guests import is_authorized_sender
           if operator_open_id and not is_authorized_sender(
               reply.operator_id, operator_open_id, _member_roles):
@@ -5246,9 +5250,8 @@ async def main_loop(
                 continue
               _spawn_fork(fork_mgr.interrupt(action.split(":", 1)[1]))
               continue
-            if action.startswith(("fork_merge:", "fork_drop:")):
-              # Closed fork's Merge / Discard button, clicked while the main
-              # turn is running. Independent of this turn — never signals it.
+            if action.startswith(FORK_ACTION_PREFIXES):
+              # Fork decisions are independent of the running main turn.
               from .guests import is_authorized_sender
               if operator_open_id and not is_authorized_sender(
                   msg.operator_id, operator_open_id, _member_roles):
