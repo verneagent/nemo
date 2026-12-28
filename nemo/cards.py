@@ -22,7 +22,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from .lark.livecodes import preview_text as preview_visualization
+from .lark.livecodes import Preview, preview_text as preview_visualization
 from .types import JsonObject, JsonValue
 
 
@@ -1629,7 +1629,7 @@ def _timeline_entries(
       entries.append(("divider", "---"))
 
     if text:
-      t = _sanitize_markdown(text)
+      t = _sanitize_markdown(preview_visualization(text))
       if len(t) > 300:
         t = t[:297] + "..."
       entries.append(("text", _escape_md(t)))
@@ -1818,7 +1818,7 @@ def render_timeline_markdown(steps: list[ThinkingStep]) -> str:
   for i, (text, grp_steps) in enumerate(groups):
     out.append(f"## Step group {i + 1}/{len(groups)}")
     if text:
-      out.append(text)
+      out.append(preview_visualization(text))
     for s in grp_steps:
       if s.kind in ("thinking", "reasoning"):
         out.append(f"> {s.content}")
@@ -2301,7 +2301,7 @@ def entity_step_element(index: int, step: ThinkingStep) -> JsonObject:
       text = text[:197] + "..."
     element["content"] = _escape_md(text)
   else:  # answer
-    text = _sanitize_markdown(step.content)
+    text = _sanitize_markdown(preview_visualization(step.content))
     if len(text) > 300:
       text = text[:297] + "..."
     element["content"] = _escape_md(text)
@@ -2839,6 +2839,64 @@ def build_card(
     "body": {"direction": "vertical", "elements": elements},
   }
   return card
+
+
+def build_visualization_card(preview: Preview, thumbnail_key: str = "") -> JsonObject:
+  """Build the fixed layout for an interactive preview attachment."""
+  header: JsonObject = {
+    "template": "blue",
+    "title": {"tag": "plain_text", "content": preview.title},
+  }
+  if not thumbnail_key:
+    header["icon"] = {"tag": "standard_icon", "token": "app-default_outlined"}
+  elements: list[JsonObject] = []
+  description: JsonObject = {
+    "tag": "div",
+    "text": {"tag": "plain_text", "content": preview.description},
+  }
+  if thumbnail_key:
+    image: JsonObject = {
+      "tag": "img",
+      "img_key": thumbnail_key,
+      "scale_type": "fit_horizontal",
+      "alt": {"tag": "plain_text", "content": preview.thumbnail_alt or preview.title},
+    }
+    if preview.description:
+      elements.append({
+        "tag": "column_set",
+        "flex_mode": "none",
+        "columns": [
+          {"tag": "column", "width": "96px", "vertical_align": "center", "elements": [image]},
+          {"tag": "column", "width": "weighted", "weight": 1,
+           "vertical_align": "center", "elements": [description]},
+        ],
+      })
+    else:
+      elements.append(image)
+  elif preview.description:
+    elements.append(description)
+  action: JsonObject = {"tag": "plain_text", "content": preview.button_label or "Open preview"}
+  if not preview.button_label:
+    action["i18n_content"] = {"en_us": "Open preview", "zh_cn": "打开预览"}
+  elements.extend([{
+    "tag": "button",
+    "text": action,
+    "type": "primary",
+    "width": "fill",
+    "behaviors": [{
+      "type": "open_url", "pc_url": preview.app_link, "default_url": preview.browser_url,
+    }],
+  }, {
+    "tag": "markdown",
+    "content": f"[Open in browser]({preview.browser_url})",
+    "i18n_content": {"zh_cn": f"[在浏览器打开]({preview.browser_url})"},
+  }])
+  return {
+    "schema": "2.0",
+    "config": {"width_mode": "compact", "summary": {"content": preview.title}},
+    "header": header,
+    "body": {"elements": elements},
+  }
 
 
 def build_form_select(title: str, options: list[dict[str, str]],

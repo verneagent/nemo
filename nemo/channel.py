@@ -102,6 +102,13 @@ class CardRef:
 
 
 @dataclass
+class ReplyDelivery:
+  """Reply text by segment, or a card that already completed the turn."""
+  parts: list[str]
+  finalized_card: CardRef | None = None
+
+
+@dataclass
 class IncomingMessage:
   """A message or action received from the channel."""
   event_type: str = ""       # "message", "card_action", "reaction"
@@ -281,12 +288,12 @@ class Channel(ABC):
     """Send a plain text message. Returns message_id."""
     ...
 
-  async def deliver_reply_posts(
+  async def deliver_reply_artifacts(
     self, chat_id: str, parts: list[str], *, thread_anchor: str = "",
-    source_message_id: str = "",
-  ) -> list[str]:
+    source_message_id: str = "", working_dir: str = "", turn_card: CardRef | None = None,
+  ) -> ReplyDelivery:
     """Deliver any separately marked content and return the reply to render."""
-    return parts
+    return ReplyDelivery(parts)
 
   @abstractmethod
   async def download_image(

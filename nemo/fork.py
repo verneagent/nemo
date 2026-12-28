@@ -970,12 +970,21 @@ class _ForkRenderer:
       else:
         segments = turn_cards.done_body_segments(self.steer_answers, final)
         parts = segments or [final]
-        rendered = self._await(self._ch.deliver_reply_posts(
-          self._sess.chat_id, parts, thread_anchor=self._sess.root_msg_id))
+        workspace = self._sess.workspace
+        ref = self._card_ref
+        delivery = self._await(self._ch.deliver_reply_artifacts(
+          self._sess.chat_id, parts, thread_anchor=self._sess.root_msg_id,
+          working_dir=workspace.path if workspace else self._sess.project_dir,
+          turn_card=ref))
+        if delivery.finalized_card is not None:
+          self._adopt(ref, delivery.finalized_card)
+          return
+        rendered = delivery.parts
         if rendered != parts:
           replacements = dict(zip(parts, rendered))
           thinking = [replace(step, content=replacements.get(step.content, step.content))
                       if step.kind == "answer" else step for step in thinking]
+        rendered = [part for part in rendered if part.strip()]
         final = "\n\n".join(rendered)
         card = cards.build_turn_card(
           "done", body=final, body_segments=rendered if segments else None,

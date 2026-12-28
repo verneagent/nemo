@@ -24,7 +24,6 @@ from .codex_app_server import (
   MIN_CODEX_VERSION_TEXT, codex_version, json_object,
 )
 from .db import Database
-from .lark.livecodes import VISUALIZE_OPEN, render_answer
 from .turn import (
   AnswerDeltaEvent, AnswerEvent, DoneEvent, ErrorEvent, ProgressEvent, TurnEvent, canonical_usage,
 )
@@ -650,8 +649,6 @@ class CodexCodingAgent(CodingAgent):
       if item_type == "agentMessage":
         text = item.get("text")
         if method == "item/completed" and isinstance(text, str) and text:
-          if VISUALIZE_OPEN in text:
-            text = await asyncio.to_thread(render_answer, text, self._working_directory)
           await self._emit_event(on_event, AnswerEvent(text=text))
         continue
       if item_type == "reasoning" and method != "item/completed":
@@ -831,13 +828,7 @@ class CodexCodingAgent(CodingAgent):
     )
 
   def _developer_instructions(self, *, inherited_fork_context: bool = False) -> str:
-    visualization_hint = (
-      "Lark can open a self-contained Codex visualization via LiveCodes. "
-      "For an interactive preview intended for this conversation, save the HTML in the "
-      "current working directory and emit its visualize reference on a separate line. "
-      "Keep it compact and independent of Codex host APIs. The share link encodes its HTML."
-    )
-    instructions = "\n\n".join(filter(None, (self._system_prompt, CARD_RENDERING_HINT, visualization_hint)))
+    instructions = "\n\n".join(filter(None, (self._system_prompt, CARD_RENDERING_HINT)))
     if not self._read_only:
       return instructions
 

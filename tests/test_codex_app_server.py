@@ -6,10 +6,10 @@ import asyncio
 import inspect
 import json
 import os
-import re
 import sys
 import threading
 from urllib.parse import parse_qs, urlsplit
+from unittest import mock
 
 import pytest
 from lzstring import LZString
@@ -17,6 +17,7 @@ from lzstring import LZString
 from nemo import cards, codex_agent
 from nemo.codex_agent import CodexCodingAgent
 from nemo.lark import livecodes
+from nemo.lark_channel import LarkChannel
 from nemo.turn import AnswerEvent, DoneEvent, ErrorEvent, ProgressEvent
 
 
@@ -209,10 +210,22 @@ def _visualize_reply(project, app_server):
   return asyncio.run(run())
 
 
-def test_codex_visualize_reply_links_to_lark_sidebar_and_livecodes(tmp_path, app_server):
+def test_codex_visualize_reply_uses_shared_lark_card(tmp_path, app_server, monkeypatch):
   answer = _visualize_reply(tmp_path, app_server)
-  assert livecodes.VISUALIZE_OPEN not in answer and str(tmp_path) not in answer
-  sidebar, browser = re.findall(r"\]\((https://[^)]+)\)", answer)
+  assert answer.startswith(livecodes.VISUALIZE_OPEN)
+  channel = LarkChannel("oc_test")
+  send = mock.Mock(return_value="om_preview")
+  monkeypatch.setattr(channel, "_retry_on_auth_error", send)
+  delivery = asyncio.run(channel.deliver_reply_artifacts(
+    channel.chat_id, [answer], working_dir=str(tmp_path)))
+  assert delivery.parts == [""]
+  assert delivery.finalized_card.message_id == "om_preview"
+  send.assert_called_once()
+  card = send.call_args.args[-1]
+  assert card["header"]["title"]["content"] == "倒计时"
+  assert card["header"]["icon"] == {"tag": "standard_icon", "token": "app-default_outlined"}
+  action = card["body"]["elements"][0]["behaviors"][0]
+  sidebar, browser = action["pc_url"], action["default_url"]
   app_link = urlsplit(sidebar)
   assert app_link.hostname == "applink.larksuite.com"
   assert parse_qs(app_link.query)["url"] == [browser]
@@ -223,18 +236,26 @@ def test_codex_visualize_reply_links_to_lark_sidebar_and_livecodes(tmp_path, app
   encoded = parse_qs(share.query)["x"][0].removeprefix("code/")
   config = json.loads(LZString.decompressFromEncodedURIComponent(encoded))
   assert config["markup"]["content"].endswith('<button id="start">开始</button>')
-  assert cards.rich_elements(answer)[0]["content"] == answer
 
 
-def test_control_without_visualize_renderer_codex_outputs_raw_reference(tmp_path, app_server, monkeypatch):
-  monkeypatch.setattr(codex_agent, "render_answer", lambda text, _: text)
-  assert _visualize_reply(tmp_path, app_server).startswith(livecodes.VISUALIZE_OPEN)
+def test_control_without_visualize_renderer_codex_outputs_raw_reference(
+  tmp_path, app_server, monkeypatch,
+):
+  answer = _visualize_reply(tmp_path, app_server)
+  monkeypatch.setattr(livecodes, "prepare_answer", lambda text, _cwd: [text])
+  channel = LarkChannel("oc_test")
+  send = mock.Mock()
+  monkeypatch.setattr(channel, "_retry_on_auth_error", send)
+  rendered = asyncio.run(channel.deliver_reply_artifacts(
+    channel.chat_id, [answer], working_dir=str(tmp_path)))
+  assert rendered.parts == [answer]
+  send.assert_not_called()
 
 
 def test_visualize_preview_preserves_code_and_hides_incomplete_reference(tmp_path):
   ref = livecodes.VISUALIZE_OPEN + json.dumps({"path": str(tmp_path / "timer.html")}) + ""
   fenced = f"~~~~text\n{ref}\n~~~\n~~~~"
-  assert livecodes.render_answer(fenced, str(tmp_path)) == fenced
+  assert "".join(livecodes.prepare_answer(fenced, str(tmp_path))) == fenced
   assert cards.entity_answer_content(f"Answer\n{ref[:-1]}").endswith("Preparing interactive preview…")
   assert not str(tmp_path) in cards.turn_summary(f"Answer\n{ref[:-1]}")
   assert cards.entity_answer_content(f"Answer\n{livecodes.VISUALIZE_OPEN[:4]}") == "Answer\n"
@@ -247,11 +268,11 @@ def test_visualize_rejects_references_outside_workspace_and_oversized_links(tmp_
   external.write_text("<p>Outside this workspace</p>")
   (root / "link.html").symlink_to(external)
   reference = 'visualize{"path":"link.html"}'
-  assert "outside the workspace" in livecodes.render_answer(reference, str(root))
+  assert "outside the workspace" in "".join(livecodes.prepare_answer(reference, str(root)))
   (root / "contained.html").write_text("<button>Start</button>")
   monkeypatch.setattr(livecodes, "_MAX_LINK_LENGTH", 200)
   reference = 'visualize{"path":"contained.html"}'
-  assert "link is too long" in livecodes.render_answer(reference, str(root))
+  assert "link is too long" in "".join(livecodes.prepare_answer(reference, str(root)))
 
 
 def test_control_codex_user_text_contains_instructions_with_the_old_prefix(

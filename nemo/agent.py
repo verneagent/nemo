@@ -4700,16 +4700,31 @@ async def main_loop(
           # last one (the other would be buried in the Thinking panel).
           body_segments = _done_body_segments(_steer_answers, final_text)
           original_parts = body_segments or [final_text]
-          rendered_parts = _await_channel(channel.deliver_reply_posts(
+          delivery = _await_channel(channel.deliver_reply_artifacts(
             chat_id, original_parts,
             thread_anchor=_turn_card_ref.anchor if _turn_card_ref else "",
             source_message_id=reply.message_id if not reply.is_internal else "",
+            working_dir=project_dir,
+            turn_card=_turn_card_ref,
           ))
+          ctx.total_cost += event.cost
+          ctx.record_context_usage(event.usage)
+          if delivery.finalized_card is not None:
+            prev_id = _turn_card_id
+            _adopt_turn_card(delivery.finalized_card)
+            if prev_id != _turn_card_id and _turn_card_segments:
+              _turn_card_segments[-1].message_id = _turn_card_id
+            _register_msg(_turn_card_id, chat_id)
+            db.clear_working(session_id)
+            db.record_sent(_turn_card_id, text=final_text, chat_id=chat_id)
+            return
+          rendered_parts = delivery.parts
           rendered_answers = dict(zip(original_parts, rendered_parts, strict=True))
           recorded_text = final_text
           final_text = rendered_parts[-1]
           if body_segments is not None:
-            body_segments = rendered_parts
+            body_segments = [part for part in rendered_parts if part.strip()]
+            final_text = body_segments[-1] if body_segments else ""
           # Ask the active coding agent for any agent-specific note to tack
           # onto the response (e.g. Claude warns when the session jsonl is
           # getting large so the user remembers to /clear).
@@ -4771,8 +4786,6 @@ async def main_loop(
             # Pure text response with no tools and no card created
             if final_text:
               _await_channel(_send_response(channel, chat_id, final_text, db))
-          ctx.total_cost += event.cost
-          ctx.record_context_usage(event.usage)
 
       # A recall turn's first SDK token can take a long time (resume +
       # reading the past transcript); until then only non-progress

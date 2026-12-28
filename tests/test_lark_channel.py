@@ -4,12 +4,14 @@ import asyncio
 import contextlib
 import json
 import urllib.error
+from pathlib import Path
 from unittest import mock
 
 import pytest
 
 from nemo.agent_factory import MediaVision
-from nemo.channel import IncomingMessage
+from nemo import cards
+from nemo.channel import CardRef, IncomingMessage
 from nemo.lark import api as lark_api
 from nemo.lark import card_doc
 from nemo.lark.events import LarkEvent, LarkEventStream
@@ -898,11 +900,11 @@ def test_marked_code_posts_to_the_turns_thread(anchor, source, expected):
   with mock.patch("nemo.lark_channel.lark_auth.get_token", return_value="t"), \
        mock.patch.object(lark_api, "reply_post") as reply, \
        mock.patch.object(lark_api, "send_post") as send:
-    rendered = asyncio.run(ch.deliver_reply_posts(
+    rendered = asyncio.run(ch.deliver_reply_artifacts(
       ch.chat_id, original, thread_anchor=anchor, source_message_id=source))
   reply.assert_called_once_with("t", expected, "```diff\n-old\n+new\n```")
   send.assert_not_called()
-  assert rendered == ["Explanation\n\n_Code sent in a separate message._", "Second answer"]
+  assert rendered.parts == ["Explanation\n\n_Code sent in a separate message._", "Second answer"]
 
 
 def test_ordinary_and_quoted_code_stay_in_the_card():
@@ -910,7 +912,7 @@ def test_ordinary_and_quoted_code_stay_in_the_card():
   original = ["```diff\n-old\n+new\n```\n\n````md\n```diff post\nexample\n```\n````"]
   with mock.patch.object(lark_api, "send_post") as send, \
        mock.patch.object(lark_api, "reply_post") as reply:
-    assert asyncio.run(ch.deliver_reply_posts(ch.chat_id, original)) == original
+    assert asyncio.run(ch.deliver_reply_artifacts(ch.chat_id, original)).parts == original
   send.assert_not_called()
   reply.assert_not_called()
 
@@ -920,9 +922,143 @@ def test_post_fence_stays_open_across_markdown_fences_in_diff_context():
   original = ["```diff post\n ```python\n-print(1)\n+print(2)\n ```\n```"]
   with mock.patch("nemo.lark_channel.lark_auth.get_token", return_value="t"), \
        mock.patch.object(lark_api, "reply_post") as reply:
-    asyncio.run(ch.deliver_reply_posts(ch.chat_id, original, source_message_id="om_user"))
+    asyncio.run(ch.deliver_reply_artifacts(ch.chat_id, original, source_message_id="om_user"))
   reply.assert_called_once_with(
     "t", "om_user", "````diff\n ```python\n-print(1)\n+print(2)\n ```\n````")
+
+
+@pytest.mark.parametrize("mode, anchor, expected", [
+  ("group", "", ""), ("topic", "", "om_user"), ("group", "om_fork", "om_fork"),
+])
+def test_visualize_fence_sends_fixed_card_in_the_turn_scope(tmp_path, mode, anchor, expected):
+  ch = _build_topic_channel()
+  ch._chat_mode = mode
+  ch._reply_anchor = "om_latest_unrelated"
+  (tmp_path / "timer.html").write_text("<button>Start</button>")
+  image = b"thumbnail fixture"
+  (tmp_path / "timer.png").write_bytes(image)
+  data = {"path": "timer.html", "title": "90 秒倒计时", "thumbnail": "timer.png",
+          "thumbnail_alt": "1:30，待开始", "description": "打开后点开始。",
+          "button_label": "打开倒计时"}
+  block = f"```visualize\n{json.dumps(data)}\n```"
+  parts = [f"Above\n{block}\nBelow", block]
+
+  def upload(token, path):
+    assert token == "t"
+    assert Path(path).read_bytes() == image
+    return "img_timer"
+
+  with mock.patch("nemo.lark_channel.lark_auth.get_token", return_value="t"), \
+       mock.patch.object(lark_api, "upload_image", side_effect=upload) as uploaded, \
+       mock.patch.object(lark_api, "reply_card", return_value="om_preview") as reply, \
+       mock.patch.object(lark_api, "send_card", return_value="om_preview") as send:
+    rendered = asyncio.run(ch.deliver_reply_artifacts(
+      ch.chat_id, parts, working_dir=str(tmp_path),
+      thread_anchor=anchor, source_message_id="om_user"))
+  if expected:
+    send.assert_not_called()
+    reply.assert_called_once()
+    _, destination, card, threaded = reply.call_args.args
+    assert (destination, threaded) == (expected, True)
+  else:
+    reply.assert_not_called()
+    send.assert_called_once()
+    _, destination, card = send.call_args.args
+    assert destination == ch.chat_id
+  assert card["schema"] == "2.0"
+  assert card["config"]["width_mode"] == "compact"
+  assert card["header"]["template"] == "blue"
+  assert card["header"]["title"]["content"] == "90 秒倒计时"
+  assert "icon" not in card["header"]
+  row, button, browser_link = card["body"]["elements"]
+  image_column, description_column = row["columns"]
+  assert image_column["elements"][0]["img_key"] == "img_timer"
+  assert image_column["elements"][0]["alt"]["content"] == "1:30，待开始"
+  assert description_column["elements"][0]["text"]["content"] == "打开后点开始。"
+  assert (button["tag"], button["type"], button["width"]) == ("button", "primary", "fill")
+  assert button["text"]["content"] == "打开倒计时"
+  action = button["behaviors"][0]
+  assert action["type"] == "open_url"
+  assert action["pc_url"].startswith("https://applink.larksuite.com/")
+  assert browser_link["content"] == f"[Open in browser]({action['default_url']})"
+  assert browser_link["i18n_content"]["zh_cn"].startswith("[在浏览器打开](https://livecodes.io/")
+  uploaded.assert_called_once()
+  assert rendered.parts == ["Above\n\nBelow", ""]
+  assert rendered.finalized_card is None
+
+
+def test_control_when_preview_card_cannot_send_reply_has_only_markdown_links(tmp_path):
+  ch = _build_topic_channel()
+  (tmp_path / "timer.html").write_text("<button>Start</button>")
+  block = '```visualize\n{"path":"timer.html","title":"Countdown"}\n```'
+  with mock.patch("nemo.lark_channel.lark_auth.get_token", return_value="t"), \
+       mock.patch.object(lark_api, "reply_card", side_effect=RuntimeError("rejected")) as reply:
+    rendered = asyncio.run(ch.deliver_reply_artifacts(
+      ch.chat_id, [block], working_dir=str(tmp_path), source_message_id="om_user"))
+  reply.assert_called_once()
+  assert rendered.parts[0].startswith("[Countdown](https://applink.larksuite.com/")
+  assert " · [Browser](https://livecodes.io/" in rendered.parts[0]
+  assert "timer.html" not in rendered.parts[0]
+  assert rendered.finalized_card is None
+
+
+def test_control_when_turn_card_cannot_become_the_preview_keeps_link_in_reply(tmp_path):
+  ch = _build_topic_channel()
+  (tmp_path / "timer.html").write_text("<button>Start</button>")
+  block = '```visualize\n{"path":"timer.html","title":"Countdown"}\n```'
+  ref = CardRef("om_working", "card_entity", "om_user")
+  with mock.patch.object(ch, "update_turn_card", side_effect=RuntimeError("rejected")) as update, \
+       mock.patch.object(lark_api, "reply_card") as reply:
+    delivery = asyncio.run(ch.deliver_reply_artifacts(
+      ch.chat_id, [block], working_dir=str(tmp_path), turn_card=ref, thread_anchor=ref.anchor))
+  update.assert_awaited_once()
+  assert update.call_args.args[0] == ref
+  assert update.call_args.kwargs == {"force": True}
+  reply.assert_not_called()
+  assert delivery.parts[0].startswith("[Countdown](https://applink.larksuite.com/")
+  assert delivery.finalized_card is None
+
+
+def test_thumbnail_outside_workspace_does_not_leave_the_workspace(tmp_path):
+  ch = _build_topic_channel()
+  workspace = tmp_path / "project"
+  workspace.mkdir()
+  (workspace / "timer.html").write_text("<button>Start</button>")
+  (tmp_path / "outside.png").write_bytes(b"image")
+  block = ('```visualize\n{"path":"timer.html","thumbnail":"../outside.png",'
+           '"description":"Start the timer."}\n```')
+  with mock.patch("nemo.lark_channel.lark_auth.get_token", return_value="t"), \
+       mock.patch.object(lark_api, "upload_image") as upload, \
+       mock.patch.object(lark_api, "reply_card", return_value="om_preview") as reply:
+    delivery = asyncio.run(ch.deliver_reply_artifacts(
+      ch.chat_id, [block], working_dir=str(workspace), source_message_id="om_user"))
+  upload.assert_not_called()
+  reply.assert_called_once()
+  card = reply.call_args.args[2]
+  assert [element["tag"] for element in card["body"]["elements"]] == ["div", "button", "markdown"]
+  assert card["header"]["icon"]["tag"] == "standard_icon"
+  assert delivery.finalized_card.message_id == "om_preview"
+  assert delivery.parts == [""]
+
+
+def test_visualize_fence_is_preserved_in_examples_and_hidden_during_streaming(tmp_path):
+  ch = _build_topic_channel()
+  block = '```visualize\n{"path":"private.html"}\n```'
+  example = f"````markdown\n{block}\n````"
+  incomplete = block.removesuffix("```")
+  assert cards.entity_answer_content("Answer\n" + incomplete) == (
+    "Answer\nPreparing interactive preview…")
+  assert cards.entity_answer_content(example) == example
+  with mock.patch.object(lark_api, "send_card") as send, \
+       mock.patch.object(lark_api, "reply_card") as reply:
+    rendered = asyncio.run(ch.deliver_reply_artifacts(
+      ch.chat_id, [example, incomplete, block],
+      working_dir=str(tmp_path), source_message_id="om_user"))
+  assert rendered.parts[0] == example
+  assert rendered.parts[1] == "Interactive preview unavailable (invalid reference)."
+  assert rendered.parts[2] == "Interactive preview unavailable (HTML file could not be read)."
+  send.assert_not_called()
+  reply.assert_not_called()
 
 
 def test_send_card_plain_in_topic_without_anchor():

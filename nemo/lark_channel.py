@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 import time
 import urllib.error
 from dataclasses import dataclass, field
@@ -21,15 +22,16 @@ from .cards import (
   STATUS_ELEMENT_ID,
   TIMELINE_ELEMENT_ID,
   build_stale_card,
+  build_visualization_card,
   card_with_media_as_text,
   entity_answer_content,
   timeline_header,
 )
-from .channel import CardRef, Channel, IncomingMessage
+from .channel import CardRef, Channel, IncomingMessage, ReplyDelivery
 from .config import load_credentials, load_relay_config
 from .lark import api as lark_api
 from .lark import auth as lark_auth
-from .lark import card_doc
+from .lark import card_doc, livecodes
 from .lark.cardkit import (
     CardEntity,
     CardKitDegradedError,
@@ -533,7 +535,8 @@ class LarkChannel(Channel):
     "(for example, ```python post). Nemo sends these marked blocks as a "
     "separate Markdown post in the current conversation and retains the "
     "code in the reply card if delivery fails. Return the marked block in "
-    "your answer so Nemo can deliver it."
+    "your answer so Nemo can deliver it.\n\n"
+    + livecodes.VISUALIZATION_HINT
   )
 
   # Class-level defaults so receive() is safe even when a test builds the
@@ -1606,11 +1609,82 @@ class LarkChannel(Channel):
         lark_api.reply_message, self._reply_anchor, text, True)
     return self._retry_on_auth_error(lark_api.send_text, chat_id, text)
 
-  async def deliver_reply_posts(
+  def _reply_artifact_anchor(
+    self, chat_id: str, thread_anchor: str, source_message_id: str,
+  ) -> str:
+    if not thread_anchor and self._chat_mode == "topic" and chat_id == self.chat_id:
+      if not source_message_id:
+        raise ValueError("no source message for the topic reply")
+      return source_message_id
+    return thread_anchor
+
+  async def _deliver_visualizations(
+    self, chat_id: str, parts: list[str], working_dir: str,
+    thread_anchor: str, source_message_id: str, turn_card: CardRef | None,
+  ) -> ReplyDelivery:
+    prepared = await asyncio.to_thread(
+      lambda: [livecodes.prepare_answer(part, working_dir) for part in parts])
+    previews = list(dict.fromkeys(
+      piece for part in prepared for piece in part if isinstance(piece, livecodes.Preview)))
+    preview_only = bool(previews) and not any(
+      piece.strip() for part in prepared for piece in part if isinstance(piece, str))
+    # Keep the first preview at the original card's position. Send any others
+    # first so a failed send can still use the regular Done body for its links.
+    primary = previews[0] if preview_only and turn_card is not None else None
+    pending = [*previews[1:], primary] if primary is not None else previews
+    fallbacks: dict[livecodes.Preview, str] = {}
+    delivered: CardRef | None = None
+    for preview in pending:
+      thumbnail_key = ""
+      if preview.thumbnail is not None:
+        try:
+          suffix, image = preview.thumbnail
+          with tempfile.NamedTemporaryFile(suffix=suffix) as thumbnail:
+            thumbnail.write(image)
+            thumbnail.flush()
+            thumbnail_key = await asyncio.to_thread(
+              self._retry_on_auth_error, lark_api.upload_image, thumbnail.name)
+        except Exception as e:
+          log.warning("Interactive preview thumbnail upload failed (%s)", type(e).__name__)
+      try:
+        card = build_visualization_card(preview, thumbnail_key)
+        if preview == primary and turn_card is not None and not fallbacks:
+          await self.stop_turn_answer_stream(turn_card)
+          delivered = await self.update_turn_card(turn_card, card, force=True)
+        else:
+          anchor = self._reply_artifact_anchor(chat_id, thread_anchor, source_message_id)
+          if anchor:
+            message_id = await asyncio.to_thread(
+              self._retry_on_auth_error, lark_api.reply_card, anchor, card, True)
+          else:
+            message_id = await asyncio.to_thread(
+              self._retry_on_auth_error, lark_api.send_card, chat_id, card)
+          if delivered is None:
+            delivered = CardRef(message_id=message_id, anchor=anchor)
+      except Exception as e:
+        log.warning("Interactive preview card failed, retaining links (%s)", type(e).__name__)
+        fallbacks[preview] = preview.as_markdown()
+
+    rendered = []
+    for part in prepared:
+      text = "".join(piece if isinstance(piece, str) else fallbacks.get(piece, "")
+                     for piece in part)
+      if any(isinstance(piece, livecodes.Preview) for piece in part):
+        text = text.strip("\r\n")
+      rendered.append(text)
+    return ReplyDelivery(rendered, delivered if preview_only and not fallbacks else None)
+
+  async def deliver_reply_artifacts(
     self, chat_id: str, parts: list[str], *, thread_anchor: str = "",
-    source_message_id: str = "",
-  ) -> list[str]:
-    """Post marked code once, then keep the explanation on the reply card."""
+    source_message_id: str = "", working_dir: str = "", turn_card: CardRef | None = None,
+  ) -> ReplyDelivery:
+    """Send separate visualization cards and marked code posts."""
+    if any("visualize" in part or "" in part for part in parts):
+      delivery = await self._deliver_visualizations(
+        chat_id, parts, working_dir, thread_anchor, source_message_id, turn_card)
+      if delivery.finalized_card is not None:
+        return delivery
+      parts = delivery.parts
     marked: list[list[tuple[re.Match[str], str]]] = []
     for text in parts:
       blocks = []
@@ -1629,14 +1703,11 @@ class LarkChannel(Channel):
       marked.append(blocks)
     markdown = "\n\n".join(code for blocks in marked for _, code in blocks)
     if not markdown:
-      return parts
+      return ReplyDelivery(parts)
 
     sent = False
     try:
-      if not thread_anchor and self._chat_mode == "topic" and chat_id == self.chat_id:
-        thread_anchor = source_message_id
-        if not thread_anchor:
-          raise ValueError("no source message for the topic reply")
+      thread_anchor = self._reply_artifact_anchor(chat_id, thread_anchor, source_message_id)
       if thread_anchor:
         await asyncio.to_thread(
           self._retry_on_auth_error, lark_api.reply_post, thread_anchor, markdown)
@@ -1665,7 +1736,7 @@ class LarkChannel(Channel):
         note = "_Code sent in a separate message._"
         reply = f"{reply}\n\n{note}" if reply else note
       rendered.append(reply)
-    return rendered
+    return ReplyDelivery(rendered)
 
   def supports_threads(self) -> bool:
     # Lark message threads work in group chats (and topic groups). p2p has no

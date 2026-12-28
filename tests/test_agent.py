@@ -42,6 +42,7 @@ from nemo.agent import (
 )
 from nemo import cards
 from nemo.channel import CardRef, Channel, IncomingMessage
+from nemo.lark_channel import LarkChannel
 from nemo.turn import (
   AnswerDeltaEvent, AnswerEvent, BackgroundTaskDoneEvent,
   BackgroundTurnDoneEvent,
@@ -108,7 +109,7 @@ class _FakeDB:
 
 class _FakeChannel:
   reply_format_hint = ""
-  deliver_reply_posts = Channel.deliver_reply_posts
+  deliver_reply_artifacts = Channel.deliver_reply_artifacts
 
   def __init__(self, _chat_id):
     self.token = "tok"
@@ -8287,31 +8288,86 @@ def test_entity_turn_sends_one_card_and_forces_the_done_update(tmp_path):
   assert done and all(done)
 
 
+class _ArtifactTurnChannel(_TransportTurnChannel):
+  _chat_mode = "group"
+  deliver_reply_artifacts = LarkChannel.deliver_reply_artifacts
+  _deliver_visualizations = LarkChannel._deliver_visualizations
+  _reply_artifact_anchor = LarkChannel._reply_artifact_anchor
+
+  def _retry_on_auth_error(self, fn, *args):
+    assert self.sent_turn_cards
+    self.events.append("artifact")
+    return fn(self.token, *args)
+
+
 def test_marked_diff_is_posted_after_the_working_card_and_before_done(tmp_path):
-  from nemo.lark_channel import LarkChannel
-
-  class _PostChannel(_TransportTurnChannel):
-    _chat_mode = "group"
-    deliver_reply_posts = LarkChannel.deliver_reply_posts
-
-    def _retry_on_auth_error(self, fn, *args):
-      assert self.sent_turn_cards
-      self.events.append("post")
-      return fn(self.token, *args)
-
   answer = "Explanation\n\n```diff post\n-old\n+new\n```"
   with mock.patch("nemo.lark_channel.lark_api.send_post") as post:
-    channel = _run_transport_turn(tmp_path, _PostChannel(), answer)
+    channel = _run_transport_turn(tmp_path, _ArtifactTurnChannel(), answer)
   post.assert_called_once_with("tok", "oc_test", "```diff\n-old\n+new\n```")
   assert len(channel.sent_turn_cards) == 1
-  assert channel.events.index("post") < channel.events.index("done")
+  assert channel.events.index("artifact") < channel.events.index("done")
   done = str(_final_card(channel))
   assert "Explanation" in done and "-old" not in done
 
   with mock.patch("nemo.lark_channel.lark_api.send_post", side_effect=RuntimeError("rejected")):
-    channel = _run_transport_turn(tmp_path, _PostChannel(), answer)
+    channel = _run_transport_turn(tmp_path, _ArtifactTurnChannel(), answer)
   done = str(_final_card(channel))
   assert "Explanation" in done and "-old" in done and "```diff post" not in done
+
+
+def test_claude_turn_sends_visualize_card_from_project_directory(tmp_path):
+  (tmp_path / "demo.html").write_text("<button>Start</button>")
+  answer = 'Explanation\n\n```visualize\n{"path":"demo.html","title":"Demo"}\n```'
+  with mock.patch("nemo.lark_channel.lark_api.send_card") as send:
+    channel = _run_transport_turn(tmp_path, _ArtifactTurnChannel(), answer)
+  send.assert_called_once()
+  token, chat_id, preview = send.call_args.args
+  assert (token, chat_id) == ("tok", "oc_test")
+  assert preview["header"]["title"]["content"] == "Demo"
+  assert channel.events.index("artifact") < channel.events.index("done")
+  done = str(_final_card(channel))
+  assert "Explanation" in done and "Interactive preview sent" not in done
+  assert "demo.html" not in done
+
+
+def test_preview_only_turn_reuses_its_working_card(tmp_path):
+  class _PreviewChannel(_ArtifactTurnChannel):
+    async def update_turn_card(self, ref, card, *, force=False):
+      if force and card.get("header", {}).get("title", {}).get("content") == "Demo":
+        self._done_rendered = True
+      return await super().update_turn_card(ref, card, force=force)
+
+  (tmp_path / "demo.html").write_text("<button>Start</button>")
+  answer = '```visualize\n{"path":"demo.html","title":"Demo"}\n```'
+  with mock.patch("nemo.lark_channel.lark_api.send_card") as send:
+    channel = _run_transport_turn(tmp_path, _PreviewChannel(), answer)
+  send.assert_not_called()
+  assert len(channel.sent_turn_cards) == 1
+  ref, preview, force = channel.turn_updates[-1]
+  assert ref == channel.sent_turn_cards[0][0]
+  assert preview["header"]["title"]["content"] == "Demo"
+  assert force
+  assert not channel.streamed
+
+
+def test_control_with_the_old_preview_notice_the_turn_delivers_two_cards(tmp_path, monkeypatch):
+  from nemo.lark import livecodes
+
+  prepare = livecodes.prepare_answer
+  notice = "_Interactive preview sent as a separate card._"
+
+  def retain_notice(text, working_dir):
+    return [*prepare(text, working_dir), notice]
+
+  monkeypatch.setattr(livecodes, "prepare_answer", retain_notice)
+  (tmp_path / "demo.html").write_text("<button>Start</button>")
+  answer = '```visualize\n{"path":"demo.html","title":"Demo"}\n```'
+  with mock.patch("nemo.lark_channel.lark_api.send_card", return_value="om_preview") as send:
+    channel = _run_transport_turn(tmp_path, _ArtifactTurnChannel(), answer)
+  send.assert_called_once()
+  assert len(channel.sent_turn_cards) == 1
+  assert notice in str(_final_card(channel))
 
 
 def test_the_done_card_is_the_canonical_render_not_the_entity_shape(tmp_path):

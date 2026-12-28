@@ -103,7 +103,7 @@ class _FakeMainAgent:
 
 
 class _ThreadChannel:
-  deliver_reply_posts = Channel.deliver_reply_posts
+  deliver_reply_artifacts = Channel.deliver_reply_artifacts
 
   def __init__(self, threads=True):
     self._threads = threads
