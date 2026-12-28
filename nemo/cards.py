@@ -22,6 +22,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from .lark.livecodes import preview_text as preview_visualization
 from .types import JsonObject, JsonValue
 
 
@@ -1464,6 +1465,8 @@ def _fold_element(info: str, payload: str, depth: int) -> JsonObject:
 
 
 def _normalize_card_markdown(text: str, *, streaming: bool = False) -> str:
+  if streaming:
+    text = preview_visualization(text)
   text = _normalize_markdown_images(text)
   text = _normalize_file_references(text, streaming=streaming)
   return _normalize_inline_html(text)
@@ -2211,7 +2214,7 @@ _SUMMARY_LINE_PREFIX_RE = re.compile(r"^\s*(?:#{1,6}|>|[-+*]|\d+[.)])\s+", re.MU
 
 def turn_summary(text: str) -> str:
   """A short plain-text excerpt for the Lark conversation list."""
-  chunks = _split_rich_fences(_normalize_html_containers(text[:4096]))
+  chunks = _split_rich_fences(_normalize_html_containers(preview_visualization(text[:4096])))
   prose = "\n".join(
     chunk for kind, _, payload in chunks if kind != "chart"
     for fenced, chunk in _outside_fences(payload) if not fenced)

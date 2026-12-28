@@ -6,13 +6,17 @@ import asyncio
 import inspect
 import json
 import os
+import re
 import sys
 import threading
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from lzstring import LZString
 
-from nemo import codex_agent
+from nemo import cards, codex_agent
 from nemo.codex_agent import CodexCodingAgent
+from nemo.lark import livecodes
 from nemo.turn import AnswerEvent, DoneEvent, ErrorEvent, ProgressEvent
 
 
@@ -111,6 +115,10 @@ def _fake_server():
         item("item/started", "commandExecution", id="command", command="test")
         item("item/completed", "commandExecution", id="command", command="test")
         answer = "X" * 75_000 if case == "long" else params["input"][0]["text"].split("\n")[-1]
+        if case == "visualize":
+          source = Path("countdown.html").resolve()
+          source.write_text('<button id="start">开始</button>', encoding="utf-8")
+          answer = "visualize" + json.dumps({"path": str(source), "title": "倒计时"}) + ""
         item("item/completed", "agentMessage", id="answer", text=answer)
         if case == "resume":
           totals(235, 64, 23)
@@ -188,6 +196,62 @@ def test_codex_app_server_routes_out_of_order_notices_and_large_events(tmp_path,
     assert turn["params"]["input"] == [{"type": "text", "text": "inspect"}]
 
   asyncio.run(run())
+
+
+def _visualize_reply(project, app_server):
+  async def run():
+    agent = app_server("visualize")
+    await agent.start(str(project), "default")
+    events = []
+    await agent.run_turn("Show an interactive timer", events.append)
+    return next(event.text for event in events if isinstance(event, AnswerEvent))
+
+  return asyncio.run(run())
+
+
+def test_codex_visualize_reply_links_to_lark_sidebar_and_livecodes(tmp_path, app_server):
+  answer = _visualize_reply(tmp_path, app_server)
+  assert livecodes.VISUALIZE_OPEN not in answer and str(tmp_path) not in answer
+  sidebar, browser = re.findall(r"\]\((https://[^)]+)\)", answer)
+  app_link = urlsplit(sidebar)
+  assert app_link.hostname == "applink.larksuite.com"
+  assert parse_qs(app_link.query)["url"] == [browser]
+  assert parse_qs(app_link.query)["mode"] == ["sidebar-semi"]
+  share = urlsplit(browser)
+  assert share.hostname == "livecodes.io"
+  assert parse_qs(share.query)["mode"] == ["result"]
+  encoded = parse_qs(share.query)["x"][0].removeprefix("code/")
+  config = json.loads(LZString.decompressFromEncodedURIComponent(encoded))
+  assert config["markup"]["content"].endswith('<button id="start">开始</button>')
+  assert cards.rich_elements(answer)[0]["content"] == answer
+
+
+def test_control_without_visualize_renderer_codex_outputs_raw_reference(tmp_path, app_server, monkeypatch):
+  monkeypatch.setattr(codex_agent, "render_answer", lambda text, _: text)
+  assert _visualize_reply(tmp_path, app_server).startswith(livecodes.VISUALIZE_OPEN)
+
+
+def test_visualize_preview_preserves_code_and_hides_incomplete_reference(tmp_path):
+  ref = livecodes.VISUALIZE_OPEN + json.dumps({"path": str(tmp_path / "timer.html")}) + ""
+  fenced = f"~~~~text\n{ref}\n~~~\n~~~~"
+  assert livecodes.render_answer(fenced, str(tmp_path)) == fenced
+  assert cards.entity_answer_content(f"Answer\n{ref[:-1]}").endswith("Preparing interactive preview…")
+  assert not str(tmp_path) in cards.turn_summary(f"Answer\n{ref[:-1]}")
+  assert cards.entity_answer_content(f"Answer\n{livecodes.VISUALIZE_OPEN[:4]}") == "Answer\n"
+
+
+def test_visualize_rejects_references_outside_workspace_and_oversized_links(tmp_path, monkeypatch):
+  root = tmp_path / "workspace"
+  root.mkdir()
+  external = tmp_path / "external.html"
+  external.write_text("<p>Outside this workspace</p>")
+  (root / "link.html").symlink_to(external)
+  reference = 'visualize{"path":"link.html"}'
+  assert "outside the workspace" in livecodes.render_answer(reference, str(root))
+  (root / "contained.html").write_text("<button>Start</button>")
+  monkeypatch.setattr(livecodes, "_MAX_LINK_LENGTH", 200)
+  reference = 'visualize{"path":"contained.html"}'
+  assert "link is too long" in livecodes.render_answer(reference, str(root))
 
 
 def test_control_codex_user_text_contains_instructions_with_the_old_prefix(
