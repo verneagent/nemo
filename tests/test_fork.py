@@ -1636,14 +1636,19 @@ def test_close_confirms_unpublished_work_can_cancel_or_discard(tmp_path, committ
       card = ch.thread_cards[-1][1]
       expected = "commits that have not been merged" if committed else "uncommitted changes"
       assert expected in str(card)
-      card_id = sess.close_confirmation
-      assert card_id
+      confirmation = sess.close_confirmation
+      assert confirmation and confirmation.card_id
       buttons = dict(_card_buttons(card))
       assert set(buttons) == {"放弃并关闭", "取消"}
-      return card_id, buttons
+      return confirmation.message_id, buttons
 
     card_id, buttons = await confirm_close()
     assert await mgr.branch_action(buttons["取消"], card_id)
+    updated_id, result = ch.updates[-1]
+    assert updated_id == card_id and ch.forces[-1] is True
+    _assert_close_result(
+      result, "Fork close canceled", "grey", "You can keep working in this fork.")
+    assert not ch.thread_texts
     assert await mgr.branch_action(buttons["放弃并关闭"], card_id)
     assert mgr.get(sess.thread_id) is sess and not sess.agent.stopped
     assert os.path.exists(os.path.join(ws.path, "retry.py"))
@@ -1656,10 +1661,52 @@ def test_close_confirms_unpublished_work_can_cancel_or_discard(tmp_path, committ
     assert await mgr.branch_action(buttons["放弃并关闭"], "om_another_card")
     assert os.path.isdir(ws.path)
     assert await mgr.branch_action(buttons["放弃并关闭"], card_id)
+    updated_id, result = ch.updates[-1]
+    assert updated_id == card_id and ch.forces[-1] is True
+    _assert_close_result(result, "Fork closed", "green", "The unpublished work was discarded.")
     assert mgr.get(sess.thread_id) is None and sess.agent.stopped
     assert not os.path.exists(ws.path)
     assert not fork_workspace.branch_exists(project, ws.branch)
     assert _git(project, "rev-parse", "HEAD") == old_main
+  asyncio.run(run())
+
+
+def _assert_close_result(card, title, color, body):
+  assert card["schema"] == "2.0"
+  assert card["header"]["title"]["content"] == title
+  assert card["header"]["template"] == color
+  assert card["body"]["elements"] == [{"tag": "markdown", "content": body}]
+
+
+def test_control_legacy_close_results_show_a_generic_header_and_plain_text(tmp_path):
+  async def legacy_result(self, sess, result, *, confirmation=None):
+    if confirmation is not None:
+      await self._ch.update_card(
+        confirmation.message_id,
+        cards.build_card("Close fork", body="Close canceled. " + result.body))
+    else:
+      await self._ch.send_text_in_thread(sess.root_msg_id, "Fork closed.")
+
+  async def run():
+    ch = _ThreadChannel()
+    mgr, _, sess = await _open_worked_fork(ch, tmp_path)
+    retry = os.path.join(sess.workspace.path, "retry.py")
+    assert await mgr.close(sess.thread_id)
+    confirmation = sess.close_confirmation
+    assert confirmation is not None
+    count = len(ch.thread_cards)
+    force_count = len(ch.forces)
+    with mock.patch.object(ForkManager, "_show_close_result", legacy_result):
+      assert await mgr.branch_action("fork_close:cancel", confirmation.message_id)
+      assert mgr.get(sess.thread_id) is sess
+      os.unlink(retry)
+      assert await mgr.close(sess.thread_id)
+    assert ch.updates[-1][0] == confirmation.message_id
+    assert ch.updates[-1][1]["header"]["title"]["content"] == "Close fork"
+    assert len(ch.forces) == force_count  # Cancel used the legacy message PATCH.
+    assert len(ch.thread_cards) == count
+    assert ch.thread_texts == [(sess.root_msg_id, "Fork closed.")]
+
   asyncio.run(run())
 
 
@@ -1936,7 +1983,10 @@ def test_close_of_a_fork_whose_worktree_vanished_ends_cleanly(tmp_path):
 
     assert await mgr.close("omt_1") is True
     assert mgr.get("omt_1") is None, "the gone fork must not stay retryable"
-    assert ch.thread_texts[-1][1] == "Fork closed."
+    anchor, result = ch.thread_cards[-1]
+    assert anchor == sess.root_msg_id
+    _assert_close_result(result, "Fork closed", "green", "The fork worktree has been removed.")
+    assert not ch.thread_texts
   asyncio.run(_run())
 
 

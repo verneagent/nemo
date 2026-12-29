@@ -227,6 +227,13 @@ class _ForkSteering:
   task: asyncio.Task[None] | None = None
 
 
+@dataclass(frozen=True)
+class _CloseResult:
+  title: str
+  body: str
+  color: str
+
+
 @dataclass
 class ForkSession:
   """One live fork: its agent, workspace, Lark sub-thread, and turn lock."""
@@ -257,7 +264,7 @@ class ForkSession:
   closing: bool = False
   # A queued close refuses inputs while the owning agent is still counted as live.
   close_requested: bool = False
-  close_confirmation: str | None = None  # card message ID
+  close_confirmation: CardRef | None = None
   lock: asyncio.Lock = field(default_factory=asyncio.Lock)
   ack_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
   steering: _ForkSteering | None = None
@@ -2025,19 +2032,24 @@ class ForkManager:
       sess.steering.accepting = False
     try:
       async with self._close_lock:
-        await self._process_close(sess)
+        result = await self._process_close(sess)
+        if result is not None:
+          await self._show_close_result(sess, result)
     finally:
       sess.close_requested = False
     return True
 
-  async def _process_close(self, sess: ForkSession, *, discard: bool = False) -> str:
+  async def _process_close(
+    self, sess: ForkSession, *, discard: bool = False,
+  ) -> _CloseResult | None:
+    kind = "Fork" if sess.writable else "Consult"
     try:
       await asyncio.wait_for(sess.lock.acquire(), timeout=10)
     except TimeoutError:
-      result = "The fork is still working. Let the turn finish or stop it with `/esc`, then retry `/fork close`."
-      if not discard:
-        await self.notice(sess.thread_id, result)
-      return result
+      return _CloseResult(
+        f"{kind} is still working",
+        "Let the turn finish or stop it with `/esc`, then retry `/fork close`.",
+        "orange")
     try:
       sess.close_confirmation = None
       ws = sess.workspace
@@ -2049,7 +2061,7 @@ class ForkManager:
             reasons.append("uncommitted changes")
           if unpublished:
             reasons.append("commits that have not been merged into `main`")
-          msg_id, _ = await self._ch.send_card_in_thread(
+          confirmation, _ = await self._ch.send_turn_card_in_thread(
             sess.root_msg_id,
             cards.build_card(
               "Close fork?", body=(
@@ -2059,10 +2071,10 @@ class ForkManager:
                 ("放弃并关闭", f"{FORK_CLOSE_PREFIX}discard", "danger"),
                 ("取消", f"{FORK_CLOSE_PREFIX}cancel", "default"),
               ]))
-          if msg_id:
-            sess.close_confirmation = msg_id
-            log.info("fork close confirmation sent: thread=%s card=%s", sess.thread_id, msg_id)
-          return ""
+          sess.close_confirmation = confirmation
+          log.info("fork close confirmation sent: thread=%s card=%s",
+                   sess.thread_id, confirmation.message_id)
+          return None
       if self._stop_watches is not None:
         await self._stop_watches(sess.thread_id)
       if not sess.closing:
@@ -2072,10 +2084,8 @@ class ForkManager:
         await asyncio.to_thread(ws.remove, discard=discard)
     except Exception as exc:
       log.warning("fork close failed: thread=%s error=%s", sess.thread_id, exc)
-      result = f"Could not close this fork. {exc}\n\nRetry `/fork close`."
-      if not discard:
-        await self.notice(sess.thread_id, result)
-      return result
+      return _CloseResult(
+        f"Could not close the {kind.lower()}", f"{exc}\n\nRetry `/fork close`.", "red")
     finally:
       sess.lock.release()
     self._forks.pop(sess.thread_id, None)
@@ -2085,54 +2095,61 @@ class ForkManager:
       except Exception as exc:
         log.warning("fork registry cleanup failed: %s", exc)
     if discard:
-      result = "Discarded the unpublished work and closed the fork."
+      body = "The unpublished work was discarded."
     elif ws is not None:
-      result = "Fork closed."
+      body = "The fork worktree has been removed."
     else:
-      result = "Consult closed."
+      body = "The read-only session has ended."
     log.info("fork closed: thread=%s branch=%s discard=%s",
              sess.thread_id, ws.branch if ws else "", discard)
-    if not discard:
+    return _CloseResult(f"{kind} closed", body, "green")
+
+  async def _show_close_result(
+    self, sess: ForkSession, result: _CloseResult, *, confirmation: CardRef | None = None,
+  ) -> None:
+    card = cards.build_card(result.title, body=result.body, color=result.color)
+    try:
+      if confirmation is None:
+        await self._ch.send_turn_card_in_thread(sess.root_msg_id, card)
+      else:
+        await self._ch.update_turn_card(confirmation, card, force=True)
+    except Exception as exc:
+      log.warning("fork close result card failed: thread=%s error=%s", sess.thread_id, exc)
       try:
-        await self._ch.send_text_in_thread(sess.root_msg_id, result)
-      except Exception as exc:
-        log.warning("fork close result failed: %s", exc)
-    return result
+        await self._ch.send_text_in_thread(sess.root_msg_id, f"{result.title}. {result.body}")
+      except Exception as fallback_exc:
+        log.warning("fork close result reply failed: %s", fallback_exc)
 
   async def _close_action(self, action: str, card_msg_id: str) -> bool:
     decision = action.removeprefix(FORK_CLOSE_PREFIX)
     if decision not in ("discard", "cancel") or not card_msg_id:
       return True
     async with self._close_lock:
-      sess = next((s for s in self._forks.values()
-                   if s.close_confirmation == card_msg_id), None)
-      if sess is None:
+      for sess in self._forks.values():
+        confirmation = sess.close_confirmation
+        if confirmation is not None and confirmation.message_id == card_msg_id:
+          break
+      else:
         try:
           await self._ch.send_text_in_thread(
             card_msg_id, "This close confirmation expired. Run `/fork close` to check the fork again.")
         except Exception as exc:
           log.warning("fork expired confirmation reply failed: %s", exc)
         return True
-      elif sess.close_requested:
+      if sess.close_requested:
         return True
+      sess.close_confirmation = None
+      if decision == "cancel":
+        result = _CloseResult(
+          "Fork close canceled", "You can keep working in this fork.", "grey")
       else:
-        sess.close_confirmation = None
-        if decision == "cancel":
-          result = "Close canceled. You can keep working in this fork."
-        else:
-          sess.close_requested = True
-          try:
-            result = await self._process_close(sess, discard=True)
-          finally:
-            sess.close_requested = False
-      try:
-        await self._ch.update_card(card_msg_id, cards.build_card("Close fork", body=result))
-      except Exception as exc:
-        log.warning("fork close confirmation update failed: %s", exc)
+        sess.close_requested = True
         try:
-          await self._ch.send_text_in_thread(card_msg_id, result)
-        except Exception as fallback_exc:
-          log.warning("fork close confirmation reply failed: %s", fallback_exc)
+          result = await self._process_close(sess, discard=True)
+        finally:
+          sess.close_requested = False
+        assert result is not None  # A confirmed discard cannot prompt for confirmation.
+      await self._show_close_result(sess, result, confirmation=confirmation)
     return True
 
   async def branch_action(
