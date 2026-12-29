@@ -565,8 +565,7 @@ def try_dispatch(
       ("/session info [uuid]",
        "Show session metadata plus first and last messages"),
       ("/session recall [uuid\\|keyword]",
-       "Recall a past session (uuid → direct; keyword → pick from sessions "
-       "mentioning it; nothing → pick from all)"),
+       "Recall by UUID, search past conversation messages by keyword, or browse all sessions"),
       ("/session rm <uuid>", "Remove one past session"),
       ("/session purge [uuid]",
        "Remove sessions older than uuid, or all except current"),
@@ -689,8 +688,8 @@ def try_dispatch(
         return True, f"__session_info__:{target}"
       if sub == "recall":
         # With a uuid: recall it directly. With anything else: the arg is
-        # treated as a keyword and the transcripts are grepped (resolved in
-        # `_handle_session_recall`, which needs the on-disk sessions).
+        # treated as a keyword for searching past conversation messages
+        # in `_handle_session_recall`.
         # Without an arg: emit an interactive session picker card (one
         # Recall button per session), routed through the
         # session_recall:<uuid> card action on submit.
@@ -708,7 +707,7 @@ def try_dispatch(
       "|---|---|\n"
       "| `/session list` | List past sessions in this project (Claude + Codex) |\n"
       "| `/session info [uuid]` | Show session metadata plus first and last messages |\n"
-      "| `/session recall [uuid\\|keyword]` | Recall a past session (uuid → direct; keyword → pick from sessions mentioning it; nothing → pick from all) |\n"
+      "| `/session recall [uuid\\|keyword]` | Recall by UUID, search past conversation messages by keyword, or browse all sessions |\n"
       "| `/session rm <uuid>` | Remove one past session |\n"
       "| `/session purge [uuid]` | Remove sessions older than uuid, or all except current |"
     )

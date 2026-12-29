@@ -1648,8 +1648,8 @@ async def _handle_session_recall(
     (Codex / OpenCode, or the digest came back empty) the live agent is
     handed the path and asked to Read it itself — the original behavior.
 
-  When ``target`` matches no uuid it is treated as a keyword instead: the
-  transcripts are grepped and a filtered picker is sent, so
+  When ``target`` matches no uuid it is treated as a keyword and the picker
+  shows sessions with matching user or assistant messages, so
   `/session recall crash` means "which session was about the crash?".
 
   Returns an ERROR/usage string for the caller to send (no match,
@@ -1665,8 +1665,7 @@ async def _handle_session_recall(
   all_sessions = _sessions.list_sessions(project_dir)
   matches = _sessions.find_session(target, all_sessions)
   if not matches:
-    # Not a uuid prefix — fall back to a keyword search over the
-    # transcripts and let the user pick from what mentions it.
+    # A keyword filters the picker by user and assistant messages.
     await _send_session_picker(
       channel, chat_id, project_dir, db, current_sdk_session_id,
       query=target.strip())
@@ -2249,8 +2248,8 @@ def _session_picker_options(
   the real topic. Internal recall/digest sub-sessions are filtered out so
   they don't eat picker slots. The card renders one Recall button per block.
 
-  With ``query`` set, only sessions whose transcript mentions it are listed
-  (grep over the whole JSONL, not just the previews).
+  With ``query`` set, search all user and assistant messages, including
+  those outside the picker preview.
   """
   from . import sessions as _sessions
   now = time.time()
@@ -2301,19 +2300,19 @@ async def _send_session_picker(
 ) -> None:
   """Send the interactive `/session recall` picker card.
 
-  With ``query`` only sessions whose transcript mentions it are offered.
+  With ``query`` only sessions with matching messages are offered.
   Falls back to a plain-text message when there is nothing to pick (so the
   user still gets a useful answer instead of an empty list)."""
   options = _session_picker_options(project_dir, current_sdk_session_id, query)
   if not options:
     where = f"No past sessions found in `{project_dir}`."
     if query:
-      where = (f"No past session in `{project_dir}` mentions `{query}`. "
+      where = (f"No past conversation messages in `{project_dir}` mention `{query}`. "
                f"Run `/session recall` to browse them all.")
     await _send_response(channel, chat_id, where, db)
     return
   if query:
-    hint = f"Sessions mentioning `{query}`. Pick one and click Recall."
+    hint = f"Sessions with messages mentioning `{query}`. Pick one and click Recall."
   else:
     hint = "Pick a session and click Recall. Or type `/session recall UUID`."
   card = cards.build_session_picker_card(options, chat_id=chat_id, hint=hint)

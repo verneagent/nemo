@@ -6530,9 +6530,8 @@ def test_session_picker_respects_limit_after_filtering():
   assert all(uuid.startswith("real") for _d, uuid in options)
 
 
-def test_session_picker_query_filters_by_transcript_grep(tmp_path):
-  """`/session recall <keyword>` narrows the picker to sessions whose
-  transcript mentions the keyword."""
+def test_session_picker_query_filters_by_conversation_messages(tmp_path):
+  """`/session recall <keyword>` narrows the picker by message content."""
   from nemo import sessions
   hit = tmp_path / "hit.jsonl"
   hit.write_text('{"type":"user","message":{"content":"the parser crashed"}}\n')
@@ -6553,13 +6552,16 @@ def test_session_picker_query_filters_by_transcript_grep(tmp_path):
 
 
 def test_session_recall_keyword_sends_filtered_picker(tmp_path):
-  """A non-uuid arg falls back to a grep-filtered picker instead of erroring."""
+  """A keyword matches conversation messages and ignores tool results."""
   from nemo import sessions
 
   hit = tmp_path / "hit.jsonl"
   hit.write_text('{"type":"user","message":{"content":"fix the parser"}}\n')
   miss = tmp_path / "miss.jsonl"
-  miss.write_text('{"type":"user","message":{"content":"buy a tv"}}\n')
+  miss.write_text(
+    '{"type":"user","message":{"content":"buy a tv"}}\n'
+    '{"type":"user","message":{"content":[{"type":"tool_result",'
+    '"tool_use_id":"tool_1","content":"parser log"}]}}\n')
   infos = [
     sessions.SessionInfo(
       uuid="01fe69c7-5793-4ad7-9ba6-7d1aa1e01f90", agent="claude",

@@ -13,13 +13,17 @@ from __future__ import annotations
 
 import glob as _glob
 import json
+import logging
 import os
 import re
 import shutil
 import subprocess
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Iterable
+from typing import Generator, Iterable
+
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -521,45 +525,43 @@ def list_sessions(project_dir: str) -> list[SessionInfo]:
   return sessions
 
 
-_SEARCH_CHUNK = 1 << 20
-
-
-def _file_contains(path: str, needle: str) -> bool:
-  """Case-insensitive substring search over a transcript, streamed.
-
-  Read in chunks with a needle-sized overlap so a match straddling a chunk
-  boundary is still found without holding a whole (possibly huge) transcript
-  in memory. An unreadable file is simply not a match.
-  """
-  overlap = max(0, len(needle) - 1)
-  tail = ""
+def _iter_session_messages(info: SessionInfo) -> Generator[SessionMessage]:
+  extractor = _claude_message if info.agent == "claude" else _codex_message
   try:
-    with open(path, "rb") as f:
-      while chunk := f.read(_SEARCH_CHUNK):
-        text = tail + chunk.decode("utf-8", errors="replace").lower()
-        if needle in text:
-          return True
-        tail = text[-overlap:] if overlap else ""
-  except OSError:
-    return False
-  return False
+    with open(info.path, encoding="utf-8", errors="replace") as f:
+      for line in f:
+        try:
+          ev = json.loads(line)
+        except json.JSONDecodeError as exc:
+          # The live agent may still be writing the last JSONL record.
+          log.debug("Skipping malformed session record in %s: %s", info.path, exc)
+          continue
+        if not isinstance(ev, dict):
+          continue
+        message = extractor(ev, info.mtime)
+        if message is not None:
+          yield message
+  except OSError as exc:
+    log.debug("Couldn't read session messages in %s: %s", info.path, exc)
 
 
 def search_sessions(
   sessions: Iterable[SessionInfo], query: str,
 ) -> list[SessionInfo]:
-  """Filter ``sessions`` to those whose transcript mentions ``query``.
+  """Match a case-insensitive substring in user and assistant messages.
 
-  Case-insensitive substring grep over the raw JSONL, so it matches user
-  prompts, assistant replies and tool output alike — the point of
-  `/session recall <keyword>` is "find the session where we talked about
-  X", which the picker's short prompt previews can't answer. Input order
-  (newest first) is preserved; an empty query matches everything.
+  Search the full conversation, including messages outside the picker
+  preview. Preserve input order. An empty query matches everything.
   """
   needle = query.strip().lower()
   if not needle:
     return list(sessions)
-  return [s for s in sessions if _file_contains(s.path, needle)]
+  matches: list[SessionInfo] = []
+  for info in sessions:
+    with closing(_iter_session_messages(info)) as messages:
+      if any(needle in message.text.lower() for message in messages):
+        matches.append(info)
+  return matches
 
 
 def find_session(
@@ -593,27 +595,13 @@ def _read_session_detail(info: SessionInfo) -> SessionDetail:
   first: SessionMessage | None = None
   last: list[SessionMessage] = []
   count = 0
-  extractor = _claude_message if info.agent == "claude" else _codex_message
-  try:
-    with open(info.path, encoding="utf-8") as f:
-      for line in f:
-        try:
-          ev = json.loads(line)
-        except json.JSONDecodeError:
-          continue
-        if not isinstance(ev, dict):
-          continue
-        message = extractor(ev, info.mtime)
-        if message is None:
-          continue
-        count += 1
-        if first is None:
-          first = message
-        last.append(message)
-        if len(last) > 3:
-          last.pop(0)
-  except OSError:
-    pass
+  for message in _iter_session_messages(info):
+    count += 1
+    if first is None:
+      first = message
+    last.append(message)
+    if len(last) > 3:
+      last.pop(0)
   return SessionDetail(
     session=info,
     size_bytes=size,

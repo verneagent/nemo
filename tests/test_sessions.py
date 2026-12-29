@@ -408,15 +408,13 @@ def test_find_session_prefers_exact_over_prefix():
   assert find_session("nope", [a, b]) == []
 
 
-def _search_info(path, uuid="u"):
+def _search_info(path, uuid="u", *, agent="claude"):
   from nemo.sessions import SessionInfo
-  return SessionInfo(uuid=uuid, agent="claude", path=str(path), mtime=0,
+  return SessionInfo(uuid=uuid, agent=agent, path=str(path), mtime=0,
                      first_user_text="", model="")
 
 
-def test_search_sessions_greps_transcript_bodies(tmp_path):
-  """`/session recall <keyword>` must match anywhere in the transcript —
-  including assistant/tool text the picker previews never show."""
+def test_search_sessions_finds_messages_outside_picker_previews(tmp_path):
   from nemo.sessions import search_sessions
   hit = tmp_path / "hit.jsonl"
   hit.write_text('{"type":"assistant","message":'
@@ -432,12 +430,55 @@ def test_search_sessions_greps_transcript_bodies(tmp_path):
   assert search_sessions([a, b], "  ") == [a, b]
 
 
-def test_search_sessions_matches_across_chunk_boundary(tmp_path):
-  """A needle straddling the streaming read boundary must still match."""
-  path = tmp_path / "big.jsonl"
-  path.write_text("x" * 14 + "needle" + "y" * 40)
-  with mock.patch.object(sessions, "_SEARCH_CHUNK", 16):
-    assert sessions.search_sessions([_search_info(path)], "needle")
+@pytest.fixture(params=["claude", "codex"])
+def recall_search_transcripts(tmp_path, request):
+  if request.param == "claude":
+    prompt = {"type": "user", "message": {"content": "Show a countdown"}}
+    tool_output = {"type": "user", "message": {"content": [
+      {"type": "tool_result", "tool_use_id": "tool_1",
+       "content": "server: cloudflare"},
+    ]}}
+    reply = {"type": "assistant", "message": {"content": [
+      {"type": "text", "text": "检查 Cloudflare 代理"},
+    ]}}
+  else:
+    prompt = {"type": "response_item", "payload": {
+      "type": "message", "role": "user",
+      "content": [{"type": "input_text", "text": "Show a countdown"}],
+    }}
+    tool_output = {"type": "response_item", "payload": {
+      "type": "custom_tool_call_output", "call_id": "call_1",
+      "output": "server: cloudflare",
+    }}
+    reply = {"type": "response_item", "payload": {
+      "type": "message", "role": "assistant",
+      "content": [{"type": "output_text", "text": "检查 Cloudflare 代理"}],
+    }}
+  countdown_path = tmp_path / "countdown.jsonl"
+  cloudflare_path = tmp_path / "proxy.jsonl"
+  _write_jsonl(str(countdown_path), [prompt, tool_output])
+  _write_jsonl(str(cloudflare_path), [reply])
+  return (
+    _search_info(countdown_path, "countdown", agent=request.param),
+    _search_info(cloudflare_path, "proxy", agent=request.param),
+  )
+
+
+def test_search_sessions_excludes_tool_output(recall_search_transcripts):
+  countdown, proxy = recall_search_transcripts
+  assert sessions.search_sessions([countdown, proxy], "cloudflare") == [proxy]
+  assert sessions.search_sessions([countdown, proxy], "代理") == [proxy]
+  assert sessions.search_sessions([countdown, proxy], "countdown") == [countdown]
+
+
+def test_control_searching_raw_transcripts_matches_tool_output(recall_search_transcripts):
+  def raw_transcript(info):
+    with open(info.path, encoding="utf-8") as f:
+      yield sessions.SessionMessage(role="raw", text=f.read(), timestamp="")
+
+  countdown, proxy = recall_search_transcripts
+  with mock.patch.object(sessions, "_iter_session_messages", raw_transcript):
+    assert sessions.search_sessions([countdown, proxy], "cloudflare") == [countdown, proxy]
 
 
 def test_search_sessions_skips_unreadable_transcript(tmp_path):
