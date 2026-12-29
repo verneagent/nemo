@@ -21,6 +21,9 @@ from .lark.events import LarkEvent
 from .types import JsonObject
 
 log = logging.getLogger(__name__)
+# websockets debug traces include the Authorization header and event payloads.
+_ws_log = logging.getLogger(__name__ + ".websocket")
+_ws_log.setLevel(logging.INFO)
 
 
 def _relay_msg_to_event(msg: JsonObject, chat_id: str) -> LarkEvent:
@@ -143,6 +146,7 @@ class RelayEventStream:
                 # outbound code paths can still honor the user's proxy env.
                 with ws_client.connect(self._ws_url(),
                                        additional_headers=headers,
+                                       logger=_ws_log,
                                        close_timeout=2,
                                        proxy=None) as ws:
                     self._ws = ws  # Save for force-close on shutdown

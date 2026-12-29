@@ -9,6 +9,8 @@ import os
 import threading
 import time
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 
@@ -26,6 +28,54 @@ importlib.reload(relay)  # Re-read env vars in case another test changed them
 
 BASE = "http://127.0.0.1:19801"
 AUTH = {"Authorization": "Bearer test-key"}
+
+
+class RelaySecurityTests(unittest.TestCase):
+  def test_service_uses_private_environment_file_and_loopback(self):
+    unit = Path(__file__).with_name("nemo-relay.service").read_text()
+    # Avoid printing the unit (and any leaked values) on failure.
+    lines = unit.splitlines()
+    self.assertTrue("EnvironmentFile=/etc/nemo-relay/relay.env" in lines)
+    self.assertTrue("Environment=RELAY_HOST=127.0.0.1" in lines)
+    for name in ("RELAY_API_KEY", "VERIFY_TOKEN", "VERIFY_TOKENS"):
+      self.assertFalse(f"{name}=" in unit, name)
+
+  def test_missing_credentials_prevent_startup(self):
+    for key, tokens in [("", {"tok"}), ("  ", {"tok"}), ("key", set())]:
+      with self.subTest(key=key), patch.object(relay, "API_KEY", key), \
+          patch.object(relay, "VERIFY_TOKENS", tokens), \
+          patch.object(relay, "_init_db") as init_db, \
+          patch.object(relay.web, "run_app") as run:
+        with self.assertRaisesRegex(RuntimeError, "RELAY_API_KEY|VERIFY_TOKEN"):
+          relay.main()
+        init_db.assert_not_called()
+        run.assert_not_called()
+
+  def test_control_missing_credentials_allow_startup_without_validation(self):
+    with patch.object(relay, "_validate_credentials"), \
+        patch.object(relay, "API_KEY", ""), patch.object(relay, "VERIFY_TOKENS", set()), \
+        patch.object(relay, "_init_db"), patch.object(relay.web, "run_app") as run:
+      relay.main()
+      run.assert_called_once()
+
+  def _rejected_logs(self):
+    with self.assertLogs(relay.log, "WARNING") as logs:
+      status, _ = asyncio.run(relay._handle_webhook({"header": {"token": "rejected-secret"}}))
+    self.assertEqual(status, 403)
+    return "\n".join(logs.output)
+
+  def test_rejected_token_is_private(self):
+    self.assertNotIn("rejected-secret", self._rejected_logs())
+
+  def test_control_old_verifier_logs_rejected_token(self):
+    def old_verify(token):
+      if token in relay.VERIFY_TOKENS:
+        return True
+      relay.log.warning("Token mismatch: %s", token)
+      return False
+
+    with patch.object(relay, "_verify_webhook_token", old_verify):
+      self.assertIn("rejected-secret", self._rejected_logs())
 
 
 class RelayTestCase(unittest.TestCase):

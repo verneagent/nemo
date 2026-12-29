@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import os
 import threading
 import time
@@ -407,6 +408,34 @@ def test_stream_permission_active_flag():
     assert stream.permission_active is False
     stream.permission_active = True
     assert stream.permission_active is True
+
+
+def _capture_ws_trace(monkeypatch, caplog):
+    import websockets.sync.client as ws_client
+
+    stream = RelayEventStream("https://relay.example.com", "trace-secret", "oc_test")
+
+    def connect(uri, **kwargs):
+        stream._running = False
+        logger = kwargs.get("logger") or logging.getLogger("websockets.client")
+        logger.debug("> Authorization: %s", kwargs["additional_headers"]["Authorization"])
+        return unittest.mock.MagicMock()
+
+    monkeypatch.setattr(ws_client, "connect", connect)
+    stream._running = True
+    with caplog.at_level(logging.DEBUG), asyncio.Runner() as runner:
+        stream._ws_loop(runner.get_loop())
+    assert "WS connected" in caplog.text
+    return caplog.text
+
+
+def test_verbose_ws_does_not_log_bearer(monkeypatch, caplog):
+    assert "trace-secret" not in _capture_ws_trace(monkeypatch, caplog)
+
+
+def test_control_default_ws_logger_exposes_bearer(monkeypatch, caplog):
+    monkeypatch.setattr("nemo.relay_events._ws_log", logging.getLogger("websockets.client"))
+    assert "trace-secret" in _capture_ws_trace(monkeypatch, caplog)
 
 
 def test_ws_loop_passes_proxy_none(monkeypatch):

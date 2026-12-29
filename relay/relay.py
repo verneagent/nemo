@@ -22,7 +22,7 @@ Endpoints:
   GET  /status/<key>       — Status check (always ok, no DO quota concept)
   GET  /health             — Health check
 
-Auth: All endpoints except /webhook and /card-action require Bearer token (API_KEY).
+Auth: All endpoints except /health, /webhook and /card-action require Bearer token (API_KEY).
 """
 
 from __future__ import annotations
@@ -47,6 +47,7 @@ for env_key in ("VERIFY_TOKEN", "VERIFY_TOKENS"):
         if t:
             VERIFY_TOKENS.add(t)
 
+HOST = os.environ.get("RELAY_HOST", "127.0.0.1")
 PORT = int(os.environ.get("RELAY_PORT", "9800"))
 DB_PATH = os.environ.get("RELAY_DB", "/opt/nemo-relay/relay.db")
 REPLY_TTL = 72 * 3600  # 72 hours
@@ -666,6 +667,13 @@ async def _handle_card_action(event: dict) -> tuple[int, dict]:
     }
 
 
+def _verify_webhook_token(token: object) -> bool:
+    if isinstance(token, str) and token in VERIFY_TOKENS:
+        return True
+    log.warning("Webhook token mismatch")
+    return False
+
+
 async def _handle_webhook(data: dict) -> tuple[int, dict]:
     # URL verification challenge
     if data.get("type") == "url_verification":
@@ -675,8 +683,7 @@ async def _handle_webhook(data: dict) -> tuple[int, dict]:
     event = data.get("event", {})
 
     # Verify token
-    if VERIFY_TOKENS and header.get("token") not in VERIFY_TOKENS:
-        log.warning("Token mismatch: %s", header.get("token", ""))
+    if not _verify_webhook_token(header.get("token")):
         return 403, {"error": "forbidden"}
 
     # Idempotency
@@ -752,10 +759,8 @@ async def _handle_webhook(data: dict) -> tuple[int, dict]:
 
 def _check_auth(request: web.Request) -> web.Response | None:
     """Return an error response if auth fails, or None if auth passes."""
-    if not API_KEY:
-        return None
     auth = request.headers.get("Authorization", "")
-    if auth == f"Bearer {API_KEY}":
+    if API_KEY and auth == f"Bearer {API_KEY}":
         return None
     return web.json_response({"error": "unauthorized"}, status=401)
 
@@ -1153,7 +1158,15 @@ async def on_cleanup(app: web.Application):
 
 # --- App factory ---
 
+def _validate_credentials() -> None:
+    if not API_KEY.strip():
+        raise RuntimeError("RELAY_API_KEY is required")
+    if not VERIFY_TOKENS:
+        raise RuntimeError("VERIFY_TOKENS or VERIFY_TOKEN is required")
+
+
 def create_app() -> web.Application:
+    _validate_credentials()
     app = web.Application()
 
     # Public endpoints (no auth — Feishu verifies via token)
@@ -1210,16 +1223,11 @@ def main():
         datefmt="%H:%M:%S",
     )
 
-    if not VERIFY_TOKENS:
-        log.warning("No VERIFY_TOKENS set — webhook verification disabled")
-    if not API_KEY:
-        log.warning("No RELAY_API_KEY set — poll endpoints unprotected")
-
+    app = create_app()
     _init_db()
 
-    app = create_app()
-    log.info("Relay server listening on :%d", PORT)
-    web.run_app(app, host="0.0.0.0", port=PORT, print=None)
+    log.info("Relay server listening on %s:%d", HOST, PORT)
+    web.run_app(app, host=HOST, port=PORT, print=None)
 
 
 if __name__ == "__main__":
