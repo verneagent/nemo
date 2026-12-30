@@ -196,6 +196,122 @@ def test_control_browser_launch_without_virtual_output_flag(tmp_path):
   assert "--disable-audio-output" not in options["args"]
 
 
+def _exercise_browser_voice_shutdown(tmp_path, *, leave_control=True):
+  node = shutil.which("node")
+  if node is None:
+    pytest.skip("Node.js is required to exercise the guest browser bridge")
+  playwright = tmp_path / "node_modules" / "playwright"
+  playwright.mkdir(parents=True)
+  browser_script = tmp_path / "meeting_voice.mjs"
+  shutil.copyfile(Path(meeting_voice.__file__).with_suffix(".mjs"), browser_script)
+  trace = tmp_path / "guest-actions"
+  (playwright / "index.js").write_text("""
+    const { appendFileSync } = require('node:fs');
+    const record = action => appendFileSync(process.env.NEMO_TEST_GUEST_ACTIONS, action + '\\n');
+    let url, browserClosed, waitingForClose, confirmVisible = false, inMeeting = false;
+    let waits = 0;
+    const action = (role, name, visible, click) => ({role, name, visible, click});
+    const actions = [
+      action('button', '加入会议', () => !inMeeting, () => { inMeeting = true; }),
+      action('button', '挂断', () => inMeeting && !confirmVisible, () => { confirmVisible = true; }),
+    ];
+    const dialogActions = [
+      action('button', '离开会议', () => confirmVisible && inMeeting, () => {
+        inMeeting = false;
+        record('left meeting');
+      }),
+      action('button', '结束会议', () => confirmVisible, () => record('ended meeting for all')),
+    ];
+    function locator(find) {
+      return {
+        or(other) { return locator(() => [...find(), ...other.find()]); },
+        filter() { return locator(() => find().filter(entry => entry.visible())); },
+        first() { return locator(() => find().slice(0, 1)); },
+        getByRole(role, {name}) { return locator(() => dialogActions.filter(entry => (
+          find().length && entry.role === role && name.test(entry.name)
+        ))); },
+        async count() { return find().length; },
+        async isVisible() { return find().some(entry => entry.visible()); },
+        async waitFor({state}) {
+          if ((await this.isVisible()) === (state === 'visible')) return;
+          await new Promise(resolve => setTimeout(resolve, 10));
+          throw new Error('Control did not change visibility');
+        },
+        async click() {
+          const target = find().find(entry => entry.visible());
+          if (!target) throw new Error('Control is unavailable');
+          target.click();
+        },
+        find,
+      };
+    }
+    const page = {
+      async goto(target) { url = target; }, url() { return url; },
+      getByPlaceholder(pattern) {
+        return pattern.test('ID') ? locator(() => []) : {
+          or() { return this; }, filter() { return this; }, first() { return this; }, async fill() {},
+        };
+      },
+      getByText() { return locator(() => []); },
+      getByRole(role, {name} = {}) {
+        if (name === undefined) return locator(() => role === 'dialog' && confirmVisible ? [{}] : []);
+        return locator(() => actions.filter(entry => entry.role === role && name.test(entry.name) && (
+          entry.name !== '挂断' || process.env.NEMO_TEST_LEAVE_CONTROL === '1'
+        )));
+      },
+      async evaluate(_fn, argument) { if (argument === undefined) return 'v=offer'; },
+      async waitForFunction() {
+        if (++waits === 3) await new Promise((_, reject) => { waitingForClose = reject; });
+      },
+      isClosed() { return browserClosed; },
+    };
+    exports.chromium = {launch: async () => ({
+      async newContext() { return {async addInitScript() {}, async newPage() {return page;}}; },
+      async close() {
+        browserClosed = true;
+        record('closed browser');
+        waitingForClose?.(new Error('Target closed'));
+      },
+    })};
+  """)
+
+  async def run():
+    process = await asyncio.create_subprocess_exec(
+      node, str(browser_script), LINK, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+      stderr=asyncio.subprocess.PIPE,
+      env={**os.environ, "NEMO_TEST_GUEST_ACTIONS": str(trace),
+           "NEMO_TEST_LEAVE_CONTROL": "1" if leave_control else "0"},
+    )
+    try:
+      async with asyncio.timeout(10):
+        assert json.loads(await process.stdout.readline()) == {"sdp": "v=offer"}
+        process.stdin.write(b'{"sdp":"v=answer"}\n')
+        await process.stdin.drain()
+        assert json.loads(await process.stdout.readline()) == {"status": "connected"}
+        process.stdin.close()
+        assert json.loads(await process.stdout.readline()) == {"status": "closed"}
+        assert await process.wait() == 0
+        return trace.read_text().splitlines(), (await process.stderr.read()).decode()
+    finally:
+      if process.returncode is None:
+        process.kill()
+        await process.wait()
+
+  return asyncio.run(run())
+
+
+def test_stopping_voice_leaves_the_meeting_before_closing_the_browser(tmp_path):
+  actions, errors = _exercise_browser_voice_shutdown(tmp_path)
+  assert actions == ["left meeting", "closed browser"]
+  assert errors == ""
+
+
+def test_control_stopping_voice_without_a_leave_control_only_closes_the_browser(tmp_path):
+  actions, errors = _exercise_browser_voice_shutdown(tmp_path, leave_control=False)
+  assert actions == ["closed browser"]
+  assert "Could not confirm leaving Lark meeting" in errors
+
+
 def _exercise_status_camera(*, use_canvas, detail="验证挂断后还能收到答复", activity="testing"):
   node = shutil.which("node")
   if node is None:
@@ -263,7 +379,7 @@ def test_meeting_camera_stream_shows_status_even_when_requested_without_audio():
   assert result["captions"] == ["Nemo", "正在连接", "Nemo", "正在跑测试", "验证挂断后还能收到答复"]
   assert result["captionLayout"][-2:] == [
     {"x": 320, "y": 56, "align": "center", "font": ["700", "19.2px"]},
-    {"x": 320, "y": 282, "align": "center", "font": ["500", "19.2px"]},
+    {"x": 320, "y": 315, "align": "center", "font": ["500", "19.2px"]},
   ]
 
 
@@ -293,6 +409,7 @@ def test_meeting_camera_keeps_progress_within_two_lines():
   detail = "验证挂断后还能收到答复" * 4
   result = _exercise_status_camera(use_canvas=True, detail=detail)
   assert result["captions"][-2:] == [detail[:20], detail[20:39] + "…"]
+  assert [line["y"] for line in result["captionLayout"][-2:]] == [282, 315]
 
 
 def test_control_camera_without_canvas_capture_keeps_the_placeholder():

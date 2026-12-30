@@ -148,7 +148,10 @@ export function installMeetingMedia() {
           lastDetail = detail;
           lines = progressLines(context, detail, captionWidth);
         }
-        lines.forEach((line, index) => context.fillText(line, captionCenter, 282 + index * 33));
+        const lineHeight = 33;
+        const lastBaseline = canvas.height - 45;
+        const firstBaseline = lastBaseline - (lines.length - 1) * lineHeight;
+        lines.forEach((line, index) => context.fillText(line, captionCenter, firstBaseline + index * lineHeight));
       }
     };
     draw();
@@ -339,6 +342,23 @@ export async function joinGuestPage(page, url) {
   await button.or(beta).filter({ visible: true }).first().click({ timeout: 10000 });
 }
 
+async function leaveGuestPage(page) {
+  const name = /^(?:离开(?:会议|通话)?|退出(?:会议|通话)?|挂断(?:会议|通话)?|Leave(?: (?:the )?(?:meeting|call))?|Hang up)$/i;
+  const button = page.getByRole('button', { name }).filter({ visible: true }).first();
+  await button.click({ timeout: 1000 });
+  const popup = page.getByRole('dialog').or(page.getByRole('alertdialog')).or(page.getByRole('menu'));
+  const confirm = popup.getByRole('button', { name }).or(popup.getByRole('menuitem', { name }))
+    .filter({ visible: true }).first();
+  const needsConfirmation = await Promise.race([
+    confirm.waitFor({ state: 'visible', timeout: 800 }).then(() => true),
+    button.waitFor({ state: 'hidden', timeout: 800 }).then(() => false),
+  ]);
+  if (needsConfirmation || await confirm.isVisible()) {
+    await confirm.click({ timeout: 600 });
+    await button.waitFor({ state: 'hidden', timeout: 600 });
+  }
+}
+
 async function run(input) {
   const url = process.argv[2];
   if (!larkMeeting.test(url ?? '')) throw new Error('Invalid Lark meeting URL.');
@@ -349,19 +369,37 @@ async function run(input) {
     if (error.code !== 'MODULE_NOT_FOUND') throw error;
     throw new Error('Playwright is required for Lark meeting voice.');
   }
-  const browser = await chromium.launch({
+  let browser;
+  let page;
+  let joined = false;
+  let connected = false;
+  let stopRequested = false;
+  let closing;
+  const closeBrowser = () => closing ??= (async () => {
+    if (joined && !page.isClosed()) {
+      await leaveGuestPage(page).catch(error => console.warn('Could not confirm leaving Lark meeting:', error.message));
+    }
+    await browser.close();
+  })();
+  const stop = () => {
+    stopRequested = true;
+    if (browser) void closeBrowser().catch(error => console.warn('Could not close Lark browser:', error.message));
+  };
+  input.once('close', stop);
+  browser = await chromium.launch({
     headless: true, channel: 'chromium',
     args: [
       '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream',
       '--disable-audio-output', '--autoplay-policy=no-user-gesture-required',
     ],
   });
-  input.once('close', () => { void browser.close(); });
   try {
+    if (stopRequested) return;
     const context = await browser.newContext({ locale: 'zh-CN' });
     await context.addInitScript(installMeetingMedia);
-    const page = await context.newPage();
+    page = await context.newPage();
     await joinGuestPage(page, url);
+    joined = true;
     await page.waitForFunction(() => window.nemoMeetingAudio?.hasAudio(), null, { timeout: 45000 });
     if (!larkMeeting.test(page.url())) throw new Error('Lark redirected outside the meeting site.');
     const unmute = page.getByRole('button', { name: /^(取消静音|打开麦克风|开启麦克风|Unmute|Turn on microphone)/i });
@@ -399,13 +437,17 @@ async function run(input) {
         console.warn('Could not read Lark status:', error.message);
       }
     });
+    connected = true;
     send({ status: 'connected' });
     await page.waitForFunction(() => window.nemoMeetingAudio?.ended(), null,
       { timeout: 0, polling: 500 });
-    send({ status: 'closed' });
+  } catch (error) {
+    if (!stopRequested) throw error;
   } finally {
-    await browser.close();
+    input.removeListener('close', stop);
+    await closeBrowser();
   }
+  if (connected) send({ status: 'closed' });
 }
 
 if (process.argv[1] && existsSync(process.argv[1]) &&

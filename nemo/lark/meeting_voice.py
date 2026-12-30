@@ -96,7 +96,7 @@ class LarkVoiceBridge:
     if process.stdin is not None:
       process.stdin.close()
     try:
-      await asyncio.wait_for(process.wait(), timeout=3)
+      await asyncio.wait_for(process.wait(), timeout=4)
     except TimeoutError:
       try:
         process.kill()
