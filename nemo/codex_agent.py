@@ -770,6 +770,7 @@ class CodexCodingAgent(CodingAgent):
 
   async def _voice_notification(
     self, connection: AppServer, thread_id: str, on_event: Callable[[TurnEvent], None],
+    *, bridge: VoiceBridge | None = None,
   ) -> tuple[str, JsonObject]:
     while True:
       method, params = await connection.notification()
@@ -778,6 +779,8 @@ class CodexCodingAgent(CodingAgent):
       if method != "thread/realtime/transcript/done":
         return method, params
       role, text = params.get("role"), params.get("text")
+      if role == "user" and bridge is not None:
+        await bridge.lock_input()
       if role in ("user", "assistant") and isinstance(text, str) and text.strip():
         await self._emit_event(on_event, VoiceTranscriptEvent(role, text.strip()))
 
@@ -792,14 +795,25 @@ class CodexCodingAgent(CodingAgent):
 
     async def drain_realtime() -> None:
       while True:
-        method, params = await self._voice_notification(connection, active.thread_id, on_event)
+        method, params = await self._voice_notification(connection, active.thread_id, on_event, bridge=bridge)
         if method == "thread/realtime/error":
           raise RuntimeError(str(params.get("message") or "Codex voice disconnected."))
         if method == "thread/realtime/closed":
           return
         await self._voice_turn_event(voice, method, params, on_event)
 
-    media = asyncio.create_task(bridge.wait_closed())
+    async def interrupt_for_wake() -> None:
+      turn_id = voice.active_turn_id
+      if not turn_id or not voice.ready:
+        return
+      try:
+        await connection.request("turn/interrupt", {
+          "threadId": active.thread_id, "turnId": turn_id,
+        }, timeout=1)
+      except (AppServerError, AppServerDisconnected, TimeoutError) as exc:
+        log.debug("Could not interrupt Codex voice turn for the wake word: %s", exc)
+
+    media = asyncio.create_task(bridge.wait_closed(interrupt_for_wake))
     realtime = asyncio.create_task(drain_realtime())
     try:
       done, _ = await asyncio.wait({media, realtime}, return_when=asyncio.FIRST_COMPLETED)

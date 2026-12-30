@@ -37,6 +37,8 @@ class MeetingVoiceTool(Protocol):
   @property
   def bridge(self) -> VoiceBridge | None: ...
 
+  async def reconfigure_wake(self, *, require_wake: bool) -> None: ...
+
 
 @dataclass
 class PendingQuestion:
@@ -194,7 +196,7 @@ class Channel(ABC):
     """Prepare meeting context for an agent turn when the message asks to join."""
     return None
 
-  def meeting_voice(self, url: str) -> AbstractAsyncContextManager[MeetingVoiceTool] | None:
+  def meeting_voice(self, url: str, *, require_wake: bool = False) -> AbstractAsyncContextManager[MeetingVoiceTool] | None:
     """Provide the current turn with a tool for its resolved meeting."""
     return None
 

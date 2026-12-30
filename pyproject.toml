@@ -28,6 +28,9 @@ dependencies = [
 [project.urls]
 Repository = "https://github.com/verneagent/nemo"
 
+[project.optional-dependencies]
+voice-wake = ["pocketsphinx>=5.1.1,<6"]
+
 [project.scripts]
 nemo = "nemo.__main__:main"
 nemo-send = "nemo.send:main"
@@ -43,6 +46,7 @@ include = ["nemo*"]
 nemo = [
   "assets/*.png",
   "lark/meeting_voice.mjs",
+  "lark/meeting_wake.mjs",
   "opencode_sidecar/package.json",
   "opencode_sidecar/events.mjs",
   "opencode_sidecar/list_models.mjs",

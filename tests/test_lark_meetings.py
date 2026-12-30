@@ -1,4 +1,5 @@
 import asyncio
+import base64
 from dataclasses import replace
 import json
 import os
@@ -6,7 +7,7 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -312,6 +313,150 @@ def test_control_stopping_voice_without_a_leave_control_only_closes_the_browser(
   assert "Could not confirm leaving Lark meeting" in errors
 
 
+def test_meeting_wake_gate_never_forwards_audio_before_wake_or_after_relock():
+  node = shutil.which("node")
+  if node is None:
+    pytest.skip("Node.js is required to exercise the meeting wake gate")
+  script = r"""
+    import assert from 'node:assert/strict';
+    import { pathToFileURL } from 'node:url';
+    const events = [];
+    let Worklet;
+    globalThis.sampleRate = 48000;
+    globalThis.currentFrame = 0;
+    globalThis.registerProcessor = (_name, processor) => { Worklet = processor; };
+    globalThis.AudioWorkletProcessor = class {
+      constructor() { this.port = {postMessage: event => events.push(event)}; }
+    };
+    await import(pathToFileURL(process.argv[2]));
+    const gate = new Worklet();
+    function send(command, generation, capturedAt = currentFrame) {
+      gate.port.onmessage({data:{command, generation, capturedAt}});
+    }
+    function chunk(sample = 0.25, length = 128) {
+      const output = new Float32Array(length);
+      gate.process([[new Float32Array(length).fill(sample)]], [[output]]);
+      globalThis.currentFrame += length;
+      return output;
+    }
+    const silent = output => output.every(value => value === 0);
+    send('start');
+    assert.ok(silent(chunk(0.25, 5760)));
+    assert.equal(events.at(-1).pcm.byteLength, 3840);
+    assert.equal(events.at(-1).awake, false);
+    send('wake', events.at(-1).generation);
+    assert.equal(events.at(-1).gateOpen, true);
+    assert.equal(chunk()[0], 0.25);
+    for (let i = 0; i < 1200; i++) chunk(0); // a pause after the wake phrase
+    assert.equal(chunk()[0], 0.25);
+    const openGeneration = events.at(-1).generation;
+    send('extend', openGeneration);
+    for (let i = 0; i < 1880; i++) chunk(0);
+    assert.ok(silent(chunk()));
+    send('extend', openGeneration);
+    assert.ok(silent(chunk()));
+    send('wake', openGeneration + 1);
+    assert.equal(chunk()[0], 0.25);
+    send('lock', openGeneration);
+    assert.equal(chunk()[0], 0.25);
+    send('wake', openGeneration + 2);
+    assert.equal(events.at(-1).generation, openGeneration + 3);
+    send('lock', openGeneration + 2);
+    assert.equal(chunk()[0], 0.25);
+    const freshWakeFrame = currentFrame;
+    send('lock', openGeneration + 3);
+    assert.ok(silent(chunk()));
+    assert.equal(events.at(-1).gateOpen, false);
+    send('wake', openGeneration + 3, freshWakeFrame);
+    assert.equal(chunk()[0], 0.25);
+    assert.equal(events.at(-1).activationGeneration, openGeneration + 3);
+  """
+  worklet = Path(meeting_voice.__file__).with_name("meeting_wake.mjs")
+  result = subprocess.run(
+    [node, "--input-type=module", "-e", script, "wake-gate-test", str(worklet)],
+    capture_output=True, text=True, timeout=10,
+  )
+  assert result.returncode == 0, result.stderr
+
+
+def test_meeting_voice_relocks_current_speech_after_an_abandoned_window(monkeypatch):
+  async def run():
+    bridge = meeting_voice.LarkVoiceBridge(LINK, require_wake=True)
+    pcm = base64.b64encode(b"\x00\x00").decode()
+    bridge._wake_detector = Mock(packet_bytes=2, process=Mock(side_effect=["wake", "extend", "wake", "extend"]))
+    monkeypatch.setattr(bridge, "_read", AsyncMock(side_effect=[
+      {"wakeAudio": pcm, "awake": False, "generation": 0, "capturedAt": 4800},
+      {"wakeOpened": 0},
+      {"wakeAudio": pcm, "awake": True, "generation": 1, "capturedAt": 9600},
+      {"wakeAudio": pcm, "awake": False, "generation": 2, "capturedAt": 250000},
+      {"wakeOpened": 2},
+      {"wakeAudio": pcm, "awake": True, "generation": 3, "capturedAt": 260000},
+      {"status": "closed"},
+    ]))
+    writes = AsyncMock()
+    monkeypatch.setattr(bridge, "_write", writes)
+    await bridge.lock_input()
+    writes.assert_not_awaited()
+    on_wake = AsyncMock()
+    await bridge.wait_closed(on_wake)
+    assert on_wake.await_count == 2
+    await bridge.lock_input()
+    await bridge.lock_input()
+    assert [call.args[0] for call in writes.await_args_list] == [
+      {"gate": "wake", "generation": 0, "capturedAt": 4800},
+      {"gate": "extend", "generation": 1, "capturedAt": 9600},
+      {"gate": "wake", "generation": 2, "capturedAt": 250000},
+      {"gate": "extend", "generation": 3, "capturedAt": 260000},
+      {"gate": "lock", "generation": 3},
+    ]
+
+  asyncio.run(run())
+
+
+def test_chromium_loads_the_bundled_wake_worklet(tmp_path):
+  node, cli = shutil.which("node"), shutil.which("playwright-cli")
+  if node is None or cli is None:
+    pytest.skip("The Playwright Chromium installation is needed for the worklet test")
+  script = r"""
+    import assert from 'node:assert/strict';
+    import { createServer } from 'node:http';
+    import { createRequire } from 'node:module';
+    import { readFile } from 'node:fs/promises';
+    import { pathToFileURL } from 'node:url';
+    const [bridge, worklet] = process.argv.slice(2);
+    const { installMeetingMedia } = await import(pathToFileURL(bridge));
+    const { chromium } = createRequire(import.meta.url)('playwright');
+    const browser = await chromium.launch({headless:true, channel:'chromium',
+      args:['--disable-audio-output', '--autoplay-policy=no-user-gesture-required']});
+    const server = createServer((_request, response) => {
+      response.setHeader('Content-Type', 'text/html');
+      response.end('<!doctype html>');
+    });
+    try {
+      await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+      const page = await browser.newPage();
+      await page.addInitScript(installMeetingMedia, await readFile(worklet, 'utf8'));
+      await page.goto(`http://127.0.0.1:${server.address().port}`);
+      const sdp = await page.evaluate(() => window.nemoMeetingAudio.offer());
+      assert.match(sdp, /m=audio/);
+    } finally {
+      await browser.close();
+      await new Promise(resolve => server.close(resolve));
+    }
+  """
+  bridge = Path(meeting_voice.__file__).with_suffix(".mjs")
+  modules = Path(cli).resolve().parent / "node_modules"
+  result = subprocess.run(
+    [node, "--input-type=module", "-e", script, "wake-worklet-test",
+     str(bridge), str(bridge.with_name("meeting_wake.mjs"))],
+    env={**os.environ, "NODE_PATH": os.pathsep.join(filter(None, (str(modules), os.environ.get("NODE_PATH"))))},
+    cwd=tmp_path, capture_output=True, text=True, timeout=15,
+  )
+  if "Executable doesn't exist" in result.stderr:
+    pytest.skip("Playwright Chromium is not installed")
+  assert result.returncode == 0, result.stderr
+
+
 def _exercise_status_camera(*, use_canvas, detail="验证挂断后还能收到答复", activity="testing"):
   node = shutil.which("node")
   if node is None:
@@ -423,7 +568,8 @@ def test_voice_tool_joins_only_on_model_call_and_returns_lark_failure(monkeypatc
   calls = []
 
   class Bridge:
-    def __init__(self, url):
+    def __init__(self, url, *, require_wake):
+      assert not require_wake
       calls.append(url)
 
     async def offer(self):
@@ -437,11 +583,17 @@ def test_voice_tool_joins_only_on_model_call_and_returns_lark_failure(monkeypatc
     async with meeting_voice.open_turn_join_tool(LINK) as tool:
       assert tool.bridge is None
       assert calls == []
-      path = shlex.split(tool.instruction.split("```sh\n", 1)[1].split("\n```", 1)[0])[-1]
+      command = shlex.split(tool.instruction.split("```sh\n", 1)[1].split("\n```", 1)[0])
+      path = command[-1]
       with pytest.raises(RuntimeError, match="waiting for the host"):
         await meeting_voice._request_join(path)
       assert tool.bridge is None
-      assert "is ready" in await meeting_voice._request_join(path)
+      cli = await asyncio.create_subprocess_exec(
+        *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+      )
+      stdout, stderr = await asyncio.wait_for(cli.communicate(), 5)
+      assert cli.returncode == 0, stderr.decode()
+      assert b"is ready" in stdout
       assert tool.bridge is not None
       assert "is ready" in await meeting_voice._request_join(path)
       assert calls == [LINK, LINK]
@@ -456,7 +608,8 @@ def test_voice_tool_cancels_pending_browser_join_when_turn_ends(monkeypatch):
     closed = asyncio.Event()
 
     class Bridge:
-      def __init__(self, url):
+      def __init__(self, url, *, require_wake):
+        assert require_wake
         assert url == LINK
 
       async def offer(self):
@@ -468,7 +621,7 @@ def test_voice_tool_cancels_pending_browser_join_when_turn_ends(monkeypatch):
 
     monkeypatch.setattr(meeting_voice, "LarkVoiceBridge", Bridge)
     async with asyncio.timeout(3):
-      async with meeting_voice.open_turn_join_tool(LINK) as tool:
+      async with meeting_voice.open_turn_join_tool(LINK, require_wake=True) as tool:
         path = shlex.split(tool.instruction.split("```sh\n", 1)[1].split("\n```", 1)[0])[-1]
         pending = asyncio.create_task(meeting_voice._request_join(path))
         await started.wait()

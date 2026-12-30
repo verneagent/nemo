@@ -4898,11 +4898,15 @@ async def main_loop(
 
       signal_detected = None
       voice_url = meeting.voice_url if meeting else ""
-      meeting_tool = channel.meeting_voice(voice_url) if voice_url else None
+      prepared_require_wake = need_mention
+      meeting_tool = channel.meeting_voice(voice_url, require_wake=prepared_require_wake) if voice_url else None
       voice_transcript: list[VoiceTranscriptEvent] = []
       voice_started_at = 0.0
       voice_failed = False
       voice_running = False
+      voice_bridge = None
+      voice_requires_wake = False
+      voice_protection_settled: asyncio.Event | None = None
       voice_transcript_published = False
 
       async def _deliver_voice_text_reply(event: VoiceTextReplyEvent) -> None:
@@ -4943,10 +4947,11 @@ async def main_loop(
             log.warning("Meeting transcript delivery notice failed: %s", notice_exc)
 
       async def _run_turn() -> tuple[float, JsonObject]:
-        nonlocal voice_started_at, voice_failed, voice_running
+        nonlocal voice_started_at, voice_failed, voice_running, voice_bridge, voice_requires_wake
         if meeting_tool is None:
           return await coding_agent.run_turn(prompt_for_agent, _capture_done)
         async with meeting_tool as tool:
+          require_wake = prepared_require_wake
           result = await coding_agent.run_turn(
             f"{prompt_for_agent}\n\n{tool.instruction}", _capture_done,
           )
@@ -4954,16 +4959,27 @@ async def main_loop(
             return result
           voice_started_at = time.time()
           try:
+            while require_wake != need_mention and not signal_detected:
+              require_wake = need_mention
+              await tool.reconfigure_wake(require_wake=require_wake)
+            bridge = tool.bridge
+            if bridge is None or signal_detected:
+              return result
+            voice_bridge = bridge
+            voice_requires_wake = require_wake
             voice_running = True
             try:
-              return await coding_agent.run_voice(tool.bridge, _capture_voice)
+              return await coding_agent.run_voice(bridge, _capture_voice)
             finally:
               voice_running = False
+              voice_bridge = None
+              if voice_protection_settled is not None:
+                await voice_protection_settled.wait()
           except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
+            if signal_detected or voice_protection_settled is not None:
+              return result
             voice_failed = True
             log.warning("Could not connect Codex meeting voice: %s", exc)
-            if signal_detected:
-              return result
             return await coding_agent.run_turn(
               "Nemo tried to attach this conversation to the requested Lark meeting, "
               f"but the voice connection failed. Report this result to the user. Error: {exc}",
@@ -5003,7 +5019,7 @@ async def main_loop(
 
       async def _dispatch_inline(response: str | None, msg: IncomingMessage) -> None:
         """Handle an inline-safe command during an active turn."""
-        nonlocal need_mention, autoesc
+        nonlocal need_mention, autoesc, voice_protection_settled
         try:
           # Remove THINKING reaction from the command message
           if msg.message_id:
@@ -5038,22 +5054,26 @@ async def main_loop(
               f"Auto-esc **{'on' if autoesc else 'off'}** "
               f"— new messages {'will' if autoesc else 'will not'} "
               f"cancel the running turn.", db)
-          elif response == "__mention_toggle__":
-            need_mention = not need_mention
-            _gc = gcfg.load_config(channel.token, chat_id)
-            _gc["need_mention"] = need_mention
-            gcfg.save_config(channel.token, chat_id, _gc)
-            await _send_response(
-              channel, chat_id,
-              f"@mention requirement **{'on' if need_mention else 'off'}**.", db)
-          elif response and response.startswith("__mention__:"):
-            need_mention = response.endswith(":on")
-            _gc = gcfg.load_config(channel.token, chat_id)
-            _gc["need_mention"] = need_mention
-            gcfg.save_config(channel.token, chat_id, _gc)
-            await _send_response(
-              channel, chat_id,
-              f"@mention requirement **{'on' if need_mention else 'off'}**.", db)
+          elif response and (response == "__mention_toggle__" or response.startswith("__mention__:")):
+            enabled = not need_mention if response == "__mention_toggle__" else response.endswith(":on")
+            notice = ""
+            bridge = voice_bridge
+            if enabled and bridge is not None and not voice_requires_wake:
+              notice = " Nemo left the meeting before enabling wake protection."
+              voice_protection_settled = asyncio.Event()
+            try:
+              if notice and bridge is not None:
+                await bridge.close()
+              need_mention = enabled
+              _gc = gcfg.load_config(channel.token, chat_id)
+              _gc["need_mention"] = need_mention
+              gcfg.save_config(channel.token, chat_id, _gc)
+              await _send_response(
+                channel, chat_id,
+                f"@mention requirement **{'on' if need_mention else 'off'}**.{notice}", db)
+            finally:
+              if voice_protection_settled is not None:
+                voice_protection_settled.set()
           elif response == "__norm_list__":
             from .norms import get_norms
             norms = get_norms(channel.token, chat_id)

@@ -839,44 +839,89 @@ def test_meeting_requests_queued_during_a_turn_keep_their_own_messages():
   assert separate == [native, explicit]
 
 
-@pytest.mark.parametrize("sender, selects_voice, disconnects, expected_calls", [
-  ("ou_user", True, False, 1), ("ou_user", True, True, 1),
-  ("ou_user", False, False, 0), ("ou_guest", True, False, 0),
+@pytest.mark.parametrize("sender, selects_voice, disconnects, expected_calls, need_mention, switch_mention", [
+  ("ou_user", True, False, 1, False, ""), ("ou_user", True, True, 1, False, ""),
+  ("ou_user", False, False, 0, False, ""), ("ou_guest", True, False, 0, False, ""),
+  ("ou_user", True, False, 1, True, ""), ("ou_user", True, False, 1, False, "invite"),
+  ("ou_user", True, False, 1, False, "connect"),
 ])
 def test_natural_invitation_only_connects_voice_when_the_operator_model_selects_it(
-    tmp_path, sender, selects_voice, disconnects, expected_calls,
+    tmp_path, sender, selects_voice, disconnects, expected_calls, need_mention, switch_mention,
 ):
   from contextlib import asynccontextmanager
   from nemo.lark.meetings import MeetingMessages
 
   link = "https://vc-sg.larksuite.com/j/870636296"
   shared = _command_message(link, "om_share")
-  msg = replace(_command_message("进来一起聊两句吧"), sender_id=sender)
-  channel = _QueuedChannel("oc_test", [shared, msg, _command_message("/exit", "om_exit")])
+  invitation = "进来一起聊两句吧"
+  msg = replace(_command_message(invitation), sender_id=sender)
+  end = _command_message("/exit", "om_exit")
+  if need_mention or switch_mention:
+    for message in (shared, msg, end):
+      message.text = f"@_user_1 {message.text}"
+      message.mentions = [{"key": "@_user_1", "id": "ou_bot"}]
+  class MeetingChannel(_QueuedChannel):
+    async def receive(self, timeout=300):
+      message = await super().receive(timeout)
+      if message is None:
+        await asyncio.sleep(0.01)
+      return message
+
+  channel = MeetingChannel("oc_test", [shared, msg] if switch_mention else [shared, msg, end])
   channel.meeting_request = MeetingMessages(mock.Mock(), mock.Mock()).request
   bridge = mock.Mock()
   tool = mock.Mock(instruction="Only the model can select this meeting tool", bridge=None)
+  wake_bridge = mock.Mock()
+  mention_changed = asyncio.Event()
+  voice_closed = asyncio.Event()
+
+  async def close_voice():
+    assert not mention_changed.is_set()
+    voice_closed.set()
+
+  async def reconfigure(*, require_wake):
+    assert require_wake is True
+    tool.bridge = wake_bridge
+
+  tool.reconfigure_wake = mock.AsyncMock(side_effect=reconfigure)
+  bridge.close = mock.AsyncMock(side_effect=close_voice)
   prompts = []
   segments = [VoiceTranscriptEvent("user", "试一下转写"),
               VoiceTranscriptEvent("assistant", "听见了")]
   channel.send_meeting_transcript = mock.AsyncMock(return_value="om_transcript")
 
   @asynccontextmanager
-  async def meeting_voice(url):
+  async def meeting_voice(url, *, require_wake):
     assert url == link
+    assert require_wake is need_mention
     yield tool
 
   async def run_turn(prompt, on_event):
     prompts.append(prompt)
     if selects_voice and tool.instruction in prompt:
       tool.bridge = bridge
+      if switch_mention == "invite":
+        channel._messages.append(_command_message("/mention on", "om_change_mention_policy"))
+        try:
+          await asyncio.wait_for(mention_changed.wait(), timeout=3)
+        except TimeoutError:
+          channel._messages.append(end)
+          raise
     return 0.0, {}
 
   async def receive_voice(bridge, on_event):
+    if switch_mention == "connect":
+      channel._messages.append(_command_message("/mention on", "om_change_during_connect"))
+      try:
+        await asyncio.wait_for(voice_closed.wait(), timeout=3)
+      finally:
+        channel._messages.append(end)
     for segment in segments:
       on_event(segment)
     if disconnects:
       raise RuntimeError("media disconnected")
+    if switch_mention == "invite":
+      channel._messages.append(end)
     return 0.0, {}
 
   channel.meeting_voice = meeting_voice
@@ -891,7 +936,8 @@ def test_natural_invitation_only_connects_voice_when_the_operator_model_selects_
        mock.patch.object(runner, "supports_voice", return_value=True), \
        mock.patch.object(runner, "run_voice", side_effect=receive_voice) as run_voice, \
        mock.patch("nemo.agent._send_response", new_callable=mock.AsyncMock), \
-       mock.patch("nemo.group_config.load_config", return_value={"need_mention": False}), \
+       mock.patch("nemo.group_config.load_config", return_value={"need_mention": need_mention}), \
+       mock.patch("nemo.group_config.save_config", side_effect=lambda *_: mention_changed.set()), \
        mock.patch("nemo.guests.get_member_roles", return_value={"ou_guest": "coowner"}), \
        mock.patch("nemo.config.load_relay_config", return_value=("", "")), \
        mock.patch("signal.signal"):
@@ -900,10 +946,12 @@ def test_natural_invitation_only_connects_voice_when_the_operator_model_selects_
   assert run_voice.await_count == expected_calls
   assert channel.send_meeting_transcript.await_count == expected_calls
   assert tool.instruction not in prompts[0]
-  assert any(msg.text in prompt for prompt in prompts)
+  assert any(invitation in prompt for prompt in prompts)
   assert any(tool.instruction in prompt for prompt in prompts) == (sender == "ou_user")
+  assert tool.reconfigure_wake.await_count == int(switch_mention == "invite")
+  assert voice_closed.is_set() is (switch_mention == "connect")
   if expected_calls:
-    assert run_voice.await_args.args[0] is bridge
+    assert run_voice.await_args.args[0] is (wake_bridge if switch_mention == "invite" else bridge)
     source, url, started_at, published = channel.send_meeting_transcript.await_args.args
     assert source == msg and url == link and started_at > 0
     assert published == segments
@@ -945,8 +993,9 @@ def _voice_followup_after_meeting_link(
       return router.request(message, text, **options)
 
     @asynccontextmanager
-    async def meeting_voice(self, url):
+    async def meeting_voice(self, url, *, require_wake):
       assert url == link
+      assert not require_wake
       tool.bridge = None
       yield tool
 

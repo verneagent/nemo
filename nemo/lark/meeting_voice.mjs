@@ -1,4 +1,5 @@
 import { existsSync, realpathSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
@@ -8,7 +9,7 @@ import { pathToFileURL } from 'node:url';
 const send = value => console.log(JSON.stringify(value));
 const larkMeeting = /^https:\/\/vc(?:-[a-z0-9]+)?\.(?:larksuite\.com|feishu\.cn)\//i;
 
-export function installMeetingMedia() {
+export function installMeetingMedia(wakeModule = '') {
   if (!navigator.mediaDevices?.getUserMedia || !window.RTCPeerConnection) return;
   const Peer = window.RTCPeerConnection;
   const hardwareMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
@@ -23,6 +24,14 @@ export function installMeetingMedia() {
   let realtime;
   let lastMeetingAudio;
   let codexSpeechMeter;
+  let wakeInput;
+  let wakeOutput;
+  let realtimeEvents;
+  let wakeGeneration;
+  let speakingBuffered = false;
+  let suppressPlayback = false;
+  let nativeSpeechBoundaries = false;
+  const voiceItems = new Map();
   const speechSamples = new Float32Array(512);
   const captions = {
     connecting: '正在连接',
@@ -124,7 +133,7 @@ export function installMeetingMedia() {
       const blink = now < blinkAt ? 0 : Math.sin(Math.PI * (now - blinkAt) / 220) ** 2;
       const accent = activity === 'failed' ? '#fda4af' :
         activity === 'listening' || activity === 'completed' ? '#5eead4' : '#93c5fd';
-      const voiceLevel = audioLevel(codexSpeechMeter);
+      const voiceLevel = wakeOutput?.gain.value === 0 ? 0 : audioLevel(codexSpeechMeter);
       if (voiceLevel >= 0.008) speakingUntil = now + 200;
       const pose = now < speakingUntil ? 'speaking' : activity;
       context.fillStyle = '#101a2b';
@@ -236,6 +245,11 @@ export function installMeetingMedia() {
   }
 
   window.nemoMeetingAudio = {
+    setWakeGate(command, generation, capturedAt) {
+      if (command !== 'lock' || !nativeSpeechBoundaries) {
+        wakeInput?.port.postMessage({ command, generation, capturedAt });
+      }
+    },
     setActivity(next, text = '') {
       if (!Object.hasOwn(captions, next)) return;
       detail = typeof text === 'string' ? text : '';
@@ -259,12 +273,55 @@ export function installMeetingMedia() {
       await audio.resume();
       lastMeetingAudio = performance.now();
       const input = audio.createMediaStreamDestination();
+      if (wakeModule) {
+        const moduleUrl = URL.createObjectURL(new Blob([wakeModule], { type: 'text/javascript' }));
+        try {
+          await audio.audioWorklet.addModule(moduleUrl);
+        } finally {
+          URL.revokeObjectURL(moduleUrl);
+        }
+        wakeOutput = audio.createGain();
+        wakeOutput.connect(microphone);
+        wakeInput = new AudioWorkletNode(audio, 'nemo-meeting-wake-input', {
+          channelCount: 1, channelCountMode: 'explicit', outputChannelCount: [1],
+        });
+        wakeInput.port.onmessage = ({data}) => {
+          if (typeof data.gateOpen === 'boolean') {
+            wakeGeneration = data.gateOpen ? data.generation : undefined;
+            if (data.gateOpen) {
+              wakeOutput.gain.value = 0;
+              if (speakingBuffered || audioLevel(codexSpeechMeter) >= 0.008) {
+                suppressPlayback = true;
+                if (realtimeEvents?.readyState === 'open') {
+                  try {
+                    realtimeEvents.send(JSON.stringify({ type: 'response.cancel' }));
+                    realtimeEvents.send(JSON.stringify({ type: 'output_audio_buffer.clear' }));
+                  } catch (error) {
+                    console.warn('Could not cancel realtime playback after wake:', error.message);
+                  }
+                }
+              }
+              void window.nemoWakeOpened(data.activationGeneration).catch(error =>
+                console.warn('Lark wake detector acknowledgement failed:', error.message));
+            } else if (data.reason === 'lock') {
+              suppressPlayback = false;
+            }
+            wakeOutput.gain.value = data.gateOpen || suppressPlayback ? 0 : 1;
+            return;
+          }
+          const { pcm, awake, generation, capturedAt } = data;
+          const encoded = btoa(String.fromCharCode(...new Uint8Array(pcm)));
+          void window.nemoWakeFrame(encoded, awake, generation, capturedAt).catch(error =>
+            console.warn('Lark wake detector frame failed:', error.message));
+        };
+        wakeInput.connect(input);
+      }
       const attachTracks = () => {
         for (const track of meetingTracks()) {
           if (sources.has(track)) continue;
           const source = decodedSource(track);
           sources.set(track, source);
-          source.connect(input);
+          source.connect(wakeInput ?? input);
         }
       };
       attachTracks();
@@ -274,14 +331,40 @@ export function installMeetingMedia() {
         if (realtime.connectionState === 'closed') clearInterval(refresh);
       });
       realtime.addTrack(input.stream.getAudioTracks()[0], input.stream);
-      realtime.createDataChannel('oai-events');
+      realtimeEvents = realtime.createDataChannel('oai-events');
+      if (wakeInput) realtimeEvents.addEventListener('message', ({data}) => {
+        let event;
+        try {
+          event = JSON.parse(data);
+        } catch (error) {
+          console.warn('Could not read Codex realtime event:', error.message);
+          return;
+        }
+        const type = event?.type;
+        const itemId = event?.item_id;
+        if (type === 'input_audio_buffer.speech_started' && typeof itemId === 'string' && wakeGeneration !== undefined) {
+          if (voiceItems.size >= 8) voiceItems.delete(voiceItems.keys().next().value);
+          voiceItems.set(itemId, wakeGeneration);
+        } else if (type === 'input_audio_buffer.speech_stopped' && voiceItems.has(itemId)) {
+          const generation = voiceItems.get(itemId);
+          voiceItems.delete(itemId);
+          nativeSpeechBoundaries = true;
+          wakeInput.port.postMessage({ command: 'lock', generation });
+        } else if (type === 'output_audio_buffer.started') {
+          speakingBuffered = true;
+        } else if (type === 'output_audio_buffer.cleared' || type === 'output_audio_buffer.stopped') {
+          speakingBuffered = false;
+          suppressPlayback = false;
+          if (wakeGeneration === undefined) wakeOutput.gain.value = 1;
+        }
+      });
       realtime.addEventListener('track', ({track}) => {
         if (track.kind !== 'audio') return;
         const source = decodedSource(track);
         const meter = audio.createAnalyser();
         meter.fftSize = speechSamples.length;
         source.connect(meter);
-        source.connect(microphone);
+        source.connect(wakeOutput ?? microphone);
         codexSpeechMeter = meter;
         track.addEventListener('ended', () => {
           if (codexSpeechMeter === meter) codexSpeechMeter = undefined;
@@ -362,6 +445,7 @@ async function leaveGuestPage(page) {
 async function run(input) {
   const url = process.argv[2];
   if (!larkMeeting.test(url ?? '')) throw new Error('Invalid Lark meeting URL.');
+  const requireWake = process.argv[3] === '--wake-word';
   let chromium;
   try {
     ({ chromium } = createRequire(import.meta.url)('playwright'));
@@ -396,7 +480,16 @@ async function run(input) {
   try {
     if (stopRequested) return;
     const context = await browser.newContext({ locale: 'zh-CN' });
-    await context.addInitScript(installMeetingMedia);
+    const worklet = requireWake ? await readFile(new URL('./meeting_wake.mjs', import.meta.url), 'utf8') : '';
+    if (worklet) {
+      await context.exposeBinding('nemoWakeFrame', ({frame}, pcm, awake, generation, capturedAt) => {
+        if (!frame.parentFrame() && larkMeeting.test(frame.url())) send({ wakeAudio: pcm, awake, generation, capturedAt });
+      });
+      await context.exposeBinding('nemoWakeOpened', ({frame}, generation) => {
+        if (!frame.parentFrame() && larkMeeting.test(frame.url())) send({ wakeOpened: generation });
+      });
+    }
+    await context.addInitScript(installMeetingMedia, worklet);
     page = await context.newPage();
     await joinGuestPage(page, url);
     joined = true;
@@ -424,7 +517,13 @@ async function run(input) {
     await page.waitForFunction(() => window.nemoMeetingAudio?.connected(), null, { timeout: 18000 });
     input.on('line', line => {
       try {
-        const { activity, detail } = JSON.parse(line);
+        const { activity, detail, gate, generation, capturedAt } = JSON.parse(line);
+        if (requireWake && (gate === 'wake' || gate === 'extend' || gate === 'lock')) {
+          void page.evaluate(({gate, generation, capturedAt}) => window.nemoMeetingAudio?.setWakeGate(gate, generation, capturedAt),
+            { gate, generation, capturedAt }).catch(error => {
+              if (!page.isClosed()) console.warn('Could not set the Lark wake gate:', error.message);
+            });
+        }
         if (typeof activity === 'string') {
           void page.evaluate(
             progress => window.nemoMeetingAudio?.setActivity(progress.activity, progress.detail),
@@ -439,6 +538,7 @@ async function run(input) {
     });
     connected = true;
     send({ status: 'connected' });
+    if (requireWake) await page.evaluate(() => window.nemoMeetingAudio.setWakeGate('start'));
     await page.waitForFunction(() => window.nemoMeetingAudio?.ended(), null,
       { timeout: 0, polling: 500 });
   } catch (error) {

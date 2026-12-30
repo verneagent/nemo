@@ -267,6 +267,7 @@ class _VoiceBridge:
     self.sdp = ""
     self.closed = False
     self.progress_updates = []
+    self.input_locks = 0
 
   async def offer(self):
     return "v=offer"
@@ -277,7 +278,10 @@ class _VoiceBridge:
   async def set_progress(self, progress):
     self.progress_updates.append(progress)
 
-  async def wait_closed(self):
+  async def lock_input(self):
+    self.input_locks += 1
+
+  async def wait_closed(self, on_wake):
     assert self.sdp
 
   async def close(self):
@@ -330,16 +334,19 @@ async def _voice_transcript_events(tmp_path, app_server):
   agent = app_server("voice_transcript")
   await agent.start(str(tmp_path), "default", resume="fixture-thread")
   events = []
-  await agent.run_voice(_VoiceBridge(), events.append)
-  return [event for event in events if isinstance(event, VoiceTranscriptEvent)]
+  bridge = _VoiceBridge()
+  await agent.run_voice(bridge, events.append)
+  return [event for event in events if isinstance(event, VoiceTranscriptEvent)], bridge.input_locks
 
 
 def test_voice_forwards_final_speech_from_the_current_thread_through_hangup(tmp_path, app_server):
-  assert asyncio.run(_voice_transcript_events(tmp_path, app_server)) == [
+  events, input_locks = asyncio.run(_voice_transcript_events(tmp_path, app_server))
+  assert events == [
     VoiceTranscriptEvent("user", "hello"),
     VoiceTranscriptEvent("assistant", "Hi."),
     VoiceTranscriptEvent("user", "hello"),
   ]
+  assert input_locks == 1
 
 
 class _OpenVoiceBridge(_VoiceBridge):
@@ -353,8 +360,38 @@ class _OpenVoiceBridge(_VoiceBridge):
     if progress.activity == "listening":
       self.listening.set()
 
-  async def wait_closed(self):
+  async def wait_closed(self, on_wake):
     await self.hangup.wait()
+
+
+def test_new_wake_interrupts_the_current_codex_turn_without_hanging_up(tmp_path, app_server):
+  async def run():
+    class WakeBridge(_OpenVoiceBridge):
+      async def wait_closed(self, on_wake):
+        wake.set_result(on_wake)
+        await super().wait_closed(on_wake)
+
+    agent = app_server("voice_text")
+    await agent.start(str(tmp_path), "default", resume="fixture-thread")
+    wake = asyncio.get_running_loop().create_future()
+    bridge = WakeBridge()
+    call = asyncio.create_task(agent.run_voice(bridge, lambda _: None))
+    try:
+      on_wake = await asyncio.wait_for(wake, timeout=3)
+      receipt = await agent.submit_steer("run tests", "om_typed")
+      assert receipt is not None and receipt.disposition == "consumed"
+      await on_wake()
+      assert bridge.input_locks == 0
+      calls = _requests(tmp_path)
+      [interrupt] = [request["params"] for request in calls if request["method"] == "turn/interrupt"]
+      assert interrupt == {"threadId": "fixture-thread", "turnId": "fixture-turn"}
+      assert not call.done() and not bridge.closed
+      assert not any(request["method"] == "thread/realtime/stop" for request in calls)
+    finally:
+      bridge.hangup.set()
+      await asyncio.wait_for(call, timeout=3)
+
+  asyncio.run(run())
 
 
 @pytest.mark.parametrize("hangup_first", [False, True])
@@ -500,7 +537,7 @@ def test_control_voice_drops_transcript_without_the_app_server_notification(
     codex_app_server, "_TURN_NOTIFICATIONS",
     codex_app_server._TURN_NOTIFICATIONS - {"thread/realtime/transcript/done"},
   )
-  assert asyncio.run(_voice_transcript_events(tmp_path, app_server)) == []
+  assert asyncio.run(_voice_transcript_events(tmp_path, app_server)) == ([], 0)
 
 
 def test_control_voice_missing_thread_would_fall_back_if_it_used_the_text_default(

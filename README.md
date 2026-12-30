@@ -64,6 +64,17 @@ nemo --provider codex --effort medium
 nemo -v
 ```
 
+### Lark meeting wake phrase
+
+Meetings in chats with `/mention` off pass audio through as usual. With `/mention` on,
+Nemo waits for **Hi Nemo** using a local detector before sending any meeting sound to
+Codex. You can pause after the phrase. The window closes when you finish speaking your request or
+after five seconds without speech. Say **Hi Nemo** again to interrupt or ask another question.
+
+Install the optional detector in the same environment as Nemo with
+`pip install 'captain-nemo[voice-wake]'` (or `pipx inject captain-nemo 'pocketsphinx>=5.1.1,<6'`).
+If the detector is missing, a protected meeting reports the dependency and keeps its audio private.
+
 ### Coding agents
 
 | Agent | Default model | Runtime | Extra requirements |
