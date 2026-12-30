@@ -1,0 +1,198 @@
+"""Headless Lark media transport. The coding agent owns the voice session."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+import json
+import logging
+import os
+from pathlib import Path
+import shlex
+import shutil
+import sys
+import tempfile
+
+
+log = logging.getLogger(__name__)
+
+
+class LarkVoiceBridge:
+  def __init__(self, url: str):
+    self._url = url
+    self._process: asyncio.subprocess.Process | None = None
+    self._offer = ""
+
+  async def offer(self) -> str:
+    if self._offer:
+      return self._offer
+    node = shutil.which("node")
+    if not node:
+      raise RuntimeError("Node.js is required for Lark meeting voice.")
+    env = {key: os.environ[key] for key in (
+      "PATH", "HOME", "TMPDIR", "LANG", "NODE_PATH", "PLAYWRIGHT_BROWSERS_PATH",
+    ) if key in os.environ}
+    cli = shutil.which("playwright-cli")
+    if cli:
+      modules = str(Path(cli).resolve().parent / "node_modules")
+      env["NODE_PATH"] = os.pathsep.join(filter(None, (modules, env.get("NODE_PATH"))))
+    self._process = await asyncio.create_subprocess_exec(
+      node, str(Path(__file__).with_name("meeting_voice.mjs")), self._url,
+      env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+    )
+    async with asyncio.timeout(60):
+      frame = await self._read()
+    offer = frame.get("sdp")
+    if not isinstance(offer, str) or not offer:
+      raise RuntimeError("Lark meeting voice produced no WebRTC offer.")
+    self._offer = offer
+    return offer
+
+  async def answer(self, sdp: str) -> None:
+    assert self._process is not None and self._process.stdin is not None
+    self._process.stdin.write(json.dumps({"sdp": sdp}).encode() + b"\n")
+    await self._process.stdin.drain()
+    if (await self._read()).get("status") != "connected":
+      raise RuntimeError("Lark meeting voice did not connect.")
+
+  async def wait_closed(self) -> None:
+    if (await self._read()).get("status") != "closed":
+      raise RuntimeError("Lark meeting voice disconnected.")
+
+  async def _read(self) -> dict[str, object]:
+    assert self._process is not None and self._process.stdout is not None
+    line = await self._process.stdout.readline()
+    if not line:
+      raise RuntimeError("Lark meeting voice process exited.")
+    value = json.loads(line)
+    if not isinstance(value, dict):
+      raise RuntimeError("Invalid message from the Lark meeting voice process.")
+    if value.get("error"):
+      raise RuntimeError(str(value["error"]))
+    return value
+
+  async def close(self) -> None:
+    process = self._process
+    if process is None:
+      return
+    if process.stdin is not None:
+      process.stdin.close()
+    try:
+      await asyncio.wait_for(process.wait(), timeout=3)
+    except TimeoutError:
+      try:
+        process.kill()
+      except ProcessLookupError:
+        pass
+      await process.wait()
+
+
+class _TurnJoinTool:
+  def __init__(self, url: str, path: Path):
+    self._url = url
+    self._task: asyncio.Task[None] | None = None
+    self.bridge: LarkVoiceBridge | None = None
+    command = shlex.join([sys.executable, str(Path(__file__).resolve()), str(path)])
+    self.instruction = (
+      "The voice-join tool below is bound to this Lark meeting. If the current "
+      "user clearly asks you to join, or posts the verified native invitation "
+      "for you to join, use this tool for a conversation so the meeting uses the "
+      "current Codex thread and its permissions. Merely sharing a link or "
+      "asking about a meeting does not authorize a join. Honor requests to wait, "
+      "skip, or use the Lark app bot. Run the command yourself and read its result. "
+      "If it succeeds, finish the turn promptly so Nemo can attach the audio. "
+      "Nemo will report when audio is connected.\n\n"
+      f"```sh\n{command}\n```"
+    )
+
+  def accept(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    if self._task is not None and not self._task.done():
+      writer.close()
+      return
+    self._task = asyncio.create_task(self._join(reader, writer))
+
+  async def _join(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    try:
+      try:
+        if await asyncio.wait_for(reader.readline(), 3) != b"join\n":
+          return
+        if self.bridge is None:
+          bridge = LarkVoiceBridge(self._url)
+          try:
+            await bridge.offer()
+            self.bridge = bridge
+          finally:
+            if self.bridge is None:
+              await bridge.close()
+        result = {"message": (
+          "Lark meeting audio is ready. Nemo will connect it to this Codex "
+          "conversation when the text turn ends."
+        )}
+      except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
+        log.info("Lark meeting voice join failed: %s", exc)
+        result = {"error": str(exc) or "Lark did not provide meeting audio before the join timed out."}
+      writer.write(json.dumps(result).encode() + b"\n")
+      await writer.drain()
+    except OSError as exc:
+      log.debug("Lark meeting voice tool caller disconnected: %s", exc)
+    finally:
+      writer.close()
+
+  async def close(self) -> None:
+    if self._task is not None:
+      self._task.cancel()
+      await asyncio.gather(self._task, return_exceptions=True)
+    if self.bridge is not None:
+      await self.bridge.close()
+
+
+@asynccontextmanager
+async def open_turn_join_tool(url: str) -> AsyncIterator[_TurnJoinTool]:
+  # Keep the private socket path below the platform's Unix-domain limit.
+  with tempfile.TemporaryDirectory(prefix="nemo-meeting-", dir="/tmp") as directory:
+    path = Path(directory) / "join.sock"
+    tool = _TurnJoinTool(url, path)
+    server = await asyncio.start_unix_server(tool.accept, path)
+    try:
+      yield tool
+    finally:
+      server.close()
+      try:
+        await tool.close()
+      finally:
+        await server.wait_closed()
+
+
+async def _request_join(path: str) -> str:
+  async with asyncio.timeout(75):
+    reader, writer = await asyncio.open_unix_connection(path)
+    try:
+      writer.write(b"join\n")
+      await writer.drain()
+      line = await reader.readline()
+    finally:
+      writer.close()
+  if not line:
+    raise RuntimeError("The current turn could not accept the meeting request.")
+  result = json.loads(line)
+  if result.get("error"):
+    raise RuntimeError(result["error"])
+  return result["message"]
+
+
+def main() -> int:
+  parser = argparse.ArgumentParser(description="Request voice for the current authorized Nemo turn.")
+  parser.add_argument("socket")
+  args = parser.parse_args()
+  try:
+    print(asyncio.run(_request_join(args.socket)))
+    return 0
+  except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
+    print(f"Could not join the Lark meeting. {exc}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+  sys.exit(main())

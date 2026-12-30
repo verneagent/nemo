@@ -55,6 +55,16 @@ def test_parse_config_text_no_valid_keys():
   assert _parse_config_text(msg) is None
 
 
+def test_parse_config_text_drops_the_retired_meeting_setting():
+  msg = _text_msg(f"{CONFIG_MARKER}\nmeeting_auto_join: false\nneed_mention: true")
+  assert _parse_config_text(msg) == {"need_mention": True}
+
+
+def test_parse_config_text_recognizes_a_pin_with_only_the_retired_meeting_setting():
+  msg = _text_msg(f"{CONFIG_MARKER}\nmeeting_auto_join: true")
+  assert _parse_config_text(msg) == {}
+
+
 def test_parse_config_text_empty():
   assert _parse_config_text({}) is None
   assert _parse_config_text({"msg_type": "text", "body": {}}) is None

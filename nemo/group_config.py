@@ -70,8 +70,11 @@ def _parse_config_text(msg: JsonObject) -> JsonObject | None:
     config = yaml.safe_load(payload)
     if not isinstance(config, dict):
       return None
-    if not _VALID_KEYS & set(config.keys()):
+    # Keep recognizing old configuration pins, even ones containing only this
+    # retired setting, so edits can reuse the same pin.
+    if not (_VALID_KEYS & config.keys() or "meeting_auto_join" in config):
       return None
+    config.pop("meeting_auto_join", None)
     return config
   except Exception:
     return None

@@ -24,6 +24,8 @@ _UPGRADE = "Update the Codex CLI on PATH and run /upgrade check."
 _TURN_NOTIFICATIONS = frozenset({
   "turn/started", "turn/completed", "item/started", "item/completed",
   "item/agentMessage/delta", "thread/tokenUsage/updated",
+  "thread/realtime/started", "thread/realtime/sdp", "thread/realtime/error",
+  "thread/realtime/closed",
 })
 
 

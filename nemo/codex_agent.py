@@ -18,7 +18,9 @@ from typing import BinaryIO, Callable
 
 from .channel import Channel
 from .cards import CARD_RENDERING_HINT
-from .coding_agent import CodingAgent, EffortOptions, EndpointConfig, ForkWorkspaceSpec, SteerReceipt
+from .coding_agent import (
+  CodingAgent, EffortOptions, EndpointConfig, ForkWorkspaceSpec, SteerReceipt, VoiceBridge,
+)
 from .codex_app_server import (
   AppServer, AppServerDisconnected, AppServerError, MIN_CODEX_VERSION,
   MIN_CODEX_VERSION_TEXT, codex_version, json_object,
@@ -309,6 +311,7 @@ class _CodexTurnFailure(RuntimeError):
 @dataclass
 class _AppTurn:
   connection: AppServer | None = None
+  voice_bridge: VoiceBridge | None = None
   thread_id: str = ""
   turn_id: str = ""
   starting: bool = False
@@ -496,25 +499,9 @@ class CodexCodingAgent(CodingAgent):
     try:
       if active.interrupted.is_set():
         return {}
-      env = self._build_env()
-      api_key = env.get("CODEX_API_KEY", "")
-      connection = await AppServer.launch(
-        cwd=self._working_directory, env=env, observe=active.observe,
-        ephemeral_auth=bool(api_key or self.effort_endpoint()),
-      )
-      active.connection = connection
-      identity = await connection.initialize()
-      agent_version = codex_version(str(identity.get("userAgent") or ""))
-      if agent_version is not None and agent_version < MIN_CODEX_VERSION:
-        raise RuntimeError(f"Nemo requires Codex CLI {MIN_CODEX_VERSION_TEXT} or later. Run /upgrade check.")
+      connection = await self._connect_app_server(active)
       if active.interrupted.is_set():
         return {}
-      if api_key:
-        # The CLI's exec path reads CODEX_API_KEY directly. App Server uses
-        # native login, with per-process storage to preserve the user's login.
-        result = await connection.request("account/login/start", {"type": "apiKey", "apiKey": api_key})
-        if result.get("type") != "apiKey":
-          raise RuntimeError("Codex App Server did not accept the configured API key")
       await self._open_thread(connection)
       active.thread_id = self._session_id
       if active.interrupted.is_set():
@@ -541,6 +528,7 @@ class CodexCodingAgent(CodingAgent):
       from .codex_upgrade import failure_hint
 
       msg = str(exc)
+      connection = active.connection
       stderr = "\n".join(connection.stderr) if connection is not None else ""
       if not _is_codex_compact_failure(msg) and _is_codex_compact_failure(stderr):
         msg = stderr
@@ -551,14 +539,129 @@ class CodexCodingAgent(CodingAgent):
       active.ready.set()
       active.settle_receipts()
       try:
-        if connection is not None:
-          await connection.close()
+        if active.connection is not None:
+          await active.connection.close()
       finally:
         active.connection = None
         active.starting = False
         active.ready.clear()
 
-  async def _open_thread(self, connection: AppServer) -> None:
+  async def _connect_app_server(self, active: _AppTurn) -> AppServer:
+    env = self._build_env()
+    api_key = env.get("CODEX_API_KEY", "")
+    connection = await AppServer.launch(
+      cwd=self._working_directory, env=env, observe=active.observe,
+      ephemeral_auth=bool(api_key or self.effort_endpoint()),
+    )
+    active.connection = connection
+    identity = await connection.initialize()
+    agent_version = codex_version(str(identity.get("userAgent") or ""))
+    if agent_version is not None and agent_version < MIN_CODEX_VERSION:
+      raise RuntimeError(f"Nemo requires Codex CLI {MIN_CODEX_VERSION_TEXT} or later. Run /upgrade check.")
+    if api_key and not active.interrupted.is_set():
+      result = await connection.request("account/login/start", {"type": "apiKey", "apiKey": api_key})
+      if result.get("type") != "apiKey":
+        raise RuntimeError("Codex App Server did not accept the configured API key")
+    return connection
+
+  def supports_voice(self) -> bool:
+    return not self._read_only and self._workspace is None
+
+  async def run_voice(
+    self, bridge: VoiceBridge, on_event: Callable[[TurnEvent], None],
+  ) -> tuple[float, JsonObject]:
+    if not self.supports_voice():
+      raise RuntimeError("Codex meeting voice requires the main conversation.")
+    if self._active is not None:
+      raise RuntimeError("Codex already has a running turn")
+    active = _AppTurn(voice_bridge=bridge)
+    self._active = active
+    try:
+      connection = await self._connect_app_server(active)
+      await self._open_thread(connection, replace_missing=False)
+      active.thread_id = self._session_id
+      if not active.interrupted.is_set():
+        await self._run_realtime(connection, active, bridge, on_event)
+    except (OSError, RuntimeError, TimeoutError):
+      if not active.interrupted.is_set():
+        raise
+    finally:
+      try:
+        await bridge.close()
+      finally:
+        try:
+          if active.connection is not None:
+            await active.connection.close()
+        finally:
+          self._active = None
+    await self._emit_event(on_event, AnswerEvent("Meeting voice session ended."))
+    await self._emit_event(on_event, DoneEvent(cost=0.0, usage={}, session_id=self._session_id))
+    return 0.0, {}
+
+  async def _run_realtime(
+    self, connection: AppServer, active: _AppTurn, bridge: VoiceBridge,
+    on_event: Callable[[TurnEvent], None],
+  ) -> None:
+    offer = await bridge.offer()
+    if active.interrupted.is_set():
+      return
+    await connection.request("thread/realtime/start", {
+      "threadId": active.thread_id,
+      "version": "v3",
+      "outputModality": "audio",
+      "includeStartupContext": True,
+      "transport": {"type": "webrtc", "sdp": offer},
+    })
+    async with asyncio.timeout(25):
+      await self._connect_voice_media(connection, active.thread_id, bridge)
+    await self._emit_event(on_event, ProgressEvent(
+      kind="thinking", summary="Voice connected to the current Codex conversation.", first=True,
+    ))
+    await self._wait_for_voice_end(connection, active.thread_id, bridge)
+
+  @staticmethod
+  async def _connect_voice_media(connection: AppServer, thread_id: str, bridge: VoiceBridge) -> None:
+    while True:
+      method, params = await connection.notification()
+      if params.get("threadId") != thread_id:
+        continue
+      if method in ("thread/realtime/error", "thread/realtime/closed"):
+        raise RuntimeError(str(params.get("message") or "Codex voice closed during setup."))
+      sdp = params.get("sdp")
+      if method == "thread/realtime/sdp" and isinstance(sdp, str) and sdp:
+        await bridge.answer(sdp)
+        return
+
+  @staticmethod
+  async def _wait_for_voice_end(connection: AppServer, thread_id: str, bridge: VoiceBridge) -> None:
+    closed = asyncio.create_task(bridge.wait_closed())
+    event = asyncio.create_task(connection.notification())
+    try:
+      while True:
+        done, _ = await asyncio.wait({closed, event}, return_when=asyncio.FIRST_COMPLETED)
+        if event in done:
+          method, params = event.result()
+          if params.get("threadId") == thread_id:
+            if method == "thread/realtime/error":
+              raise RuntimeError(str(params.get("message") or "Codex voice disconnected."))
+            if method == "thread/realtime/closed":
+              return
+          event = asyncio.create_task(connection.notification())
+        if closed in done:
+          closed.result()
+          await connection.request("thread/realtime/stop", {"threadId": thread_id})
+          async with asyncio.timeout(5):
+            while True:
+              method, params = await event
+              if method == "thread/realtime/closed" and params.get("threadId") == thread_id:
+                return
+              event = asyncio.create_task(connection.notification())
+    finally:
+      for task in (closed, event):
+        task.cancel()
+      await asyncio.gather(closed, event, return_exceptions=True)
+
+  async def _open_thread(self, connection: AppServer, *, replace_missing: bool = True) -> None:
     params = self._thread_params()
     if self._session_id:
       path = self._fork_rollout_path if self._session_id in self._fork_rollout_path else ""
@@ -570,6 +673,8 @@ class CodexCodingAgent(CodingAgent):
       try:
         result = await connection.request("thread/resume", resume)
       except AppServerError as exc:
+        if not replace_missing:
+          raise
         message = exc.message.lower()
         missing_explicit_path = (
           "path" in resume and "failed to resolve rollout path" in message
@@ -706,6 +811,15 @@ class CodexCodingAgent(CodingAgent):
       return
     active.interrupted.set()
     connection = active.connection
+    if active.voice_bridge is not None:
+      if connection is not None and connection.connected and active.thread_id:
+        try:
+          await connection.request("thread/realtime/stop", {
+            "threadId": active.thread_id,
+          }, timeout=3)
+        except (AppServerError, AppServerDisconnected, TimeoutError) as exc:
+          log.debug("Codex voice stop did not settle: %s", exc)
+      await active.voice_bridge.close()
     if connection is None or active.terminal.is_set():
       return
     if not active.starting:

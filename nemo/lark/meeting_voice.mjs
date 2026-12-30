@@ -1,0 +1,203 @@
+import { createInterface } from 'node:readline';
+import { createRequire } from 'node:module';
+
+// The browser owns media only. The Nemo daemon exchanges SDP and controls the
+// existing Codex thread over this child's private stdin/stdout pipes.
+const send = value => console.log(JSON.stringify(value));
+const larkMeeting = /^https:\/\/vc(?:-[a-z0-9]+)?\.(?:larksuite\.com|feishu\.cn)\//i;
+
+function installAudioBridge() {
+  if (!navigator.mediaDevices?.getUserMedia || !window.RTCPeerConnection) return;
+  const Peer = window.RTCPeerConnection;
+  const hardwareMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+  const meetingPeers = new Set();
+  const sources = new Map();
+  let audio;
+  let microphone;
+  let realtime;
+  let lastMeetingAudio;
+
+  function getMicrophone() {
+    audio ??= new AudioContext();
+    microphone ??= audio.createMediaStreamDestination();
+    void audio.resume().catch(() => {});
+    return microphone;
+  }
+
+  const MeetingPeer = new Proxy(Peer, {
+    construct(target, args) {
+      const peer = Reflect.construct(target, args);
+      meetingPeers.add(peer);
+      return peer;
+    },
+  });
+  window.RTCPeerConnection = MeetingPeer;
+  if (window.webkitRTCPeerConnection === Peer) window.webkitRTCPeerConnection = MeetingPeer;
+  navigator.mediaDevices.getUserMedia = async options => {
+    const captured = await hardwareMedia(options);
+    const tracks = captured.getAudioTracks();
+    if (!tracks.length) return captured;
+    for (const track of tracks) {
+      captured.removeTrack(track);
+      track.stop();
+    }
+    captured.addTrack(getMicrophone().stream.getAudioTracks()[0].clone());
+    return captured;
+  };
+
+  function decodedSource(track) {
+    const element = document.createElement('audio');
+    element.muted = true;
+    element.autoplay = true;
+    element.hidden = true;
+    element.srcObject = new MediaStream([track]);
+    (document.body ?? document.documentElement).append(element);
+    void element.play().catch(() => {});
+    track.addEventListener('ended', () => {
+      sources.get(track)?.disconnect();
+      sources.delete(track);
+      element.remove();
+    }, { once: true });
+    return audio.createMediaStreamSource(element.srcObject);
+  }
+
+  function meetingTracks() {
+    return [...meetingPeers].filter(peer => peer.connectionState === 'connected')
+      .flatMap(peer => peer.getReceivers())
+      .map(receiver => receiver.track)
+      .filter(track => track?.kind === 'audio' && track.readyState === 'live');
+  }
+
+  window.nemoMeetingAudio = {
+    hasAudio: () => meetingTracks().length > 0,
+    async offer() {
+      getMicrophone();
+      await audio.resume();
+      lastMeetingAudio = performance.now();
+      const input = audio.createMediaStreamDestination();
+      const attachTracks = () => {
+        for (const track of meetingTracks()) {
+          if (sources.has(track)) continue;
+          const source = decodedSource(track);
+          sources.set(track, source);
+          source.connect(input);
+        }
+      };
+      attachTracks();
+      const refresh = setInterval(attachTracks, 400);
+      realtime = new Peer();
+      realtime.addEventListener('connectionstatechange', () => {
+        if (realtime.connectionState === 'closed') clearInterval(refresh);
+      });
+      realtime.addTrack(input.stream.getAudioTracks()[0], input.stream);
+      realtime.createDataChannel('oai-events');
+      realtime.addEventListener('track', ({track}) => {
+        if (track.kind === 'audio') decodedSource(track).connect(microphone);
+      });
+      await realtime.setLocalDescription(await realtime.createOffer());
+      await new Promise(resolve => {
+        if (realtime.iceGatheringState === 'complete') {
+          resolve();
+          return;
+        }
+        const finish = () => {
+          clearTimeout(timer);
+          realtime.removeEventListener('icegatheringstatechange', update);
+          resolve();
+        };
+        const update = () => {
+          if (realtime.iceGatheringState === 'complete') finish();
+        };
+        const timer = setTimeout(finish, 1500);
+        realtime.addEventListener('icegatheringstatechange', update);
+      });
+      return realtime.localDescription.sdp;
+    },
+    async answer(sdp) {
+      await realtime.setRemoteDescription({ type: 'answer', sdp });
+    },
+    connected: () => realtime?.connectionState === 'connected',
+    ended: () => {
+      if (['failed', 'closed'].includes(realtime?.connectionState)) return true;
+      if (meetingTracks().length) lastMeetingAudio = performance.now();
+      return performance.now() - lastMeetingAudio > 10000;
+    },
+  };
+}
+
+async function join(page, url) {
+  await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 15000 });
+  if (!larkMeeting.test(page.url())) throw new Error('Lark redirected outside the meeting site.');
+  const webLabel = /网页版入会|在(?:浏览器|网页).*加入|从浏览器加入|Join (?:on|in|from) (?:(?:this|the) )?(?:web|browser)/i;
+  const webJoin = page.getByRole('button', { name: webLabel })
+    .or(page.getByRole('link', { name: webLabel })).filter({ visible: true }).first();
+  const name = page.getByPlaceholder(/姓名|名字|your name|display name/i)
+    .filter({ visible: true }).first();
+  await name.or(webJoin).first().waitFor({ timeout: 10000 });
+  if (await webJoin.isVisible()) await webJoin.click({ timeout: 5000 });
+  await name.fill('Nemo', { timeout: 10000 });
+  const id = page.getByPlaceholder(/^(ID|会议号|Meeting ID)$/i).filter({ visible: true });
+  if (await id.count() === 1 && !await id.inputValue()) {
+    await id.fill(new URL(url).pathname.split('/').filter(Boolean).at(-1));
+  }
+  const button = page.getByRole('button', { name: /^(加入|加入会议|Join|Join meeting)$/i });
+  const beta = page.getByText(/^(加入|Join)\s*[（(]Beta[)）]$/i);
+  await button.or(beta).filter({ visible: true }).first().click({ timeout: 10000 });
+}
+
+async function run(input) {
+  const url = process.argv[2];
+  if (!larkMeeting.test(url ?? '')) throw new Error('Invalid Lark meeting URL.');
+  let chromium;
+  try {
+    ({ chromium } = createRequire(import.meta.url)('playwright'));
+  } catch (error) {
+    if (error.code !== 'MODULE_NOT_FOUND') throw error;
+    throw new Error('Playwright is required for Lark meeting voice.');
+  }
+  const browser = await chromium.launch({
+    headless: true, channel: 'chromium',
+    ignoreDefaultArgs: ['--mute-audio'],
+    args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream',
+      '--autoplay-policy=no-user-gesture-required'],
+  });
+  input.once('close', () => { void browser.close(); });
+  try {
+    const context = await browser.newContext({ locale: 'zh-CN' });
+    await context.addInitScript(installAudioBridge);
+    const page = await context.newPage();
+    await join(page, url);
+    await page.waitForFunction(() => window.nemoMeetingAudio?.hasAudio(), null, { timeout: 45000 });
+    if (!larkMeeting.test(page.url())) throw new Error('Lark redirected outside the meeting site.');
+    const unmute = page.getByRole('button', { name: /^(取消静音|打开麦克风|开启麦克风|Unmute|Turn on microphone)/i });
+    if (await unmute.count() === 1) await unmute.click({ timeout: 3000 });
+    const offer = await page.evaluate(() => window.nemoMeetingAudio.offer());
+    const answer = new Promise(resolve => {
+      input.once('line', resolve);
+      input.once('close', () => resolve(''));
+    });
+    send({ sdp: offer });
+    const line = await answer;
+    if (!line) return;
+    const { sdp } = JSON.parse(line);
+    await page.evaluate(sdp => window.nemoMeetingAudio.answer(sdp), sdp);
+    await page.waitForFunction(() => window.nemoMeetingAudio?.connected(), null, { timeout: 18000 });
+    send({ status: 'connected' });
+    await page.waitForFunction(() => window.nemoMeetingAudio?.ended(), null,
+      { timeout: 0, polling: 500 });
+    send({ status: 'closed' });
+  } finally {
+    await browser.close();
+  }
+}
+
+const input = createInterface({ input: process.stdin });
+try {
+  await run(input);
+} catch (error) {
+  send({ error: error.message });
+  process.exitCode = 1;
+} finally {
+  input.close();
+  process.stdin.unref();
+}

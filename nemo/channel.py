@@ -10,10 +10,31 @@ on this interface, not on Lark specifics.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
+from typing import Protocol, TYPE_CHECKING
 
 from .types import JsonObject
+
+if TYPE_CHECKING:
+  from .coding_agent import VoiceBridge
+
+@dataclass(frozen=True)
+class MeetingContext:
+  text: str
+  voice_url: str = ""
+
+
+MeetingPrompt = Callable[[], Awaitable[MeetingContext | None]]
+
+
+class MeetingVoiceTool(Protocol):
+  @property
+  def instruction(self) -> str: ...
+
+  @property
+  def bridge(self) -> VoiceBridge | None: ...
 
 
 @dataclass
@@ -139,12 +160,15 @@ class IncomingMessage:
   is_internal: bool = False
   # Original message text as shown by the channel, before prompt enrichment.
   display_text: str | None = None
+  # A batch can mix messages from multiple senders under one display sender.
+  is_batch: bool = False
 
 
 class Channel(ABC):
   """Abstract channel for user I/O."""
 
   reply_format_hint: str = ""
+  meeting_policy: str = ""
 
   # Per-turn turn-card state. The agent assigns a fresh TurnCardCtx at
   # the start of each turn; tool handlers (AskUserQuestion) read it to
@@ -162,6 +186,16 @@ class Channel(ABC):
   def push_back(self, message: IncomingMessage) -> None:
     """Re-queue a message so it can be consumed again."""
     ...
+
+  def meeting_request(self, message: IncomingMessage, text: str, *, addressed: bool,
+                      allow_voice: bool = False,
+                      ) -> MeetingPrompt | None:
+    """Prepare meeting context for an agent turn when the message asks to join."""
+    return None
+
+  def meeting_voice(self, url: str) -> AbstractAsyncContextManager[MeetingVoiceTool] | None:
+    """Provide the current turn with a tool for its resolved meeting."""
+    return None
 
   async def set_codex_upgrade_badge(self, badge: str) -> None:
     """Refresh the runtime upgrade indicator, if the channel has one."""

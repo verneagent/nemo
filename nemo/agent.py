@@ -30,9 +30,10 @@ from .agent_factory import (
   model_catalog_for_agent,
 )
 from .coding_agent import (
-  CodingAgent, EffortOptions, EndpointConfig, SteerReceipt, unknown_steer_message,
+  CodingAgent, EffortOptions, EndpointConfig, SteerReceipt,
+  unknown_steer_message,
 )
-from .channel import CardRef, Channel, IncomingMessage, TurnCardCtx
+from .channel import CardRef, Channel, IncomingMessage, MeetingPrompt, TurnCardCtx
 from .fork import (
   FORK_ACTION_PREFIXES, FORK_OPEN_PREFIX, ForkManager, ForkSession,
   build_listing_card, fork_listing_markdown,
@@ -282,10 +283,13 @@ def _merge_text_group(msgs: list[IncomingMessage]) -> IncomingMessage | None:
     create_time=msgs[-1].create_time,
     raw=base.raw,
     is_internal=base.is_internal,
+    is_batch=True,
   )
 
 
-def _merge_pending(pending: list[IncomingMessage]) -> IncomingMessage | None:
+def _merge_pending(
+  pending: list[IncomingMessage], *, separate: set[str] | None = None,
+) -> IncomingMessage | tuple[IncomingMessage | None, list[IncomingMessage]] | None:
   """Merge multiple pending messages into a single IncomingMessage.
 
   Messages collected during a turn are combined so that the coding agent
@@ -303,7 +307,9 @@ def _merge_pending(pending: list[IncomingMessage]) -> IncomingMessage | None:
   text_msgs: list[IncomingMessage] = []
   other_msgs: list[IncomingMessage] = []
   for msg in pending:
-    if _is_user_message_event(msg) and msg.text.strip():
+    if _is_user_message_event(msg) and msg.text.strip() and (
+      separate is None or msg.message_id not in separate
+    ):
       text_msgs.append(msg)
     else:
       other_msgs.append(msg)
@@ -322,18 +328,20 @@ def _merge_pending(pending: list[IncomingMessage]) -> IncomingMessage | None:
   # Return merged text + any messages that need separate handling
   if other_msgs:
     # Non-text messages (card actions, commands) stay individual
-    return merged, other_msgs  # type: ignore[return-value]
+    return merged, other_msgs
   return merged
 
 
 def _requeue_pending(
   pending: list[IncomingMessage],
   channel: LarkChannel,
+  *,
+  separate: set[str] | None = None,
 ) -> None:
   """Merge pending messages and push back into the channel queue."""
   if not pending:
     return
-  result = _merge_pending(pending)
+  result = _merge_pending(pending, separate=separate)
   if result is None:
     return
   # _merge_pending returns a tuple when there are non-text messages
@@ -2491,7 +2499,11 @@ async def main_loop(
 
   channel = LarkChannel(chat_id)
   await channel.start()
-  system_prompt = "\n\n".join(filter(None, (system_prompt, channel.reply_format_hint)))
+  system_prompt = "\n\n".join(filter(None, (
+    system_prompt, channel.reply_format_hint, channel.meeting_policy,
+  )))
+  if channel.meeting_policy:
+    log.info("Agent-mediated meeting joins enabled for chat %s", chat_id)
 
   # Resolve operator & bot
   operator_open_id = ""
@@ -2702,6 +2714,9 @@ async def main_loop(
     # where every user message produces another obscure error.
     raise
 
+  if coding_agent.supports_voice():
+    log.info("Realtime meeting voice is available for the main conversation")
+
   if effort:
     db.set_model_effort(chat_id, *_effort_scope(), boot_effort)
 
@@ -2862,6 +2877,20 @@ async def main_loop(
   # or the in-turn signal watcher. Daemon-scoped so they survive turn ends.
   _fork_tasks: set[asyncio.Task[None]] = set()
   _pending_shell_contexts: list[str] = []
+
+  def _meeting_prompt(msg: IncomingMessage, *, addressed: bool) -> MeetingPrompt | None:
+    original = msg.display_text if msg.display_text is not None else msg.text
+    text = messages.strip_mentions_preserve_newlines(
+      messages.strip_parent_quote(original),
+      [msg], bot_open_id=bot_open_id,
+    )
+    # The request and its audio authorization come from a single actual
+    # operator message. Fork routing has already consumed branch messages.
+    return channel.meeting_request(
+      msg, text, addressed=addressed,
+      allow_voice=bool(operator_open_id and msg.sender_id == operator_open_id
+                       and not msg.is_batch and coding_agent.supports_voice()),
+    )
 
   def _queue_shell_context(context: str) -> None:
     _pending_shell_contexts.append(context)
@@ -3430,24 +3459,29 @@ async def main_loop(
       # Slash commands must also be @-directed. Replying to *other*
       # people's messages (quoting a teammate's card while @-ing
       # another teammate) is not considered bot-directed.
-      if need_mention and bot_open_id and not reply.is_internal:
-        kept = messages.filter_bot_interactions(
-          [reply], bot_open_id, is_own_message=_is_own_message)
-        if not kept:
-          log.info("Skipping: need_mention on, not bot-directed "
-                   "(event=%s parent=%s mentions=%s)",
-                   reply.event_type,
-                   reply.parent_id[:16] if reply.parent_id else "",
-                   [m.get("id","")[:10] for m in reply.mentions])
-          continue
+      addressed = not (need_mention and bot_open_id and not reply.is_internal
+                       and not messages.filter_bot_interactions(
+                         [reply], bot_open_id, is_own_message=_is_own_message))
+      meeting_request = _meeting_prompt(reply, addressed=addressed)
+      if not addressed and meeting_request is None:
+        log.info("Skipping: need_mention on, not bot-directed "
+                 "(event=%s parent=%s mentions=%s)",
+                 reply.event_type,
+                 reply.parent_id[:16] if reply.parent_id else "",
+                 [m.get("id", "")[:10] for m in reply.mentions])
+        continue
 
       text = reply.text.strip()
-      if not text:
+      if not text and meeting_request is None:
         log.debug("Skipping: empty text")
         continue
 
-      # Strip @-mention markers
+      meeting = await meeting_request() if meeting_request is not None else None
+      if meeting_request is not None and meeting is None:
+        continue  # repeated meeting event
       user_message = messages.strip_mentions(text, [reply], bot_open_id=bot_open_id)
+      if meeting is not None and not user_message:
+        user_message = meeting.text
       if not user_message:
         log.debug("Skipping: empty after stripping mentions")
         continue
@@ -4198,6 +4232,8 @@ async def main_loop(
         continue
 
       # --- Run SDK turn ---
+      if meeting is not None:
+        user_message = meeting.text
       log.info("Processing: %s", user_message[:80])
       ctx.msg_count += 1
 
@@ -4857,16 +4893,37 @@ async def main_loop(
         else:
           _on_event(event)
 
-      sdk_task = asyncio.create_task(
-        coding_agent.run_turn(prompt_for_agent, _capture_done)
-      )
+      signal_detected = None
+      meeting_tool = channel.meeting_voice(meeting.voice_url) if meeting and meeting.voice_url else None
+
+      async def _run_turn() -> tuple[float, JsonObject]:
+        if meeting_tool is None:
+          return await coding_agent.run_turn(prompt_for_agent, _capture_done)
+        async with meeting_tool as tool:
+          result = await coding_agent.run_turn(
+            f"{prompt_for_agent}\n\n{tool.instruction}", _capture_done,
+          )
+          if tool.bridge is None or signal_detected:
+            return result
+          try:
+            return await coding_agent.run_voice(tool.bridge, _capture_done)
+          except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
+            log.warning("Could not connect Codex meeting voice: %s", exc)
+            if signal_detected:
+              return result
+            return await coding_agent.run_turn(
+              "Nemo tried to attach this conversation to the requested Lark meeting, "
+              f"but the voice connection failed. Report this result to the user. Error: {exc}",
+              _capture_done,
+            )
+
+      sdk_task = asyncio.create_task(_run_turn())
       elapsed_task = asyncio.create_task(_run_elapsed_clock(
         _elapsed_clock, _elapsed_tick, CARDKIT_CLOCK_INTERVAL))
 
       # Concurrent signal watcher: read events during SDK execution
-      signal_detected = None
-
       _pending_msgs: list[IncomingMessage] = []
+      _pending_meeting_ids: set[str] = set()
       _arrival_order: dict[str, int] = {}
       _inflight_followup: asyncio.Task[None] | None = None
       # Follow-ups folded into THIS turn via steering, tracked so we can
@@ -5343,8 +5400,15 @@ async def main_loop(
           # Apply @mention filter so non-bot-directed chat doesn't get
           # pulled into the in-turn pending queue (mirrors the top-level
           # loop's filter). Recall + card.action.trigger handled above.
-          if need_mention and bot_open_id and _in_turn_filtered_out(
-              msg, bot_open_id, _is_own_message):
+          addressed = not (need_mention and bot_open_id and _in_turn_filtered_out(
+            msg, bot_open_id, _is_own_message))
+          if _meeting_prompt(msg, addressed=addressed) is not None:
+            # Keep the original invitation or explicit request intact until
+            # it can start its own model turn with the meeting context.
+            _pending_msgs.append(msg)
+            _pending_meeting_ids.add(msg.message_id)
+            continue
+          if not addressed:
             log.info("Skipping during turn: not bot-directed (event=%s)",
                      msg.event_type)
             continue
@@ -5420,7 +5484,8 @@ async def main_loop(
                   await channel.add_reaction(msg.message_id, "CROSS_MARK")
               continue
           steer_text = ""
-          if not autoesc and not msg.is_internal and coding_agent.supports_steering():
+          if (not autoesc and not msg.is_internal and coding_agent.supports_steering()
+              and (meeting_tool is None or msg.sender_id == reply.sender_id)):
             steer_text = messages.strip_parent_quote(
               messages.strip_mentions_preserve_newlines(msg_text, [msg], bot_open_id=bot_open_id))
           await _run_followup(_handle_followup(msg, steer_text))
@@ -5510,7 +5575,7 @@ async def main_loop(
           await _clear_ack()
           _drain_deferred_to_pending()
           await _clear_pending_ack()
-          _requeue_pending(_pending_msgs, channel)
+          _requeue_pending(_pending_msgs, channel, separate=_pending_meeting_ids)
           continue
         except asyncio.CancelledError:
           # A turn can cancel ITSELF: SDKThread's retry loop raises a
@@ -5525,7 +5590,7 @@ async def main_loop(
           await _clear_ack()
           _drain_deferred_to_pending()
           await _clear_pending_ack()
-          _requeue_pending(_pending_msgs, channel)
+          _requeue_pending(_pending_msgs, channel, separate=_pending_meeting_ids)
           continue
         except Exception as exc:
           try:
@@ -5540,13 +5605,13 @@ async def main_loop(
           await _clear_ack()
           _drain_deferred_to_pending()
           await _clear_pending_ack()
-          _requeue_pending(_pending_msgs, channel)
+          _requeue_pending(_pending_msgs, channel, separate=_pending_meeting_ids)
           continue
 
       # Re-queue any messages consumed during the turn
       _drain_deferred_to_pending()
       await _clear_pending_ack()
-      _requeue_pending(_pending_msgs, channel)
+      _requeue_pending(_pending_msgs, channel, separate=_pending_meeting_ids)
 
     except KeyboardInterrupt:
       _elapsed_clock.finish(elapsed_task)
@@ -5571,7 +5636,9 @@ async def main_loop(
   codex_upgrade_task.cancel()
   for task in diagnostic_tasks:
     task.cancel()
-  await asyncio.gather(codex_upgrade_task, *diagnostic_tasks, return_exceptions=True)
+  await asyncio.gather(
+    codex_upgrade_task, *diagnostic_tasks, return_exceptions=True,
+  )
   # Cleanup — all threads are daemon, so fire-and-forget is safe.
   if _heartbeat_task:
     _heartbeat_task.cancel()

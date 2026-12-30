@@ -81,6 +81,15 @@ def _fake_server():
     elif method == "thread/inject_items":
       assert params["threadId"] == thread_id
       reply()
+    elif method == "thread/realtime/start":
+      assert params["threadId"] == thread_id
+      reply()
+      notify("thread/realtime/sdp", threadId="other-fork-thread", sdp="v=unrelated")
+      notify("thread/realtime/sdp", threadId=thread_id, sdp="v=answer")
+    elif method == "thread/realtime/stop":
+      assert params["threadId"] == thread_id
+      reply()
+      notify("thread/realtime/closed", threadId=thread_id)
     elif method == "turn/start":
       if case == "startup_eof":
         return
@@ -176,6 +185,81 @@ def app_server(tmp_path, monkeypatch):
 
 def _requests(path):
   return [json.loads(line) for line in (path / "requests").read_text().splitlines()]
+
+
+class _VoiceBridge:
+  def __init__(self):
+    self.sdp = ""
+    self.closed = False
+
+  async def offer(self):
+    return "v=offer"
+
+  async def answer(self, sdp):
+    self.sdp = sdp
+
+  async def wait_closed(self):
+    assert self.sdp
+
+  async def close(self):
+    self.closed = True
+
+
+def test_voice_resumes_the_text_thread_with_its_permissions_and_no_fork_history(tmp_path, app_server):
+  async def run():
+    agent = app_server("resume")
+    await agent.start(str(tmp_path), "default", resume="fixture-thread")
+    await agent.run_turn("text turn before the call", lambda _: None)
+    bridge = _VoiceBridge()
+    events = []
+    await agent.run_voice(bridge, events.append)
+    await agent.run_turn("text turn after the call", lambda _: None)
+    assert bridge.closed and bridge.sdp == "v=answer"
+
+    requests = _requests(tmp_path)
+    resumes = [r["params"] for r in requests if r["method"] == "thread/resume"]
+    assert len(resumes) == 3
+    assert resumes[0] == resumes[1] == resumes[2]
+    assert resumes[1]["sandbox"] == "danger-full-access"
+    assert resumes[1]["approvalPolicy"] == "never"
+    assert "thread/start" not in [r["method"] for r in requests]
+    [realtime] = [r["params"] for r in requests if r["method"] == "thread/realtime/start"]
+    assert realtime == {
+      "threadId": "fixture-thread", "version": "v3", "outputModality": "audio",
+      "includeStartupContext": True, "transport": {"type": "webrtc", "sdp": "v=offer"},
+    }
+    assert events[-1] == DoneEvent(cost=0, usage={}, session_id="fixture-thread")
+
+  asyncio.run(run())
+
+
+def test_voice_reports_a_missing_main_thread_without_starting_another_one(tmp_path, app_server):
+  async def run():
+    agent = app_server("missing")
+    await agent.start(str(tmp_path), "default", resume="missing-thread")
+    bridge = _VoiceBridge()
+    with pytest.raises(RuntimeError, match="no rollout found"):
+      await agent.run_voice(bridge, lambda _: None)
+    assert bridge.closed
+    assert "thread/start" not in [r["method"] for r in _requests(tmp_path)]
+    assert agent._session_id == "missing-thread"
+
+  asyncio.run(run())
+
+
+def test_control_voice_missing_thread_would_fall_back_if_it_used_the_text_default(
+  tmp_path, app_server, monkeypatch,
+):
+  async def run():
+    agent = app_server("missing")
+    await agent.start(str(tmp_path), "default", resume="missing-thread")
+    open_thread = agent._open_thread
+    monkeypatch.setattr(agent, "_open_thread", lambda connection, **kwargs: open_thread(connection))
+    await agent.run_voice(_VoiceBridge(), lambda _: None)
+    assert "thread/start" in [r["method"] for r in _requests(tmp_path)]
+    assert agent._session_id == "fixture-thread"
+
+  asyncio.run(run())
 
 
 def test_codex_app_server_routes_out_of_order_notices_and_large_events(tmp_path, app_server):

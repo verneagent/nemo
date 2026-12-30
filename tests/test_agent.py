@@ -6,6 +6,7 @@ import os
 import shlex
 import sys
 import urllib.error
+from dataclasses import replace
 from unittest import mock
 
 import pytest
@@ -109,7 +110,10 @@ class _FakeDB:
 
 class _FakeChannel:
   reply_format_hint = ""
+  meeting_policy = Channel.meeting_policy
   deliver_reply_artifacts = Channel.deliver_reply_artifacts
+  meeting_request = Channel.meeting_request
+  meeting_voice = Channel.meeting_voice
 
   def __init__(self, _chat_id):
     self.token = "tok"
@@ -756,6 +760,135 @@ def _command_message(command, mid="om_cmd"):
     text=command,
     create_time="1",
   )
+
+
+def _run_native_meeting_turn(tmp_path, group_config, *, skip_meeting_prompt=False):
+  from nemo.lark.meetings import MEETING_POLICY, MeetingMessages
+
+  native = IncomingMessage(
+    event_type="im.message.receive_v1", chat_id="oc_test", sender_id="ou_user",
+    message_id="om_native", msg_type="video_chat", text="[video_chat message]",
+  )
+  end = _command_message("@_user_1 /exit", "om_exit")
+  end.mentions = [{"key": "@_user_1", "id": "ou_bot"}]
+  channel = _QueuedChannel("oc_test", [native, end])
+  channel.meeting_policy = MEETING_POLICY
+  join = mock.Mock()
+  channel.meeting_request = MeetingMessages(
+    mock.Mock(return_value={
+      "msg_type": "video_chat", "chat_id": "oc_test", "message_id": "om_native",
+      "sender": {"sender_type": "user", "id_type": "open_id", "id": "ou_user"},
+      "body": {"content": '{"meet_number":"870636296","end_time":null}'},
+    }),
+    join,
+  ).request
+  if skip_meeting_prompt:
+    channel.meeting_request = mock.Mock(return_value=None)
+  runner = _FakeAgent()
+  with mock.patch("nemo.agent.load_credentials", return_value={
+    "app_id": "app_id", "app_secret": "app_secret", "email": "user@example.com",
+  }), \
+       mock.patch("nemo.agent.Database", _FakeDB), \
+       mock.patch("nemo.agent.LarkChannel", return_value=channel), \
+       mock.patch("nemo.agent.build_coding_agent", return_value=runner) as build_agent, \
+       mock.patch.object(runner, "run_turn", wraps=runner.run_turn) as run_turn, \
+       mock.patch("nemo.agent._send_response", new_callable=mock.AsyncMock), \
+       mock.patch("nemo.group_config.load_config", return_value=group_config), \
+       mock.patch("nemo.config.load_relay_config", return_value=("", "")), \
+       mock.patch("signal.signal"):
+    assert asyncio.run(main_loop("oc_test", str(tmp_path), "claude-opus-4-6")) == 0
+
+  join.assert_not_called()
+  return run_turn, build_agent.call_args.kwargs["system_prompt"]
+
+
+@pytest.mark.parametrize("group_config", [
+  {"need_mention": True},
+  {"need_mention": True, "meeting_auto_join": False},
+])
+def test_native_meeting_card_reaches_the_model_without_meeting_config(tmp_path, group_config):
+  run_turn, policy = _run_native_meeting_turn(tmp_path, group_config)
+  run_turn.assert_awaited_once()
+  prompt = run_turn.await_args.args[0]
+  assert "verified, active Lark Video Chat card" in prompt
+  assert "870636296" in prompt
+  assert "join-card om_native ou_user" in prompt
+  assert "normally invites you to join" in policy
+
+
+def test_control_without_meeting_prompt_native_card_is_filtered_by_mentions(tmp_path):
+  run_turn, _ = _run_native_meeting_turn(
+    tmp_path, {"need_mention": True}, skip_meeting_prompt=True,
+  )
+  run_turn.assert_not_called()
+
+
+def test_meeting_requests_queued_during_a_turn_keep_their_own_messages():
+  first = _command_message("first", "om_first")
+  native = replace(first, message_id="om_native", msg_type="video_chat",
+                   text="[video_chat message]")
+  explicit = _command_message("/meeting join 870636296", "om_explicit")
+  last = _command_message("last", "om_last")
+  merged, separate = _merge_pending(
+    [first, native, explicit, last], separate={native.message_id, explicit.message_id},
+  )
+  assert merged.text.endswith("first\nlast")
+  assert separate == [native, explicit]
+
+
+@pytest.mark.parametrize("sender, selects_voice, expected_calls", [
+  ("ou_user", True, 1), ("ou_user", False, 0), ("ou_guest", True, 0),
+])
+def test_natural_invitation_only_connects_voice_when_the_operator_model_selects_it(
+    tmp_path, sender, selects_voice, expected_calls,
+):
+  from contextlib import asynccontextmanager
+  from nemo.lark.meetings import MeetingMessages
+
+  link = "https://vc-sg.larksuite.com/j/870636296"
+  shared = _command_message(link, "om_share")
+  msg = replace(_command_message("进来一起聊两句吧"), sender_id=sender)
+  channel = _QueuedChannel("oc_test", [shared, msg, _command_message("/exit", "om_exit")])
+  channel.meeting_request = MeetingMessages(mock.Mock(), mock.Mock()).request
+  bridge = mock.Mock()
+  tool = mock.Mock(instruction="Only the model can select this meeting tool", bridge=None)
+  prompts = []
+
+  @asynccontextmanager
+  async def meeting_voice(url):
+    assert url == link
+    yield tool
+
+  async def run_turn(prompt, on_event):
+    prompts.append(prompt)
+    if selects_voice and tool.instruction in prompt:
+      tool.bridge = bridge
+    return 0.0, {}
+
+  channel.meeting_voice = meeting_voice
+  runner = _FakeAgent()
+  with mock.patch("nemo.agent.load_credentials", return_value={
+    "app_id": "app_id", "app_secret": "app_secret", "email": "user@example.com",
+  }), \
+       mock.patch("nemo.agent.Database", _FakeDB), \
+       mock.patch("nemo.agent.LarkChannel", return_value=channel), \
+       mock.patch("nemo.agent.build_coding_agent", return_value=runner), \
+       mock.patch.object(runner, "run_turn", side_effect=run_turn), \
+       mock.patch.object(runner, "supports_voice", return_value=True), \
+       mock.patch.object(runner, "run_voice", new_callable=mock.AsyncMock) as run_voice, \
+       mock.patch("nemo.agent._send_response", new_callable=mock.AsyncMock), \
+       mock.patch("nemo.group_config.load_config", return_value={"need_mention": False}), \
+       mock.patch("nemo.guests.get_member_roles", return_value={"ou_guest": "coowner"}), \
+       mock.patch("nemo.config.load_relay_config", return_value=("", "")), \
+       mock.patch("signal.signal"):
+    assert asyncio.run(main_loop("oc_test", str(tmp_path), "claude-opus-4-6")) == 0
+
+  assert run_voice.await_count == expected_calls
+  assert tool.instruction not in prompts[0]
+  assert any(msg.text in prompt for prompt in prompts)
+  assert any(tool.instruction in prompt for prompt in prompts) == (sender == "ou_user")
+  if expected_calls:
+    assert run_voice.await_args.args[0] is bridge
 
 
 @pytest.mark.parametrize("command", ["/restart", "/exit", "/dissolve"])

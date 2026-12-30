@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Awaitable, Callable, Literal
+from typing import Awaitable, Callable, Literal, Protocol
 
 from .turn import TurnEvent
 from .types import JsonObject
@@ -102,6 +102,15 @@ def unknown_steer_message(client_id: str) -> str:
   )
 
 
+class VoiceBridge(Protocol):
+  """A channel-owned WebRTC peer for the agent's realtime session."""
+
+  async def offer(self) -> str: ...
+  async def answer(self, sdp: str) -> None: ...
+  async def wait_closed(self) -> None: ...
+  async def close(self) -> None: ...
+
+
 class CodingAgent(ABC):
   """Abstract coding agent that executes turns."""
 
@@ -117,6 +126,14 @@ class CodingAgent(ABC):
     Returns when the turn completes.
     """
     ...
+
+  def supports_voice(self) -> bool:
+    return False
+
+  async def run_voice(
+    self, bridge: VoiceBridge, on_event: Callable[[TurnEvent], None],
+  ) -> tuple[float, JsonObject]:
+    raise RuntimeError("This coding agent does not support realtime voice.")
 
   @abstractmethod
   async def interrupt(self) -> None:

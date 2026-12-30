@@ -27,11 +27,12 @@ from .cards import (
   entity_answer_content,
   timeline_header,
 )
-from .channel import CardRef, Channel, IncomingMessage, ReplyDelivery
+from .channel import CardRef, Channel, IncomingMessage, MeetingPrompt, ReplyDelivery
 from .config import load_credentials, load_relay_config
 from .lark import api as lark_api
 from .lark import auth as lark_auth
-from .lark import card_doc, livecodes
+from .lark import card_doc, livecodes, meetings
+from .lark.meeting_voice import open_turn_join_tool
 from .lark.cardkit import (
     CardEntity,
     CardKitDegradedError,
@@ -527,6 +528,7 @@ def _expand_merge_forward(token: str, message_id: str,
 class LarkChannel(Channel):
   """Channel implementation backed by Lark IM APIs and event streams."""
 
+  meeting_policy = meetings.MEETING_POLICY
   reply_format_hint = (
     "Use the reply card by default. When the user asks to see a code diff, "
     "put the complete diff in a top-level code fence with the opening line "
@@ -578,6 +580,26 @@ class LarkChannel(Channel):
     # future harness declares otherwise.
     self._model_sees_images: bool = True
     self._model_sees_video: bool = False
+    self._meetings = meetings.MeetingMessages(
+      lambda message_id: self._retry_on_auth_error(lark_api.get_message, message_id),
+      lambda number: self._retry_on_auth_error(lark_api.join_meeting, number),
+    )
+
+  def meeting_request(self, message: IncomingMessage, text: str, *, addressed: bool,
+                      allow_voice: bool = False,
+                      ) -> MeetingPrompt | None:
+    if message.chat_id != self.chat_id:
+      return None
+    return self._meetings.request(message, text, addressed=addressed, allow_voice=allow_voice)
+
+  meeting_voice = staticmethod(open_turn_join_tool)
+
+  def join_meeting(self, *, number: str = "", invitation: IncomingMessage | None = None
+                   ) -> str:
+    """Execute an agent-requested join through the channel's app identity."""
+    if invitation is not None and invitation.chat_id != self.chat_id:
+      raise ValueError("Meeting invitation belongs to a different chat.")
+    return self._meetings.join(number=number, invitation=invitation)
 
   @property
   def token(self) -> str:

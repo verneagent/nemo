@@ -42,6 +42,7 @@ include = ["nemo*"]
 [tool.setuptools.package-data]
 nemo = [
   "assets/*.png",
+  "lark/meeting_voice.mjs",
   "opencode_sidecar/package.json",
   "opencode_sidecar/events.mjs",
   "opencode_sidecar/list_models.mjs",
