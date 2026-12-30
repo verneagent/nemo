@@ -16,6 +16,7 @@ from lzstring import LZString
 
 from nemo import cards, codex_agent, codex_app_server
 from nemo.codex_agent import CodexCodingAgent
+from nemo.coding_agent import VoiceProgress
 from nemo.lark import livecodes
 from nemo.lark_channel import LarkChannel
 from nemo.turn import (
@@ -144,7 +145,17 @@ def _fake_server():
         item("item/completed", "userMessage", id="typed", clientId=client_id)
         notify("item/started", threadId="other-thread", turnId=turn_id,
                item={"id": "private", "type": "fileChange"})
-        item("item/started", "commandExecution", id="tool", command="python -m pytest")
+        if case == "voice_text":
+          notify("turn/plan/updated", threadId=thread_id, turnId=turn_id, plan=[
+            {"status": "completed", "step": "确认通话已经连接"},
+            {"status": "inProgress", "step": "验证挂断后还能收到答复"},
+          ])
+          item("item/started", "reasoning", id="reasoning", content=["private reasoning"])
+          item("item/started", "fileChange", id="patch", changes=[{"path": "/local/nemo/meeting_voice.mjs"}])
+          item("item/completed", "fileChange", id="patch")
+          item("item/completed", "reasoning", id="reasoning", summary=["private reasoning"])
+        item("item/started", "commandExecution", id="tool",
+             command="python -m pytest tests/test_lark_meetings.py -q")
         reply(turn={"id": turn_id})
         continue
       notify("turn/started", threadId=thread_id, turn={"id": turn_id})
@@ -193,8 +204,16 @@ def _fake_server():
         completed()
       elif case == "voice_text":
         item("item/completed", "userMessage", id="steered", clientId=client_id)
-        item("item/completed", "commandExecution", id="tool")
-        item("item/completed", "agentMessage", id="draft", phase="commentary", text="draft")
+        item("item/completed", "reasoning", id="private", summary=["private reasoning"])
+        notify("item/completed", threadId=thread_id, turnId="old-turn", item={
+          "type": "agentMessage", "phase": "commentary", "text": "stale progress",
+        })
+        item("item/completed", "agentMessage", id="hidden", phase="commentary", text="hidden text",
+             moderation={"display": {"mode": "hide"}})
+        item("item/completed", "agentMessage", id="progress", phase="commentary",
+             text="正在确认通话结束后还能收到答复。")
+        item("item/completed", "commandExecution", id="tool", exitCode=0,
+             aggregatedOutput="raw output")
         item("item/completed", "agentMessage", id="answer", text="typed and steered")
         completed()
         reply(turnId=turn_id)
@@ -247,7 +266,7 @@ class _VoiceBridge:
   def __init__(self):
     self.sdp = ""
     self.closed = False
-    self.activities = []
+    self.progress_updates = []
 
   async def offer(self):
     return "v=offer"
@@ -255,8 +274,8 @@ class _VoiceBridge:
   async def answer(self, sdp):
     self.sdp = sdp
 
-  async def set_activity(self, activity):
-    self.activities.append(activity)
+  async def set_progress(self, progress):
+    self.progress_updates.append(progress)
 
   async def wait_closed(self):
     assert self.sdp
@@ -329,9 +348,9 @@ class _OpenVoiceBridge(_VoiceBridge):
     self.hangup = asyncio.Event()
     self.listening = asyncio.Event()
 
-  async def set_activity(self, activity):
-    await super().set_activity(activity)
-    if activity == "listening":
+  async def set_progress(self, progress):
+    await super().set_progress(progress)
+    if progress.activity == "listening":
       self.listening.set()
 
   async def wait_closed(self):
@@ -367,7 +386,17 @@ def test_text_sent_in_voice_runs_on_the_same_thread_and_replies_to_its_source(
       assert await asyncio.wait_for(response, timeout=3) == VoiceTextReplyEvent("om_typed", expected)
       if not hangup_first:
         assert not call.done()
-        assert bridge.activities == ["listening", "thinking", "testing", "thinking", "completed"]
+        assert bridge.progress_updates == [
+          VoiceProgress("listening"), VoiceProgress("thinking"),
+          VoiceProgress("thinking", "验证挂断后还能收到答复"),
+          VoiceProgress("reasoning", "验证挂断后还能收到答复"),
+          VoiceProgress("editing", "meeting_voice.mjs"),
+          VoiceProgress("reasoning"), VoiceProgress("thinking"),
+          VoiceProgress("testing", "test_lark_meetings.py"),
+          VoiceProgress("testing", "正在确认通话结束后还能收到答复。"),
+          VoiceProgress("thinking", "测试通过 · test_lark_meetings.py"),
+          VoiceProgress("completed", "测试通过 · test_lark_meetings.py"),
+        ]
     finally:
       bridge.hangup.set()
       await asyncio.wait_for(call, timeout=3)
@@ -411,9 +440,9 @@ def test_voice_text_delivers_when_rpc_and_turn_events_arrive_out_of_order(tmp_pa
     await agent.start(str(tmp_path), "default", resume="fixture-thread")
 
     class TimingBridge(_OpenVoiceBridge):
-      async def set_activity(self, activity):
-        await super().set_activity(activity)
-        if case == "voice_start_racing_hangup" and activity == "thinking":
+      async def set_progress(self, progress):
+        await super().set_progress(progress)
+        if case == "voice_start_racing_hangup" and progress.activity == "thinking":
           self.hangup.set()
 
     bridge = TimingBridge()

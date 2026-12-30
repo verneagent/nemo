@@ -21,7 +21,7 @@ from .channel import Channel
 from .cards import CARD_RENDERING_HINT
 from .coding_agent import (
   CodingAgent, EffortOptions, EndpointConfig, ForkWorkspaceSpec, SteerReceipt, VoiceActivity,
-  VoiceBridge,
+  VoiceBridge, VoiceProgress,
 )
 from .codex_app_server import (
   AppServer, AppServerDisconnected, AppServerError, MIN_CODEX_VERSION,
@@ -323,6 +323,11 @@ _VOICE_TEST_COMMAND = re.compile(
   r"|\b(?:npm|pnpm|yarn|bun|go|cargo|gradle|dotnet|swift)\s+(?:run\s+)?test\b",
   re.IGNORECASE,
 )
+_VOICE_TEST_FILE = re.compile(r"(?:^|[\s/'\"])((?:test_[\w.-]+\.py|[\w.-]+\.(?:test|spec)\.[jt]sx?))\b")
+
+
+def _voice_note(text: JsonValue) -> str:
+  return _short(" ".join(text.replace("`", "").split()), 96) if isinstance(text, str) else ""
 
 
 def _voice_tool_activity(item: JsonObject) -> VoiceActivity | None:
@@ -340,6 +345,27 @@ def _voice_tool_activity(item: JsonObject) -> VoiceActivity | None:
   return _VOICE_TOOL_ACTIVITIES.get(item_type) if isinstance(item_type, str) else None
 
 
+def _voice_tool_detail(item: JsonObject, activity: VoiceActivity) -> str:
+  if activity == "testing":
+    command = item.get("command")
+    target = _VOICE_TEST_FILE.search(command) if isinstance(command, str) else None
+    return _voice_note(target[1]) if target else ""
+
+  item_type = item.get("type")
+  paths: list[JsonValue] = []
+  if item_type == "fileChange":
+    changes = item.get("changes")
+    if isinstance(changes, list):
+      paths = [json_object(change).get("path") for change in changes]
+  elif item_type == "commandExecution" and activity == "reading":
+    actions = item.get("commandActions")
+    if isinstance(actions, list):
+      paths = [json_object(action).get("path") for action in actions]
+  names = dict.fromkeys(os.path.basename(path) for path in paths if isinstance(path, str) and path)
+  visible = [name for name in names if name and not name.startswith(".")]
+  return _voice_note("、".join(visible[:2]))
+
+
 @dataclass
 class _VoiceTextTurn:
   source_message_id: str
@@ -353,8 +379,9 @@ class _VoiceSession:
   ready: bool = False
   active_turn_id: str = ""
   displayed_turn_id: str = ""
-  activity: VoiceActivity = "connecting"
-  tools: dict[str, VoiceActivity] = field(default_factory=dict)
+  progress: VoiceProgress = field(default_factory=lambda: VoiceProgress("connecting"))
+  tools: dict[str, VoiceProgress] = field(default_factory=dict)
+  reasoning_items: set[str] = field(default_factory=set)
   starts: set[str] = field(default_factory=set)
   start_calls: set[asyncio.Event] = field(default_factory=set)
   terminal_while_starting: set[str] = field(default_factory=set)
@@ -370,10 +397,11 @@ class _VoiceSession:
       if not self.active_turn_id and turn_id not in self.terminal_while_starting:
         self.active_turn_id = turn_id
 
-  async def set_activity(self, activity: VoiceActivity) -> None:
-    if activity != self.activity:
-      self.activity = activity
-      await self.bridge.set_activity(activity)
+  async def set_activity(self, activity: VoiceActivity, detail: str | None = None) -> None:
+    progress = VoiceProgress(activity, self.progress.detail if detail is None else detail)
+    if progress != self.progress:
+      self.progress = progress
+      await self.bridge.set_progress(progress)
 
   def observe(
     self, method: str, params: JsonObject, receipts: dict[str, SteerReceipt],
@@ -816,8 +844,9 @@ class CodexCodingAgent(CodingAgent):
       if method == "turn/started":
         voice.displayed_turn_id = turn_id
         voice.tools.clear()
+        voice.reasoning_items.clear()
         if voice.ready:
-          await voice.set_activity("thinking")
+          await voice.set_activity("thinking", "")
       else:
         status = turn.get("status")
         if voice.active_turn_id == turn_id:
@@ -825,6 +854,7 @@ class CodexCodingAgent(CodingAgent):
         if turn_id == voice.displayed_turn_id:
           voice.displayed_turn_id = ""
           voice.tools.clear()
+          voice.reasoning_items.clear()
           if voice.ready:
             await voice.set_activity("completed" if status == "completed" else "failed")
         typed = voice.text_turns.pop(turn_id, None)
@@ -836,7 +866,7 @@ class CodexCodingAgent(CodingAgent):
           voice.unbound_results[turn_id] = text
       return
 
-    if method not in ("item/started", "item/completed"):
+    if method not in ("item/started", "item/completed", "turn/plan/updated"):
       return
     turn_id = params.get("turnId")
     item = json_object(params.get("item"))
@@ -851,17 +881,56 @@ class CodexCodingAgent(CodingAgent):
           voice.unbound_answers[turn_id] = text
     if not voice.ready or not turn_id or turn_id != voice.displayed_turn_id:
       return
+    if method == "turn/plan/updated":
+      plan = params.get("plan")
+      if isinstance(plan, list):
+        for entry in plan:
+          step = json_object(entry)
+          if step.get("status") == "inProgress" and (detail := _voice_note(step.get("step"))):
+            await voice.set_activity(voice.progress.activity, detail)
+            break
+      return
+    if method == "item/completed" and item.get("type") == "agentMessage" and item.get("phase") == "commentary":
+      display = json_object(json_object(item.get("moderation")).get("display"))
+      if display.get("mode") not in ("hide", "block") and (detail := _voice_note(item.get("text"))):
+        await voice.set_activity(voice.progress.activity, detail)
+      return
     item_id = item.get("id")
     if not isinstance(item_id, str):
+      return
+    if item.get("type") == "reasoning":
+      if method == "item/started":
+        voice.reasoning_items.add(item_id)
+      elif item_id in voice.reasoning_items:
+        voice.reasoning_items.remove(item_id)
+      else:
+        return
+      if not voice.tools:
+        await voice.set_activity("reasoning" if voice.reasoning_items else "thinking")
       return
     if method == "item/started":
       activity = _voice_tool_activity(item)
       if activity is None:
         return
-      voice.tools[item_id] = activity
-    elif voice.tools.pop(item_id, None) is None:
+      current = VoiceProgress(activity, _voice_tool_detail(item, activity))
+      voice.tools[item_id] = current
+      await voice.set_activity(current.activity, current.detail or None)
       return
-    await voice.set_activity(next(reversed(voice.tools.values()), "thinking"))
+    finished = voice.tools.pop(item_id, None)
+    if finished is None:
+      return
+    current = next(reversed(voice.tools.values()), None)
+    if current is not None:
+      await voice.set_activity(current.activity, current.detail or None)
+    else:
+      detail = None
+      exit_code = item.get("exitCode")
+      if finished.activity == "testing" and type(exit_code) is int:
+        result = "测试通过" if exit_code == 0 else "测试命令退出码 " + str(exit_code)
+        detail = _voice_note(f"{result} · {finished.detail}" if finished.detail else result)
+      elif finished.detail and voice.progress.detail == finished.detail:
+        detail = ""
+      await voice.set_activity("reasoning" if voice.reasoning_items else "thinking", detail)
 
   async def _open_thread(self, connection: AppServer, *, replace_missing: bool = True) -> None:
     params = self._thread_params()

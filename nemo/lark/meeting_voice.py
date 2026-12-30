@@ -17,7 +17,7 @@ import tempfile
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-  from ..coding_agent import VoiceActivity
+  from ..coding_agent import VoiceProgress
 
 
 log = logging.getLogger(__name__)
@@ -59,10 +59,10 @@ class LarkVoiceBridge:
     if (await self._read()).get("status") != "connected":
       raise RuntimeError("Lark meeting voice did not connect.")
 
-  async def set_activity(self, activity: VoiceActivity) -> None:
+  async def set_progress(self, progress: VoiceProgress) -> None:
     try:
       async with asyncio.timeout(1):
-        await self._write({"activity": activity})
+        await self._write({"activity": progress.activity, "detail": progress.detail})
     except (OSError, RuntimeError, TimeoutError) as exc:
       log.debug("Could not update the Lark meeting status video: %s", exc)
 

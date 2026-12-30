@@ -103,9 +103,15 @@ def unknown_steer_message(client_id: str) -> str:
 
 
 VoiceActivity = Literal[
-  "connecting", "listening", "thinking", "reading", "searching", "editing",
+  "connecting", "listening", "thinking", "reasoning", "reading", "searching", "editing",
   "testing", "running", "using-tool", "completed", "failed",
 ]
+
+
+@dataclass(frozen=True)
+class VoiceProgress:
+  activity: VoiceActivity
+  detail: str = ""
 
 
 class VoiceBridge(Protocol):
@@ -113,7 +119,7 @@ class VoiceBridge(Protocol):
 
   async def offer(self) -> str: ...
   async def answer(self, sdp: str) -> None: ...
-  async def set_activity(self, activity: VoiceActivity) -> None: ...
+  async def set_progress(self, progress: VoiceProgress) -> None: ...
   async def wait_closed(self) -> None: ...
   async def close(self) -> None: ...
 

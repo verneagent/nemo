@@ -196,13 +196,13 @@ def test_control_browser_launch_without_virtual_output_flag(tmp_path):
   assert "--disable-audio-output" not in options["args"]
 
 
-def _exercise_status_camera(*, use_canvas):
+def _exercise_status_camera(*, use_canvas, detail="验证挂断后还能收到答复", activity="testing"):
   node = shutil.which("node")
   if node is None:
     pytest.skip("Node.js is required to exercise the meeting media bridge")
   script = r"""
     import { pathToFileURL } from 'node:url';
-    const [path, canvasEnabled] = process.argv.slice(2);
+    const [path, canvasEnabled, detail, activity] = process.argv.slice(2);
     const { installMeetingMedia } = await import(pathToFileURL(path));
     const fakeTrack = {label:'fake camera', stop() {}};
     const canvasTrack = {label:'status camera', clone() { return {...this}; }};
@@ -214,26 +214,43 @@ def _exercise_status_camera(*, use_canvas):
       addTrack(track) { this.video.push(track); },
     };
     const captions = [];
+    const captionLayout = [];
+    const pupilHeights = [];
+    let framesPerSecond;
+    let rectangles = 0;
     globalThis.window = {RTCPeerConnection: class {}};
     Object.defineProperty(globalThis, 'navigator', {value: {mediaDevices: {
       async getUserMedia() { return captured; },
     }}});
     globalThis.setInterval = () => {};
     globalThis.document = {createElement: () => ({
-      getContext: () => ({fillRect() {}, fillText(label) { captions.push(label); }}),
-      captureStream() {
+      getContext: () => ({
+        fillRect() {},
+        fillText(label, x, y) {
+          captions.push(label);
+          captionLayout.push({x, y, align:this.textAlign, font:this.font.split(' ').slice(0, 2)});
+        },
+        measureText(text) { return {width: Array.from(text).length * 27}; },
+        beginPath() {}, fill() {},
+        arc(_x, y, radius) { if (radius > 20) pupilHeights.push(y); },
+        roundRect() { rectangles += 1; },
+        createLinearGradient() { return { addColorStop() {} }; },
+      }),
+      captureStream(fps) {
         if (canvasEnabled === 'no') throw new Error('Canvas capture unavailable');
+        framesPerSecond = fps;
         return {getVideoTracks: () => [canvasTrack]};
       },
     })};
     installMeetingMedia();
     const stream = await navigator.mediaDevices.getUserMedia({video:true});
-    window.nemoMeetingAudio.setActivity('testing');
-    console.log(JSON.stringify({track:stream.getVideoTracks()[0].label, captions}));
+    window.nemoMeetingAudio.setActivity(activity, detail);
+    console.log(JSON.stringify({track:stream.getVideoTracks()[0].label, captions, captionLayout,
+      framesPerSecond, rectangles, pupilHeights}));
   """
   result = subprocess.run(
     [node, "--input-type=module", "-e", script, "camera-test",
-     str(Path(meeting_voice.__file__).with_suffix(".mjs")), "yes" if use_canvas else "no"],
+     str(Path(meeting_voice.__file__).with_suffix(".mjs")), "yes" if use_canvas else "no", detail, activity],
     text=True, capture_output=True, timeout=10, check=True,
   )
   return json.loads(result.stdout)
@@ -242,12 +259,47 @@ def _exercise_status_camera(*, use_canvas):
 def test_meeting_camera_stream_shows_status_even_when_requested_without_audio():
   result = _exercise_status_camera(use_canvas=True)
   assert result["track"] == "status camera"
+  assert result["framesPerSecond"] == 24 and result["rectangles"] >= 8
+  assert result["captions"] == ["Nemo", "正在连接", "Nemo", "正在跑测试", "验证挂断后还能收到答复"]
+  assert result["captionLayout"][-2:] == [
+    {"x": 320, "y": 56, "align": "center", "font": ["700", "19.2px"]},
+    {"x": 320, "y": 282, "align": "center", "font": ["500", "19.2px"]},
+  ]
+
+
+def test_control_camera_without_progress_detail_only_shows_the_activity():
+  result = _exercise_status_camera(use_canvas=True, detail="")
   assert result["captions"] == ["Nemo", "正在连接", "Nemo", "正在跑测试"]
+
+
+@pytest.mark.parametrize(("activity", "detail", "labels"), [
+  ("listening", "验证挂断后还能收到答复", []),
+  ("thinking", "", []),
+  ("thinking", "验证挂断后还能收到答复", ["验证挂断后还能收到答复"]),
+  ("reasoning", "", ["思考中"]),
+])
+def test_meeting_camera_shows_only_concrete_progress_while_listening_or_thinking(activity, detail, labels):
+  result = _exercise_status_camera(use_canvas=True, detail=detail, activity=activity)
+  assert result["captions"] == ["Nemo", "正在连接", "Nemo", *labels]
+
+
+def test_meeting_camera_looks_up_during_reasoning():
+  reasoning = _exercise_status_camera(use_canvas=True, activity="reasoning")
+  listening = _exercise_status_camera(use_canvas=True, activity="listening")
+  assert max(reasoning["pupilHeights"][-2:]) < min(listening["pupilHeights"][-2:]) - 12
+
+
+def test_meeting_camera_keeps_progress_within_two_lines():
+  detail = "验证挂断后还能收到答复" * 4
+  result = _exercise_status_camera(use_canvas=True, detail=detail)
+  assert result["captions"][-2:] == [detail[:20], detail[20:39] + "…"]
 
 
 def test_control_camera_without_canvas_capture_keeps_the_placeholder():
   result = _exercise_status_camera(use_canvas=False)
-  assert result == {"track": "fake camera", "captions": []}
+  assert result == {
+    "track": "fake camera", "captions": [], "captionLayout": [], "rectangles": 0, "pupilHeights": [],
+  }
 
 
 def test_voice_tool_joins_only_on_model_call_and_returns_lark_failure(monkeypatch):

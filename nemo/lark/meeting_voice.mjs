@@ -18,13 +18,17 @@ export function installMeetingMedia() {
   let microphone;
   let camera;
   let activity = 'connecting';
+  let detail = '';
   let resumeListening;
   let realtime;
   let lastMeetingAudio;
+  let codexSpeechMeter;
+  const speechSamples = new Float32Array(512);
   const captions = {
     connecting: '正在连接',
-    listening: '正在听',
-    thinking: '正在处理',
+    listening: '',
+    thinking: '',
+    reasoning: '思考中',
     reading: '正在读取文件',
     searching: '正在查资料',
     editing: '正在修改文件',
@@ -35,29 +39,120 @@ export function installMeetingMedia() {
     failed: '任务未完成',
   };
 
+  function progressLines(context, text, width) {
+    const lines = [];
+    let line = '';
+    for (const character of text) {
+      const next = line + character;
+      if (context.measureText(next).width <= width) {
+        line = next;
+        continue;
+      }
+      if (lines.length === 1) {
+        const chars = Array.from(line);
+        while (chars.length && context.measureText(chars.join('') + '…').width > width) chars.pop();
+        return [lines[0], chars.join('').trimEnd() + '…'];
+      }
+      lines.push(line.trimEnd());
+      line = character.trimStart();
+    }
+    if (line) lines.push(line);
+    return lines;
+  }
+
+  // Based on open-xiaoai-deploy's 方眼: a rounded eye and a separate pupil.
+  function drawEyes(context, now, blink, accent, pose, voiceLevel) {
+    const active = !['connecting', 'listening', 'completed', 'failed'].includes(pose);
+    const scanning = pose === 'searching';
+    const reasoning = pose === 'reasoning';
+    const speaking = pose === 'speaking';
+    const phase = now / (scanning ? 310 : 680);
+    const gazeX = (scanning ? 23 : 5) * Math.sin(phase);
+    const gazeY = (reasoning ? -20 : 0) + 3 * Math.sin(now / 840);
+    const width = scanning ? 124 : 112;
+    const height = (active ? 111 : 132) * (1 + 0.025 * Math.sin(now / 570))
+      + (speaking ? 8 + Math.min(voiceLevel * 120, 19) : 0);
+    const visibleHeight = height * (1 - 0.9 * blink);
+    const top = 144 - visibleHeight / 2;
+    const radius = Math.min(42, visibleHeight / 2);
+    const fill = context.createLinearGradient(0, top, 0, top + visibleHeight);
+    fill.addColorStop(0, '#eefaff');
+    fill.addColorStop(1, accent);
+    for (const center of [243, 397]) {
+      const left = center + gazeX * 0.23 - width / 2;
+      context.fillStyle = accent + '28';
+      context.beginPath();
+      context.roundRect(left - 7, top - 7, width + 14, visibleHeight + 14, radius + 7);
+      context.fill();
+      context.fillStyle = fill;
+      context.beginPath();
+      context.roundRect(left, top, width, visibleHeight, radius);
+      context.fill();
+      if (visibleHeight < 47) continue;
+      const px = center + gazeX;
+      const py = 144 + gazeY;
+      const pupil = Math.min(29, visibleHeight * 0.32);
+      context.fillStyle = '#0a1118';
+      context.beginPath();
+      context.arc(px, py, pupil, 0, Math.PI * 2);
+      context.fill();
+      context.fillStyle = '#eefaff';
+      context.beginPath();
+      context.arc(px - pupil * 0.34, py - pupil * 0.38, pupil * 0.24, 0, Math.PI * 2);
+      context.fill();
+    }
+  }
+
   function getCamera() {
     if (camera) return camera;
     const canvas = document.createElement('canvas');
     canvas.width = 640;
     canvas.height = 360;
     const context = canvas.getContext('2d');
-    const [track] = canvas.captureStream(5).getVideoTracks();
+    const fps = 24;
+    const progressFont = '19.2px system-ui, "PingFang SC", "Noto Sans CJK SC", sans-serif';
+    const captionCenter = canvas.width / 2;
+    const captionWidth = canvas.width - 80;
+    const [track] = canvas.captureStream(fps).getVideoTracks();
+    let blinkAt = performance.now() + 2400;
+    let lastDetail = '';
+    let lines = [];
+    let speakingUntil = 0;
     const draw = () => {
+      const now = performance.now();
+      if (now >= blinkAt + 220) blinkAt = now + 2500 + 2000 * Math.random();
+      const blink = now < blinkAt ? 0 : Math.sin(Math.PI * (now - blinkAt) / 220) ** 2;
       const accent = activity === 'failed' ? '#fda4af' :
         activity === 'listening' || activity === 'completed' ? '#5eead4' : '#93c5fd';
+      const voiceLevel = audioLevel(codexSpeechMeter);
+      if (voiceLevel >= 0.008) speakingUntil = now + 200;
+      const pose = now < speakingUntil ? 'speaking' : activity;
       context.fillStyle = '#101a2b';
       context.fillRect(0, 0, canvas.width, canvas.height);
+      drawEyes(context, now, blink, accent, pose, voiceLevel);
       context.fillStyle = accent;
-      context.fillRect(48, 92, 36, 4);
-      context.font = '600 26px system-ui, sans-serif';
-      context.fillText('Nemo', 48, 139);
-      context.fillStyle = '#f8fafc';
-      context.font = '600 55px system-ui, "PingFang SC", "Noto Sans CJK SC", sans-serif';
-      context.fillText(captions[activity], 48, 224, canvas.width - 96);
+      context.font = '600 24px system-ui, sans-serif';
+      context.textAlign = 'start';
+      context.fillText('Nemo', 40, 52);
+      context.textAlign = 'center';
+      const caption = pose === 'speaking' && activity === 'reasoning' ? '' : captions[activity];
+      if (caption) {
+        context.fillStyle = '#f8fafc';
+        context.font = `700 ${progressFont}`;
+        context.fillText(caption, captionCenter, 56, captionWidth);
+      }
+      if (detail && activity !== 'listening') {
+        context.fillStyle = '#c6d2e1';
+        context.font = `500 ${progressFont}`;
+        if (detail !== lastDetail) {
+          lastDetail = detail;
+          lines = progressLines(context, detail, captionWidth);
+        }
+        lines.forEach((line, index) => context.fillText(line, captionCenter, 282 + index * 33));
+      }
     };
     draw();
-    // Supply new frames when a camera sender or a viewer joins mid-status.
-    setInterval(draw, 200);
+    setInterval(draw, 1000 / fps);
     camera = { track, draw };
     return camera;
   }
@@ -67,6 +162,14 @@ export function installMeetingMedia() {
     microphone ??= audio.createMediaStreamDestination();
     void audio.resume().catch(() => {});
     return microphone;
+  }
+
+  function audioLevel(meter) {
+    if (!meter) return 0;
+    meter.getFloatTimeDomainData(speechSamples);
+    let energy = 0;
+    for (const sample of speechSamples) energy += sample * sample;
+    return Math.sqrt(energy / speechSamples.length);
   }
 
   const MeetingPeer = new Proxy(Peer, {
@@ -113,12 +216,13 @@ export function installMeetingMedia() {
     element.srcObject = new MediaStream([track]);
     (document.body ?? document.documentElement).append(element);
     void element.play().catch(() => {});
+    const source = audio.createMediaStreamSource(element.srcObject);
     track.addEventListener('ended', () => {
-      sources.get(track)?.disconnect();
+      source.disconnect();
       sources.delete(track);
       element.remove();
     }, { once: true });
-    return audio.createMediaStreamSource(element.srcObject);
+    return source;
   }
 
   function meetingTracks() {
@@ -129,8 +233,13 @@ export function installMeetingMedia() {
   }
 
   window.nemoMeetingAudio = {
-    setActivity(next) {
-      if (!Object.hasOwn(captions, next) || next === activity) return;
+    setActivity(next, text = '') {
+      if (!Object.hasOwn(captions, next)) return;
+      detail = typeof text === 'string' ? text : '';
+      if (next === activity) {
+        camera?.draw();
+        return;
+      }
       clearTimeout(resumeListening);
       activity = next;
       camera?.draw();
@@ -164,7 +273,16 @@ export function installMeetingMedia() {
       realtime.addTrack(input.stream.getAudioTracks()[0], input.stream);
       realtime.createDataChannel('oai-events');
       realtime.addEventListener('track', ({track}) => {
-        if (track.kind === 'audio') decodedSource(track).connect(microphone);
+        if (track.kind !== 'audio') return;
+        const source = decodedSource(track);
+        const meter = audio.createAnalyser();
+        meter.fftSize = speechSamples.length;
+        source.connect(meter);
+        source.connect(microphone);
+        codexSpeechMeter = meter;
+        track.addEventListener('ended', () => {
+          if (codexSpeechMeter === meter) codexSpeechMeter = undefined;
+        }, { once: true });
       });
       await realtime.setLocalDescription(await realtime.createOffer());
       await new Promise(resolve => {
@@ -268,9 +386,11 @@ async function run(input) {
     await page.waitForFunction(() => window.nemoMeetingAudio?.connected(), null, { timeout: 18000 });
     input.on('line', line => {
       try {
-        const { activity } = JSON.parse(line);
+        const { activity, detail } = JSON.parse(line);
         if (typeof activity === 'string') {
-          void page.evaluate(value => window.nemoMeetingAudio?.setActivity(value), activity)
+          void page.evaluate(
+            progress => window.nemoMeetingAudio?.setActivity(progress.activity, progress.detail),
+            { activity, detail })
             .catch(error => {
               if (!page.isClosed()) console.warn('Could not update Lark status:', error.message);
             });
