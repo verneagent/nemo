@@ -46,7 +46,7 @@ from .turn import (
   AnswerDeltaEvent, AnswerEvent, BackgroundTaskDoneEvent,
   BackgroundTurnDoneEvent, CompactNoticeEvent, CompactStartedEvent, DoneEvent,
   ProgressEvent, RateLimitNoticeEvent, StaleLeakNoticeEvent, TaskDoneEvent,
-  TaskStartedEvent, TurnEvent, VoiceTranscriptEvent,
+  TaskStartedEvent, TurnEvent, VoiceMediaEndedEvent, VoiceTextReplyEvent, VoiceTranscriptEvent,
 )
 from .watches import Watch, WatchManager, watch_done_prompt
 
@@ -2878,7 +2878,9 @@ async def main_loop(
   _fork_tasks: set[asyncio.Task[None]] = set()
   _pending_shell_contexts: list[str] = []
 
-  def _meeting_prompt(msg: IncomingMessage, *, addressed: bool) -> MeetingPrompt | None:
+  def _meeting_prompt(
+    msg: IncomingMessage, *, addressed: bool, explicit_only: bool = False,
+  ) -> MeetingPrompt | None:
     original = msg.display_text if msg.display_text is not None else msg.text
     text = messages.strip_mentions_preserve_newlines(
       messages.strip_parent_quote(original),
@@ -2890,6 +2892,7 @@ async def main_loop(
       msg, text, addressed=addressed,
       allow_voice=bool(operator_open_id and msg.sender_id == operator_open_id
                        and not msg.is_batch and coding_agent.supports_voice()),
+      explicit_only=explicit_only,
     )
 
   def _queue_shell_context(context: str) -> None:
@@ -4899,16 +4902,34 @@ async def main_loop(
       voice_transcript: list[VoiceTranscriptEvent] = []
       voice_started_at = 0.0
       voice_failed = False
+      voice_running = False
+      voice_transcript_published = False
+
+      async def _deliver_voice_text_reply(event: VoiceTextReplyEvent) -> None:
+        try:
+          async for msg_id, text in channel.send_voice_text_reply(
+            chat_id, event.source_message_id, event.text,
+          ):
+            _register_msg(msg_id, chat_id)
+            db.record_sent(msg_id, text=text, chat_id=chat_id)
+        except Exception as exc:
+          log.warning("Voice text reply delivery failed: %s", exc)
 
       def _capture_voice(event: TurnEvent) -> None:
         if isinstance(event, VoiceTranscriptEvent):
           voice_transcript.append(event)
+        elif isinstance(event, VoiceTextReplyEvent):
+          _await_channel(_deliver_voice_text_reply(event))
+        elif isinstance(event, VoiceMediaEndedEvent):
+          _await_channel(_publish_voice_transcript())
         else:
           _capture_done(event)
 
       async def _publish_voice_transcript() -> None:
-        if not voice_transcript:
+        nonlocal voice_transcript_published
+        if not voice_transcript or voice_transcript_published:
           return
+        voice_transcript_published = True
         try:
           message_id = await channel.send_meeting_transcript(
             reply, voice_url, voice_started_at, voice_transcript, incomplete=voice_failed)
@@ -4922,7 +4943,7 @@ async def main_loop(
             log.warning("Meeting transcript delivery notice failed: %s", notice_exc)
 
       async def _run_turn() -> tuple[float, JsonObject]:
-        nonlocal voice_started_at, voice_failed
+        nonlocal voice_started_at, voice_failed, voice_running
         if meeting_tool is None:
           return await coding_agent.run_turn(prompt_for_agent, _capture_done)
         async with meeting_tool as tool:
@@ -4933,7 +4954,11 @@ async def main_loop(
             return result
           voice_started_at = time.time()
           try:
-            return await coding_agent.run_voice(tool.bridge, _capture_voice)
+            voice_running = True
+            try:
+              return await coding_agent.run_voice(tool.bridge, _capture_voice)
+            finally:
+              voice_running = False
           except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
             voice_failed = True
             log.warning("Could not connect Codex meeting voice: %s", exc)
@@ -5203,7 +5228,7 @@ async def main_loop(
           await _ack_pending(msg)
         if not text:
           _pending_msgs.append(msg)
-        elif not _turn_saw_tool:
+        elif not _turn_saw_tool and not voice_running:
           _deferred_steers.append((msg, text))
         else:
           await _submit_followup(msg, text)
@@ -5430,7 +5455,7 @@ async def main_loop(
           # loop's filter). Recall + card.action.trigger handled above.
           addressed = not (need_mention and bot_open_id and _in_turn_filtered_out(
             msg, bot_open_id, _is_own_message))
-          if _meeting_prompt(msg, addressed=addressed) is not None:
+          if _meeting_prompt(msg, addressed=addressed, explicit_only=voice_running) is not None:
             # Keep the original invitation or explicit request intact until
             # it can start its own model turn with the meeting context.
             _pending_msgs.append(msg)
@@ -5513,7 +5538,10 @@ async def main_loop(
               continue
           steer_text = ""
           if (not autoesc and not msg.is_internal and coding_agent.supports_steering()
-              and (meeting_tool is None or msg.sender_id == reply.sender_id)):
+              and (meeting_tool is None or msg.sender_id == reply.sender_id)
+              and (not voice_running
+                   or (not msg.is_batch and msg.thread_id == reply.thread_id
+                       and msg.msg_type in ("text", "post")))):
             steer_text = messages.strip_parent_quote(
               messages.strip_mentions_preserve_newlines(msg_text, [msg], bot_open_id=bot_open_id))
           await _run_followup(_handle_followup(msg, steer_text))

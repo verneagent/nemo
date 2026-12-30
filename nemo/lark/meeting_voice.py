@@ -14,6 +14,10 @@ import shlex
 import shutil
 import sys
 import tempfile
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+  from ..coding_agent import VoiceActivity
 
 
 log = logging.getLogger(__name__)
@@ -51,11 +55,23 @@ class LarkVoiceBridge:
     return offer
 
   async def answer(self, sdp: str) -> None:
-    assert self._process is not None and self._process.stdin is not None
-    self._process.stdin.write(json.dumps({"sdp": sdp}).encode() + b"\n")
-    await self._process.stdin.drain()
+    await self._write({"sdp": sdp})
     if (await self._read()).get("status") != "connected":
       raise RuntimeError("Lark meeting voice did not connect.")
+
+  async def set_activity(self, activity: VoiceActivity) -> None:
+    try:
+      async with asyncio.timeout(1):
+        await self._write({"activity": activity})
+    except (OSError, RuntimeError, TimeoutError) as exc:
+      log.debug("Could not update the Lark meeting status video: %s", exc)
+
+  async def _write(self, frame: dict[str, str]) -> None:
+    process = self._process
+    if process is None or process.stdin is None or process.stdin.is_closing():
+      raise RuntimeError("Lark meeting voice process is closed.")
+    process.stdin.write(json.dumps(frame).encode() + b"\n")
+    await process.stdin.drain()
 
   async def wait_closed(self) -> None:
     if (await self._read()).get("status") != "closed":

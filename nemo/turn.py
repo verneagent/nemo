@@ -111,6 +111,18 @@ class VoiceTranscriptEvent:
   text: str
 
 
+@dataclass(frozen=True)
+class VoiceTextReplyEvent:
+  """A text turn submitted and completed while the voice call was open."""
+  source_message_id: str
+  text: str
+
+
+@dataclass(frozen=True)
+class VoiceMediaEndedEvent:
+  """The voice transcript is finalized while a typed turn keeps running."""
+
+
 @dataclass
 class TaskStartedEvent:
   task_id: str
@@ -261,7 +273,7 @@ class BackgroundTurnDoneEvent:
 
 
 TurnEvent = (
-  ProgressEvent | AnswerEvent | VoiceTranscriptEvent |
+  ProgressEvent | AnswerEvent | VoiceTranscriptEvent | VoiceTextReplyEvent | VoiceMediaEndedEvent |
   TaskStartedEvent | TaskDoneEvent | DoneEvent | ErrorEvent |
   RateLimitNoticeEvent | CompactStartedEvent | CompactNoticeEvent |
   StaleLeakNoticeEvent | BackgroundTaskDoneEvent | BackgroundTurnDoneEvent

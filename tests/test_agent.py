@@ -12,7 +12,7 @@ from unittest import mock
 import pytest
 
 import nemo.agent
-from nemo.coding_agent import CodingAgent
+from nemo.coding_agent import CodingAgent, SteerReceipt
 from nemo.agent import (
   _IDLE_PROMPT_PREFIX,
   _RECALL_PROMPT_PREFIX,
@@ -48,7 +48,8 @@ from nemo.turn import (
   AnswerDeltaEvent, AnswerEvent, BackgroundTaskDoneEvent,
   BackgroundTurnDoneEvent,
   CompactNoticeEvent, CompactStartedEvent, DoneEvent,
-  ProgressEvent, RateLimitNoticeEvent, TaskDoneEvent, TaskStartedEvent, VoiceTranscriptEvent,
+  ProgressEvent, RateLimitNoticeEvent, TaskDoneEvent, TaskStartedEvent, VoiceTextReplyEvent,
+  VoiceTranscriptEvent,
 )
 
 
@@ -115,6 +116,7 @@ class _FakeChannel:
   meeting_request = Channel.meeting_request
   meeting_voice = Channel.meeting_voice
   send_meeting_transcript = Channel.send_meeting_transcript
+  send_voice_text_reply = Channel.send_voice_text_reply
 
   def __init__(self, _chat_id):
     self.token = "tok"
@@ -907,6 +909,136 @@ def test_natural_invitation_only_connects_voice_when_the_operator_model_selects_
     assert published == segments
     assert channel.send_meeting_transcript.await_args.kwargs == {"incomplete": disconnects}
   assert all(segment.text not in prompt for segment in segments for prompt in prompts)
+
+
+def _voice_followup_after_meeting_link(
+    tmp_path, *, restore_recent_match, followup_text="请跑一下测试",
+    fail_second_part=False, buffer_reply=False,
+):
+  from contextlib import asynccontextmanager
+  from nemo.lark.meetings import MeetingMessages
+
+  link = "https://vc-sg.larksuite.com/j/870636296"
+  invite = _command_message("加入会议", "om_invite")
+  followup = _command_message(followup_text, "om_typed")
+  exit_message = _command_message("/exit", "om_exit")
+  router = MeetingMessages(mock.Mock(), mock.Mock())
+  assert router.request(_command_message(link, "om_share"), link, addressed=True) is None
+  started, hangup = asyncio.Event(), asyncio.Event()
+  tool = mock.Mock(instruction="Available voice tool", bridge=None)
+
+  class VoiceChannel(_QueuedChannel):
+    async def receive(self, timeout=300):
+      if self._messages and self._messages[0] == followup:
+        await started.wait()
+      if self._messages and self._messages[0] == exit_message and timeout < 300:
+        hangup.set()
+        await asyncio.Future()
+      return await super().receive(timeout)
+
+    def push_back(self, message):
+      self._messages.insert(0, message)
+
+    def meeting_request(self, message, text, **options):
+      if restore_recent_match:
+        options["explicit_only"] = False
+      return router.request(message, text, **options)
+
+    @asynccontextmanager
+    async def meeting_voice(self, url):
+      assert url == link
+      tool.bridge = None
+      yield tool
+
+  class VoiceAgent(_FakeAgent):
+    def __init__(self):
+      super().__init__()
+      self.prompts = []
+
+    def supports_voice(self):
+      return True
+
+    def supports_steering(self):
+      return True
+
+    async def run_turn(self, prompt, on_event):
+      self.prompts.append(prompt)
+      if invite.text in prompt:
+        tool.bridge = mock.Mock()
+      return 0.0, {}
+
+    async def run_voice(self, bridge, on_event):
+      self.voice_callback = on_event
+      started.set()
+      await asyncio.wait_for(hangup.wait(), timeout=3)
+      return 0.0, {}
+
+    async def submit_steer(self, text, message_id):
+      assert text == followup.text and message_id == followup.message_id
+      await asyncio.to_thread(self.voice_callback, VoiceTextReplyEvent(message_id, "测试通过"))
+      return SteerReceipt(message_id, disposition="consumed")
+
+  channel = VoiceChannel("oc_test", [invite, followup, exit_message])
+
+  async def send_reply(chat_id, source_message_id, text):
+    yield "om_live_reply_first", text
+    if fail_second_part:
+      raise RuntimeError("second reply failed")
+    yield "om_live_reply_second", "后续详情"
+
+  async def send_all_before_recording(*args):
+    sent = [part async for part in send_reply(*args)]
+    for part in sent:
+      yield part
+
+  channel.send_voice_text_reply = mock.Mock(
+    side_effect=send_all_before_recording if buffer_reply else send_reply)
+  agent = VoiceAgent()
+  with mock.patch("nemo.agent._register_msg") as register, \
+       mock.patch.object(_FakeDB, "record_sent", autospec=True) as record:
+    result, _ = _run_loop(channel, agent, tmp_path)
+  assert result == 0
+  registered = [call.args[0] for call in register.call_args_list
+                if call.args[0].startswith("om_live_reply_")]
+  recorded = [(call.args[1], call.kwargs) for call in record.call_args_list
+              if call.args[1].startswith("om_live_reply_")]
+  return channel.send_voice_text_reply, agent.prompts, registered, recorded
+
+
+@pytest.mark.parametrize("followup_text", [
+  "请跑一下测试",
+  "这个链接还有效吗 https://vc-sg.larksuite.com/j/870636296",
+  "加入会议 https://vc-sg.larksuite.com/j/870636296 需要密码吗？",
+])
+def test_plain_text_reaches_voice_immediately_after_a_recent_meeting_link(tmp_path, followup_text):
+  reply, prompts, registered, recorded = _voice_followup_after_meeting_link(
+    tmp_path, restore_recent_match=False, followup_text=followup_text)
+  reply.assert_called_once_with("oc_test", "om_typed", "测试通过")
+  assert all(followup_text not in prompt for prompt in prompts)
+  assert registered == ["om_live_reply_first", "om_live_reply_second"]
+  assert recorded == [
+    ("om_live_reply_first", {"text": "测试通过", "chat_id": "oc_test"}),
+    ("om_live_reply_second", {"text": "后续详情", "chat_id": "oc_test"}),
+  ]
+
+
+def test_control_matching_arbitrary_text_to_recent_meeting_links_queues_it(tmp_path):
+  reply, prompts, _, _ = _voice_followup_after_meeting_link(tmp_path, restore_recent_match=True)
+  reply.assert_not_called()
+  assert any("请跑一下测试" in prompt for prompt in prompts)
+
+
+def test_voice_text_reply_keeps_id_and_text_of_first_part_when_second_send_fails(tmp_path):
+  _, _, registered, recorded = _voice_followup_after_meeting_link(
+    tmp_path, restore_recent_match=False, fail_second_part=True)
+  assert registered == ["om_live_reply_first"]
+  assert recorded == [("om_live_reply_first", {"text": "测试通过", "chat_id": "oc_test"})]
+
+
+def test_control_buffered_reply_delivery_loses_the_first_part_on_second_send_failure(tmp_path):
+  _, _, registered, recorded = _voice_followup_after_meeting_link(
+    tmp_path, restore_recent_match=False, fail_second_part=True, buffer_reply=True)
+  assert registered == recorded == []
 
 
 @pytest.mark.parametrize("command", ["/restart", "/exit", "/dissolve"])

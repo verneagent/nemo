@@ -1458,6 +1458,24 @@ def _entity_channel(*, chat_mode: str = "group") -> LarkChannel:
   return ch
 
 
+def test_oversized_voice_text_reply_is_split_under_its_source_message():
+  ch = _entity_channel()
+  text = "甲" * 3500 + "\n\n" + "乙" * 3500
+
+  async def send():
+    return [part async for part in ch.send_voice_text_reply(ch.chat_id, "om_typed", text)]
+
+  with mock.patch("nemo.lark_channel.lark_auth.get_token", return_value=TOKEN), \
+       mock.patch.object(lark_api, "reply_card") as card, \
+       mock.patch.object(lark_api, "reply_message", side_effect=["om_first", "om_second"]) as reply:
+    assert asyncio.run(send()) == [("om_first", "甲" * 3500), ("om_second", "乙" * 3500)]
+  card.assert_not_called()
+  assert reply.call_args_list == [
+    mock.call(TOKEN, "om_typed", "甲" * 3500, True),
+    mock.call(TOKEN, "om_typed", "乙" * 3500, True),
+  ]
+
+
 def test_short_meeting_transcript_is_literal_and_folded_in_its_original_topic():
   ch = _entity_channel(chat_mode="topic")
   ch._reply_anchor = "om_later_topic"

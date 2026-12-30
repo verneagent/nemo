@@ -10,6 +10,7 @@ import re
 import tempfile
 import time
 import urllib.error
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Callable
@@ -24,6 +25,7 @@ from .cards import (
   STATUS_ELEMENT_ID,
   TIMELINE_ELEMENT_ID,
   build_meeting_transcript_card,
+  build_markdown_card,
   build_stale_card,
   build_visualization_card,
   card_with_media_as_text,
@@ -56,7 +58,7 @@ _TRANSCRIPT_REPLY_CHARS = 5000
 _TRANSCRIPT_REPLY_INTERVAL = 0.25
 
 
-def _transcript_replies(transcript: str) -> list[str]:
+def _voice_reply_parts(transcript: str) -> list[str]:
   """Keep utterances together unless one exceeds the reply size."""
   replies: list[str] = []
   start = 0
@@ -612,13 +614,40 @@ class LarkChannel(Channel):
     )
 
   def meeting_request(self, message: IncomingMessage, text: str, *, addressed: bool,
-                      allow_voice: bool = False,
+                      allow_voice: bool = False, explicit_only: bool = False,
                       ) -> MeetingPrompt | None:
     if message.chat_id != self.chat_id:
       return None
-    return self._meetings.request(message, text, addressed=addressed, allow_voice=allow_voice)
+    return self._meetings.request(
+      message, text, addressed=addressed, allow_voice=allow_voice,
+      explicit_only=explicit_only)
 
   meeting_voice = staticmethod(open_turn_join_tool)
+
+  async def send_voice_text_reply(
+    self, chat_id: str, source_message_id: str, text: str,
+  ) -> AsyncIterator[tuple[str, str]]:
+    if chat_id != self.chat_id:
+      raise ValueError("Voice reply belongs to a different chat.")
+    if not source_message_id:
+      yield await self.send_text(chat_id, text), text
+      return
+    threaded = self._chat_mode == "topic"
+    parts = _voice_reply_parts(text)
+    if len(parts) == 1:
+      try:
+        yield self._retry_on_auth_error(
+          lark_api.reply_card, source_message_id, build_markdown_card(text), threaded), text
+        return
+      except Exception as exc:
+        log.warning("Could not send the voice reply card, delivering as text: %s", exc)
+    else:
+      threaded = self.supports_threads()
+    first, *remaining = parts
+    yield self._retry_on_auth_error(lark_api.reply_message, source_message_id, first, threaded), first
+    for part in remaining:
+      await asyncio.sleep(_TRANSCRIPT_REPLY_INTERVAL)
+      yield self._retry_on_auth_error(lark_api.reply_message, source_message_id, part, threaded), part
 
   async def send_meeting_transcript(
     self, source: IncomingMessage, url: str, started_at: float,
@@ -641,7 +670,7 @@ class LarkChannel(Channel):
       raise ValueError("No source message for the meeting transcript topic.")
     inline = len(transcript) <= _INLINE_TRANSCRIPT_CHARS
     if inline or self.supports_threads():
-      parts = [] if inline else _transcript_replies(transcript)
+      parts = [] if inline else _voice_reply_parts(transcript)
       card = build_meeting_transcript_card(
         details, transcript if inline else "", incomplete=incomplete, reply_count=len(parts))
       try:
@@ -656,7 +685,7 @@ class LarkChannel(Channel):
         return message_id
 
     status = "\n语音连接中断，以下是已完成的转写。" if incomplete else ""
-    first, *remaining = _transcript_replies(f"语音对话记录\n{details}{status}\n\n{transcript}")
+    first, *remaining = _voice_reply_parts(f"语音对话记录\n{details}{status}\n\n{transcript}")
     message_id = (await self.send_text_in_thread(anchor, first) if anchor else
                   self._retry_on_auth_error(lark_api.send_text, source.chat_id, first))
     for part in remaining:

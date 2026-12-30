@@ -10,7 +10,7 @@ on this interface, not on Lark specifics.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from typing import Protocol, TYPE_CHECKING
@@ -189,7 +189,7 @@ class Channel(ABC):
     ...
 
   def meeting_request(self, message: IncomingMessage, text: str, *, addressed: bool,
-                      allow_voice: bool = False,
+                      allow_voice: bool = False, explicit_only: bool = False,
                       ) -> MeetingPrompt | None:
     """Prepare meeting context for an agent turn when the message asks to join."""
     return None
@@ -204,6 +204,12 @@ class Channel(ABC):
   ) -> str:
     """Publish completed utterances in the conversation that initiated the call."""
     return ""
+
+  async def send_voice_text_reply(
+    self, chat_id: str, source_message_id: str, text: str,
+  ) -> AsyncIterator[tuple[str, str]]:
+    """Deliver a text reply and yield each sent message and its text."""
+    yield await self.send_text(chat_id, text), text
 
   async def set_codex_upgrade_badge(self, badge: str) -> None:
     """Refresh the runtime upgrade indicator, if the channel has one."""

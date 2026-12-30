@@ -18,17 +18,21 @@ from nemo import cards, codex_agent, codex_app_server
 from nemo.codex_agent import CodexCodingAgent
 from nemo.lark import livecodes
 from nemo.lark_channel import LarkChannel
-from nemo.turn import AnswerEvent, DoneEvent, ErrorEvent, ProgressEvent, VoiceTranscriptEvent
+from nemo.turn import (
+  AnswerEvent, DoneEvent, ErrorEvent, ProgressEvent, VoiceTextReplyEvent, VoiceTranscriptEvent,
+)
 
 
 def _fake_server():
   import json
   from pathlib import Path
   import sys
+  import time
 
   case = Path("scenario").read_text()
   thread_id = "fixture-thread"
   turn_id = "fixture-turn"
+  pending_voice_start = None
 
   def send(frame):
     print(json.dumps(frame), flush=True)
@@ -103,6 +107,15 @@ def _fake_server():
         notify("thread/realtime/transcript/done", threadId=thread_id,
                role="user", text="hello")
       notify("thread/realtime/closed", threadId=thread_id)
+      if case == "voice_text_after_hangup":
+        item("item/completed", "agentMessage", id="answer", text="finished after hangup")
+        completed()
+      elif case == "voice_start_racing_hangup":
+        assert pending_voice_start is not None
+        time.sleep(0.05)
+        send({"id": pending_voice_start, "result": {"turn": {"id": turn_id}}})
+        item("item/completed", "agentMessage", id="answer", text="started before hangup")
+        completed()
     elif method == "turn/start":
       if case == "startup_eof":
         return
@@ -115,6 +128,25 @@ def _fake_server():
           marker.touch()
           refuse("failed to connect to websocket")
           continue
+      if case in {"voice_text", "voice_text_after_hangup", "voice_steer_unsupported",
+                  "voice_start_racing_hangup", "voice_early_text_failure"}:
+        client_id = params["clientUserMessageId"]
+        assert params["threadId"] == thread_id
+        notify("turn/started", threadId=thread_id, turn={"id": turn_id})
+        if case == "voice_start_racing_hangup":
+          pending_voice_start = request_id
+          continue
+        if case == "voice_early_text_failure":
+          completed("failed")
+          time.sleep(0.10)
+          reply(turn={"id": turn_id})
+          continue
+        item("item/completed", "userMessage", id="typed", clientId=client_id)
+        notify("item/started", threadId="other-thread", turnId=turn_id,
+               item={"id": "private", "type": "fileChange"})
+        item("item/started", "commandExecution", id="tool", command="python -m pytest")
+        reply(turn={"id": turn_id})
+        continue
       notify("turn/started", threadId=thread_id, turn={"id": turn_id})
       notify("item/completed", threadId="other-thread", turnId=turn_id,
              item={"type": "agentMessage", "text": "foreign answer"})
@@ -155,9 +187,20 @@ def _fake_server():
     elif method == "turn/steer":
       assert params["threadId"] == thread_id and params["expectedTurnId"] == turn_id
       client_id = params["clientUserMessageId"]
-      if case == "unknown":
+      if case == "voice_steer_unsupported":
+        refuse("unknown method", -32601)
+        item("item/completed", "agentMessage", id="answer", text="original text reply")
+        completed()
+      elif case == "voice_text":
+        item("item/completed", "userMessage", id="steered", clientId=client_id)
+        item("item/completed", "commandExecution", id="tool")
+        item("item/completed", "agentMessage", id="draft", phase="commentary", text="draft")
+        item("item/completed", "agentMessage", id="answer", text="typed and steered")
+        completed()
+        reply(turnId=turn_id)
+      elif case == "unknown":
         return
-      if case == "drop":
+      elif case == "drop":
         reply(turnId=turn_id)
         completed()
       elif case == "refuse":
@@ -204,12 +247,16 @@ class _VoiceBridge:
   def __init__(self):
     self.sdp = ""
     self.closed = False
+    self.activities = []
 
   async def offer(self):
     return "v=offer"
 
   async def answer(self, sdp):
     self.sdp = sdp
+
+  async def set_activity(self, activity):
+    self.activities.append(activity)
 
   async def wait_closed(self):
     assert self.sdp
@@ -274,6 +321,147 @@ def test_voice_forwards_final_speech_from_the_current_thread_through_hangup(tmp_
     VoiceTranscriptEvent("assistant", "Hi."),
     VoiceTranscriptEvent("user", "hello"),
   ]
+
+
+class _OpenVoiceBridge(_VoiceBridge):
+  def __init__(self):
+    super().__init__()
+    self.hangup = asyncio.Event()
+    self.listening = asyncio.Event()
+
+  async def set_activity(self, activity):
+    await super().set_activity(activity)
+    if activity == "listening":
+      self.listening.set()
+
+  async def wait_closed(self):
+    await self.hangup.wait()
+
+
+@pytest.mark.parametrize("hangup_first", [False, True])
+def test_text_sent_in_voice_runs_on_the_same_thread_and_replies_to_its_source(
+    tmp_path, app_server, hangup_first,
+):
+  async def run():
+    agent = app_server("voice_text_after_hangup" if hangup_first else "voice_text")
+    await agent.start(str(tmp_path), "default", resume="fixture-thread")
+    bridge = _OpenVoiceBridge()
+    loop = asyncio.get_running_loop()
+    response = loop.create_future()
+
+    def on_event(event):
+      if isinstance(event, VoiceTextReplyEvent):
+        loop.call_soon_threadsafe(response.set_result, event)
+
+    call = asyncio.create_task(agent.run_voice(bridge, on_event))
+    try:
+      await asyncio.wait_for(bridge.listening.wait(), timeout=3)
+      receipt = await agent.submit_steer("run tests", "om_typed")
+      assert receipt is not None and receipt.disposition == "consumed"
+      if hangup_first:
+        bridge.hangup.set()
+      else:
+        receipt = await agent.submit_steer("also check failures", "om_follow_up")
+        assert receipt is not None and receipt.disposition == "consumed"
+      expected = "finished after hangup" if hangup_first else "typed and steered"
+      assert await asyncio.wait_for(response, timeout=3) == VoiceTextReplyEvent("om_typed", expected)
+      if not hangup_first:
+        assert not call.done()
+        assert bridge.activities == ["listening", "thinking", "testing", "thinking", "completed"]
+    finally:
+      bridge.hangup.set()
+      await asyncio.wait_for(call, timeout=3)
+
+    calls = _requests(tmp_path)
+    starts = [call["params"] for call in calls if call["method"] == "turn/start"]
+    assert len(starts) == 1
+    assert starts[0]["threadId"] == "fixture-thread"
+    assert starts[0]["clientUserMessageId"] == "om_typed"
+    assert not any(call["method"] == "thread/start" for call in calls)
+
+  asyncio.run(run())
+
+
+def test_control_voice_text_without_voice_turn_routing_waits_until_hangup(tmp_path, app_server, monkeypatch):
+  async def run():
+    agent = app_server("voice_text")
+    await agent.start(str(tmp_path), "default", resume="fixture-thread")
+    monkeypatch.setattr(agent, "_start_voice_text_turn", mock.AsyncMock(return_value=None))
+    bridge = _OpenVoiceBridge()
+    call = asyncio.create_task(agent.run_voice(bridge, lambda _: None))
+    try:
+      await asyncio.wait_for(bridge.listening.wait(), timeout=3)
+      assert await agent.submit_steer("run tests", "om_typed") is None
+    finally:
+      bridge.hangup.set()
+      await asyncio.wait_for(call, timeout=3)
+    assert not any(call["method"] == "turn/start" for call in _requests(tmp_path))
+
+  asyncio.run(run())
+
+
+@pytest.mark.parametrize(("case", "expected"), [
+  ("voice_start_racing_hangup", "started before hangup"),
+  ("voice_early_text_failure", "这条文字请求未能完成。"),
+  ("voice_steer_unsupported", "original text reply"),
+])
+def test_voice_text_delivers_when_rpc_and_turn_events_arrive_out_of_order(tmp_path, app_server, case, expected):
+  async def run():
+    agent = app_server(case)
+    await agent.start(str(tmp_path), "default", resume="fixture-thread")
+
+    class TimingBridge(_OpenVoiceBridge):
+      async def set_activity(self, activity):
+        await super().set_activity(activity)
+        if case == "voice_start_racing_hangup" and activity == "thinking":
+          self.hangup.set()
+
+    bridge = TimingBridge()
+    loop = asyncio.get_running_loop()
+    response = loop.create_future()
+
+    def on_event(event):
+      if isinstance(event, VoiceTextReplyEvent):
+        loop.call_soon_threadsafe(response.set_result, event)
+
+    call = asyncio.create_task(agent.run_voice(bridge, on_event))
+    try:
+      await asyncio.wait_for(bridge.listening.wait(), timeout=3)
+      receipt = await agent.submit_steer("run tests", "om_typed")
+      assert receipt is not None and receipt.disposition == "consumed"
+      if case == "voice_steer_unsupported":
+        rejected = await agent.submit_steer("second message", "om_second")
+        assert rejected is not None and rejected.disposition == "unconsumed"
+      assert await asyncio.wait_for(response, timeout=3) == VoiceTextReplyEvent("om_typed", expected)
+      if case != "voice_start_racing_hangup":
+        assert not call.done()
+    finally:
+      bridge.hangup.set()
+      await asyncio.wait_for(call, timeout=3)
+
+  asyncio.run(run())
+
+
+def _active_turn_after_ack_with_completed_notification_queued(*, forget_terminal=False):
+  voice = codex_agent._VoiceSession(_VoiceBridge(), lambda _: None)
+  voice.starts.add("om_typed")
+  voice.start_calls.add(asyncio.Event())
+  params = {"turn": {"id": "already-finished"}}
+  voice.observe("turn/started", params, {})
+  voice.observe("turn/completed", params, {})
+  if forget_terminal:
+    voice.terminal_while_starting.clear()
+  voice.bind_text_turn("already-finished", "om_typed")
+  assert "already-finished" in voice.text_turns
+  return voice.active_turn_id
+
+
+def test_voice_start_ack_does_not_restore_a_terminal_turn_as_active():
+  assert _active_turn_after_ack_with_completed_notification_queued() == ""
+
+
+def test_control_voice_start_ack_would_restore_the_turn_without_reader_terminal_tracking():
+  assert _active_turn_after_ack_with_completed_notification_queued(forget_terminal=True) == "already-finished"
 
 
 def test_control_voice_drops_transcript_without_the_app_server_notification(

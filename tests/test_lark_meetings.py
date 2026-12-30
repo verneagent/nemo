@@ -87,12 +87,14 @@ def test_control_without_voice_tool_support_natural_followup_does_not_select_a_v
   assert _tool_args(result.text)[-2:] == ["join-number", NUMBER]
 
 
-def test_operator_can_explicitly_choose_the_app_bot_after_browser_failure():
+@pytest.mark.parametrize("explicit_only", [True, False])
+def test_operator_can_explicitly_choose_the_app_bot_after_browser_failure(explicit_only):
   router = meetings.MeetingMessages(Mock(return_value=_card()), Mock())
   native = router.request(EVENT, EVENT.text, addressed=False, allow_voice=True)
   assert asyncio.run(native()).voice_url
   text = "请通过飞书应用机器人加入这场会议"
-  request = router.request(_text("app"), text, addressed=True, allow_voice=True)
+  request = router.request(
+    _text("app"), text, addressed=True, allow_voice=True, explicit_only=explicit_only)
   result = asyncio.run(request())
   assert result.voice_url == ""
   assert _tool_args(result.text)[-2:] == ["join-number", NUMBER]
@@ -192,6 +194,60 @@ def test_meeting_browser_launches_with_virtual_audio_output(tmp_path):
 def test_control_browser_launch_without_virtual_output_flag(tmp_path):
   options = _capture_browser_audio_options(tmp_path, omit_virtual_output=True)
   assert "--disable-audio-output" not in options["args"]
+
+
+def _exercise_status_camera(*, use_canvas):
+  node = shutil.which("node")
+  if node is None:
+    pytest.skip("Node.js is required to exercise the meeting media bridge")
+  script = r"""
+    import { pathToFileURL } from 'node:url';
+    const [path, canvasEnabled] = process.argv.slice(2);
+    const { installMeetingMedia } = await import(pathToFileURL(path));
+    const fakeTrack = {label:'fake camera', stop() {}};
+    const canvasTrack = {label:'status camera', clone() { return {...this}; }};
+    const captured = {
+      video: [fakeTrack],
+      getAudioTracks() { return []; },
+      getVideoTracks() { return this.video; },
+      removeTrack(track) { this.video = this.video.filter(t => t !== track); },
+      addTrack(track) { this.video.push(track); },
+    };
+    const captions = [];
+    globalThis.window = {RTCPeerConnection: class {}};
+    Object.defineProperty(globalThis, 'navigator', {value: {mediaDevices: {
+      async getUserMedia() { return captured; },
+    }}});
+    globalThis.setInterval = () => {};
+    globalThis.document = {createElement: () => ({
+      getContext: () => ({fillRect() {}, fillText(label) { captions.push(label); }}),
+      captureStream() {
+        if (canvasEnabled === 'no') throw new Error('Canvas capture unavailable');
+        return {getVideoTracks: () => [canvasTrack]};
+      },
+    })};
+    installMeetingMedia();
+    const stream = await navigator.mediaDevices.getUserMedia({video:true});
+    window.nemoMeetingAudio.setActivity('testing');
+    console.log(JSON.stringify({track:stream.getVideoTracks()[0].label, captions}));
+  """
+  result = subprocess.run(
+    [node, "--input-type=module", "-e", script, "camera-test",
+     str(Path(meeting_voice.__file__).with_suffix(".mjs")), "yes" if use_canvas else "no"],
+    text=True, capture_output=True, timeout=10, check=True,
+  )
+  return json.loads(result.stdout)
+
+
+def test_meeting_camera_stream_shows_status_even_when_requested_without_audio():
+  result = _exercise_status_camera(use_canvas=True)
+  assert result["track"] == "status camera"
+  assert result["captions"] == ["Nemo", "正在连接", "Nemo", "正在跑测试"]
+
+
+def test_control_camera_without_canvas_capture_keeps_the_placeholder():
+  result = _exercise_status_camera(use_canvas=False)
+  assert result == {"track": "fake camera", "captions": []}
 
 
 def test_voice_tool_joins_only_on_model_call_and_returns_lark_failure(monkeypatch):

@@ -8,6 +8,7 @@ import glob
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from pathlib import Path
@@ -19,7 +20,8 @@ from typing import BinaryIO, Callable
 from .channel import Channel
 from .cards import CARD_RENDERING_HINT
 from .coding_agent import (
-  CodingAgent, EffortOptions, EndpointConfig, ForkWorkspaceSpec, SteerReceipt, VoiceBridge,
+  CodingAgent, EffortOptions, EndpointConfig, ForkWorkspaceSpec, SteerReceipt, VoiceActivity,
+  VoiceBridge,
 )
 from .codex_app_server import (
   AppServer, AppServerDisconnected, AppServerError, MIN_CODEX_VERSION,
@@ -28,7 +30,7 @@ from .codex_app_server import (
 from .db import Database
 from .turn import (
   AnswerDeltaEvent, AnswerEvent, DoneEvent, ErrorEvent, ProgressEvent, TurnEvent, canonical_usage,
-  VoiceTranscriptEvent,
+  VoiceMediaEndedEvent, VoiceTextReplyEvent, VoiceTranscriptEvent,
 )
 from .types import JsonObject, JsonValue
 
@@ -309,10 +311,109 @@ class _CodexTurnFailure(RuntimeError):
     self.retryable = retryable
 
 
+_VOICE_TOOL_ACTIVITIES: dict[str, VoiceActivity] = {
+  "fileChange": "editing",
+  "webSearch": "searching",
+  "imageView": "reading",
+  "mcpToolCall": "using-tool",
+  "dynamicToolCall": "using-tool",
+}
+_VOICE_TEST_COMMAND = re.compile(
+  r"\b(?:pytest|unittest|vitest|jest|rspec)\b"
+  r"|\b(?:npm|pnpm|yarn|bun|go|cargo|gradle|dotnet|swift)\s+(?:run\s+)?test\b",
+  re.IGNORECASE,
+)
+
+
+def _voice_tool_activity(item: JsonObject) -> VoiceActivity | None:
+  item_type = item.get("type")
+  if item_type == "commandExecution":
+    command = item.get("command")
+    if isinstance(command, str) and _VOICE_TEST_COMMAND.search(command):
+      return "testing"
+    actions = item.get("commandActions")
+    types = {str(action.get("type", "")) for action in actions if isinstance(action, dict)} \
+      if isinstance(actions, list) else set()
+    if types and types <= {"read", "listFiles", "search"}:
+      return "searching" if "search" in types else "reading"
+    return "running"
+  return _VOICE_TOOL_ACTIVITIES.get(item_type) if isinstance(item_type, str) else None
+
+
+@dataclass
+class _VoiceTextTurn:
+  source_message_id: str
+  answer: str = ""
+
+
+@dataclass
+class _VoiceSession:
+  bridge: VoiceBridge
+  on_event: Callable[[TurnEvent], None]
+  ready: bool = False
+  active_turn_id: str = ""
+  displayed_turn_id: str = ""
+  activity: VoiceActivity = "connecting"
+  tools: dict[str, VoiceActivity] = field(default_factory=dict)
+  starts: set[str] = field(default_factory=set)
+  start_calls: set[asyncio.Event] = field(default_factory=set)
+  terminal_while_starting: set[str] = field(default_factory=set)
+  unbound_answers: dict[str, str] = field(default_factory=dict)
+  unbound_results: dict[str, str] = field(default_factory=dict)
+  steers: dict[str, str] = field(default_factory=dict)
+  text_turns: dict[str, _VoiceTextTurn] = field(default_factory=dict)
+
+  def bind_text_turn(self, turn_id: str, client_id: str) -> None:
+    if client_id in self.starts and turn_id not in self.unbound_results:
+      self.starts.remove(client_id)
+      self.text_turns[turn_id] = _VoiceTextTurn(client_id, self.unbound_answers.pop(turn_id, ""))
+      if not self.active_turn_id and turn_id not in self.terminal_while_starting:
+        self.active_turn_id = turn_id
+
+  async def set_activity(self, activity: VoiceActivity) -> None:
+    if activity != self.activity:
+      self.activity = activity
+      await self.bridge.set_activity(activity)
+
+  def observe(
+    self, method: str, params: JsonObject, receipts: dict[str, SteerReceipt],
+  ) -> None:
+    if method in ("thread/realtime/closed", "thread/realtime/error"):
+      self.ready = False
+    elif method in ("turn/started", "turn/completed"):
+      turn_id = json_object(params.get("turn")).get("id")
+      if not isinstance(turn_id, str) or not turn_id:
+        return
+      if method == "turn/started":
+        self.active_turn_id = turn_id
+      else:
+        if self.start_calls:
+          self.terminal_while_starting.add(turn_id)
+        if self.active_turn_id == turn_id:
+          self.active_turn_id = ""
+        for client_id, target in list(self.steers.items()):
+          if target == turn_id:
+            self.steers.pop(client_id)
+            receipt = receipts.get(client_id)
+            if receipt is not None and receipt.disposition == "pending":
+              receipt.disposition = "unconsumed"
+    elif method == "item/completed":
+      item = json_object(params.get("item"))
+      client_id = item.get("clientId")
+      if item.get("type") == "userMessage" and isinstance(client_id, str):
+        receipt = receipts.get(client_id)
+        if receipt is not None:
+          receipt.accepted = True
+          receipt.disposition = "consumed"
+          turn_id = params.get("turnId")
+          if isinstance(turn_id, str) and turn_id:
+            self.bind_text_turn(turn_id, client_id)
+
+
 @dataclass
 class _AppTurn:
   connection: AppServer | None = None
-  voice_bridge: VoiceBridge | None = None
+  voice: _VoiceSession | None = None
   thread_id: str = ""
   turn_id: str = ""
   starting: bool = False
@@ -322,7 +423,12 @@ class _AppTurn:
   receipts: dict[str, SteerReceipt] = field(default_factory=dict)
 
   def observe(self, method: str, params: JsonObject) -> None:
-    if not self.starting or not self.thread_id or params.get("threadId") != self.thread_id:
+    if not self.thread_id or params.get("threadId") != self.thread_id:
+      return
+    if self.voice is not None:
+      self.voice.observe(method, params, self.receipts)
+      return
+    if not self.starting:
       return
     if method == "turn/started" and not self.turn_id:
       turn_id = json_object(params.get("turn")).get("id")
@@ -575,7 +681,8 @@ class CodexCodingAgent(CodingAgent):
       raise RuntimeError("Codex meeting voice requires the main conversation.")
     if self._active is not None:
       raise RuntimeError("Codex already has a running turn")
-    active = _AppTurn(voice_bridge=bridge)
+    voice = _VoiceSession(bridge, on_event)
+    active = _AppTurn(voice=voice)
     self._active = active
     try:
       connection = await self._connect_app_server(active)
@@ -588,6 +695,8 @@ class CodexCodingAgent(CodingAgent):
         raise
       log.debug("Codex voice ended during interruption", exc_info=True)
     finally:
+      voice.ready = False
+      active.settle_receipts()
       try:
         await bridge.close()
       finally:
@@ -596,6 +705,9 @@ class CodexCodingAgent(CodingAgent):
             await active.connection.close()
         finally:
           self._active = None
+      for turn in voice.text_turns.values():
+        await self._emit_event(on_event, VoiceTextReplyEvent(
+          turn.source_message_id, "这条文字请求在通话结束前未能完成。"))
     await self._emit_event(on_event, AnswerEvent("Meeting voice session ended."))
     await self._emit_event(on_event, DoneEvent(cost=0.0, usage={}, session_id=self._session_id))
     return 0.0, {}
@@ -645,6 +757,11 @@ class CodexCodingAgent(CodingAgent):
     self, connection: AppServer, active: _AppTurn, bridge: VoiceBridge,
     on_event: Callable[[TurnEvent], None],
   ) -> None:
+    voice = active.voice
+    assert voice is not None
+    await voice.set_activity("listening")
+    voice.ready = not active.interrupted.is_set()
+
     async def drain_realtime() -> None:
       while True:
         method, params = await self._voice_notification(connection, active.thread_id, on_event)
@@ -652,26 +769,99 @@ class CodexCodingAgent(CodingAgent):
           raise RuntimeError(str(params.get("message") or "Codex voice disconnected."))
         if method == "thread/realtime/closed":
           return
+        await self._voice_turn_event(voice, method, params, on_event)
 
     media = asyncio.create_task(bridge.wait_closed())
     realtime = asyncio.create_task(drain_realtime())
     try:
       done, _ = await asyncio.wait({media, realtime}, return_when=asyncio.FIRST_COMPLETED)
+      voice.ready = False
       if realtime in done:
         realtime.result()
-        if media in done:
-          media.result()
-        return
-      # Drain finalized speech even if the Lark media leg failed. Report a
-      # media error after the final Codex notifications have been consumed.
-      if not active.interrupted.is_set():
-        await connection.request("thread/realtime/stop", {"threadId": active.thread_id})
-      await asyncio.wait_for(realtime, timeout=5)
-      media.result()
+      else:
+        # Drain finalized speech even if the Lark media leg failed.
+        if not active.interrupted.is_set():
+          await connection.request("thread/realtime/stop", {"threadId": active.thread_id})
+        await asyncio.wait_for(realtime, timeout=5)
+      media_error = media.exception() if media in done else None
+      if (voice.start_calls or voice.text_turns) and not active.interrupted.is_set():
+        await bridge.close()
+        if media_error is None:
+          await self._emit_event(on_event, VoiceMediaEndedEvent())
+        # JSON-RPC receives remain independent of this notification consumer.
+        # An in-flight start has a timeout and can still bind a turn on success.
+        await asyncio.gather(*(settled.wait() for settled in voice.start_calls))
+        # A regular text turn can outlive the media connection. Keep using this
+        # App Server until its reply arrives, without accepting new voice input.
+        while voice.text_turns and not active.interrupted.is_set():
+          method, params = await self._voice_notification(connection, active.thread_id, on_event)
+          await self._voice_turn_event(voice, method, params, on_event)
+      if media_error is not None:
+        media.result()
     finally:
+      voice.ready = False
       for task in (media, realtime):
         task.cancel()
       await asyncio.gather(media, realtime, return_exceptions=True)
+
+  async def _voice_turn_event(
+    self, voice: _VoiceSession, method: str, params: JsonObject,
+    on_event: Callable[[TurnEvent], None],
+  ) -> None:
+    if method in ("turn/started", "turn/completed"):
+      turn = json_object(params.get("turn"))
+      turn_id = turn.get("id")
+      if not isinstance(turn_id, str) or not turn_id:
+        return
+      if method == "turn/started":
+        voice.displayed_turn_id = turn_id
+        voice.tools.clear()
+        if voice.ready:
+          await voice.set_activity("thinking")
+      else:
+        status = turn.get("status")
+        if voice.active_turn_id == turn_id:
+          voice.active_turn_id = ""
+        if turn_id == voice.displayed_turn_id:
+          voice.displayed_turn_id = ""
+          voice.tools.clear()
+          if voice.ready:
+            await voice.set_activity("completed" if status == "completed" else "failed")
+        typed = voice.text_turns.pop(turn_id, None)
+        answer = typed.answer if typed is not None else voice.unbound_answers.pop(turn_id, "")
+        text = (answer or "这条文字请求已处理。") if status == "completed" else "这条文字请求未能完成。"
+        if typed is not None:
+          await self._emit_event(on_event, VoiceTextReplyEvent(typed.source_message_id, text))
+        elif voice.start_calls:
+          voice.unbound_results[turn_id] = text
+      return
+
+    if method not in ("item/started", "item/completed"):
+      return
+    turn_id = params.get("turnId")
+    item = json_object(params.get("item"))
+    if method == "item/completed" and isinstance(turn_id, str):
+      typed = voice.text_turns.get(turn_id)
+      text = item.get("text")
+      if (item.get("type") == "agentMessage" and item.get("phase") != "commentary"
+          and isinstance(text, str) and text.strip()):
+        if typed is not None:
+          typed.answer = text
+        elif voice.start_calls:
+          voice.unbound_answers[turn_id] = text
+    if not voice.ready or not turn_id or turn_id != voice.displayed_turn_id:
+      return
+    item_id = item.get("id")
+    if not isinstance(item_id, str):
+      return
+    if method == "item/started":
+      activity = _voice_tool_activity(item)
+      if activity is None:
+        return
+      voice.tools[item_id] = activity
+    elif voice.tools.pop(item_id, None) is None:
+      return
+    await voice.set_activity(next(reversed(voice.tools.values()), "thinking"))
 
   async def _open_thread(self, connection: AppServer, *, replace_missing: bool = True) -> None:
     params = self._thread_params()
@@ -792,14 +982,83 @@ class CodexCodingAgent(CodingAgent):
     if active is None or not self.supports_steering() or active.interrupted.is_set():
       return None
     connection = active.connection
-    if not active.turn_id or active.terminal.is_set() or connection is None or not connection.connected:
+    if connection is None or not connection.connected:
       return None
     client_id = message_id or str(uuid.uuid4())
+    voice = active.voice
+    if voice is not None:
+      turn_id = voice.active_turn_id
+      if not voice.ready and turn_id not in voice.text_turns:
+        return None
+      if not turn_id:
+        return await self._start_voice_text_turn(active, voice, connection, text, client_id)
+      voice.steers[client_id] = turn_id
+      receipt = await self._submit_turn_steer(active, connection, turn_id, text, client_id)
+      if receipt is None or client_id not in active.receipts:
+        voice.steers.pop(client_id, None)
+        # A rejected steer can race a clean completion. Start a new text turn
+        # only when the App Server has already reported that it is idle.
+        if receipt is None and voice.ready and not voice.active_turn_id:
+          return await self._start_voice_text_turn(active, voice, connection, text, client_id)
+      return receipt
+    if not active.turn_id or active.terminal.is_set():
+      return None
+    return await self._submit_turn_steer(active, connection, active.turn_id, text, client_id)
+
+  async def _start_voice_text_turn(
+    self, active: _AppTurn, voice: _VoiceSession, connection: AppServer, text: str, client_id: str,
+  ) -> SteerReceipt | None:
+    params = self._turn_params(text)
+    params["threadId"] = active.thread_id
+    params["clientUserMessageId"] = client_id
+    receipt = SteerReceipt(client_id, accepted=False)
+    active.receipts[client_id] = receipt
+    voice.starts.add(client_id)
+    settled = asyncio.Event()
+    voice.start_calls.add(settled)
+    completed_reply = None
+    try:
+      # Realtime appendText only appends context. As in the terminal,
+      # an ordinary turn on this same thread answers a typed request.
+      result = await connection.request("turn/start", params, timeout=5)
+    except AppServerError as exc:
+      log.info("Codex rejected text submitted during voice: %s", exc)
+      if exc.code in (-32600, -32601, -32602) and receipt.disposition != "consumed":
+        active.receipts.pop(client_id, None)
+        voice.starts.discard(client_id)
+        return None
+    except (OSError, AppServerDisconnected, TimeoutError) as exc:
+      log.warning("No receipt for text submitted during voice (%s): %s", client_id, exc)
+    else:
+      turn_id = json_object(result.get("turn")).get("id")
+      if isinstance(turn_id, str) and turn_id:
+        if client_id in voice.starts:
+          completed_reply = voice.unbound_results.pop(turn_id, None)
+          if completed_reply is not None:
+            voice.starts.remove(client_id)
+          else:
+            voice.bind_text_turn(turn_id, client_id)
+        receipt.accepted = True
+        receipt.disposition = "consumed"
+    finally:
+      voice.start_calls.remove(settled)
+      settled.set()
+      if not voice.start_calls:
+        voice.terminal_while_starting.clear()
+        voice.unbound_answers.clear()
+        voice.unbound_results.clear()
+    if completed_reply is not None:
+      await self._emit_event(voice.on_event, VoiceTextReplyEvent(client_id, completed_reply))
+    return receipt
+
+  async def _submit_turn_steer(
+    self, active: _AppTurn, connection: AppServer, turn_id: str, text: str, client_id: str,
+  ) -> SteerReceipt | None:
     receipt = SteerReceipt(client_id, accepted=False)
     active.receipts[client_id] = receipt
     try:
       result = await connection.request("turn/steer", {
-        "threadId": active.thread_id, "expectedTurnId": active.turn_id,
+        "threadId": active.thread_id, "expectedTurnId": turn_id,
         "clientUserMessageId": client_id, "input": [{"type": "text", "text": text}],
       }, timeout=5)
     except AppServerError as exc:
@@ -814,7 +1073,7 @@ class CodexCodingAgent(CodingAgent):
     except (AppServerDisconnected, TimeoutError) as exc:
       log.warning("Codex steer receipt %s is missing: %s", client_id, exc)
     else:
-      receipt.accepted |= result.get("turnId") == active.turn_id
+      receipt.accepted |= result.get("turnId") == turn_id
     return receipt
 
   async def interrupt(self) -> None:
@@ -823,15 +1082,25 @@ class CodexCodingAgent(CodingAgent):
       return
     active.interrupted.set()
     connection = active.connection
-    if active.voice_bridge is not None:
+    voice = active.voice
+    if voice is not None:
+      voice.ready = False
       if connection is not None and connection.connected and active.thread_id:
+        turn_id = voice.active_turn_id
+        if turn_id in voice.text_turns:
+          try:
+            await connection.request("turn/interrupt", {
+              "threadId": active.thread_id, "turnId": turn_id,
+            }, timeout=3)
+          except (AppServerError, AppServerDisconnected, TimeoutError) as exc:
+            log.debug("Codex voice text stop did not settle: %s", exc)
         try:
           await connection.request("thread/realtime/stop", {
             "threadId": active.thread_id,
           }, timeout=3)
         except (AppServerError, AppServerDisconnected, TimeoutError) as exc:
           log.debug("Codex voice stop did not settle: %s", exc)
-      await active.voice_bridge.close()
+      await voice.bridge.close()
       # The voice runner closes the App Server after draining its transcript.
       return
     if connection is None or active.terminal.is_set():

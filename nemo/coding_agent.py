@@ -102,11 +102,18 @@ def unknown_steer_message(client_id: str) -> str:
   )
 
 
+VoiceActivity = Literal[
+  "connecting", "listening", "thinking", "reading", "searching", "editing",
+  "testing", "running", "using-tool", "completed", "failed",
+]
+
+
 class VoiceBridge(Protocol):
   """A channel-owned WebRTC peer for the agent's realtime session."""
 
   async def offer(self) -> str: ...
   async def answer(self, sdp: str) -> None: ...
+  async def set_activity(self, activity: VoiceActivity) -> None: ...
   async def wait_closed(self) -> None: ...
   async def close(self) -> None: ...
 

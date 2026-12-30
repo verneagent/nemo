@@ -85,6 +85,21 @@ def _candidates(text: str) -> dict[str, str]:
   return numbers
 
 
+def _live_join_requested(text: str, match: re.Match[str] | None) -> bool:
+  if _APP_BOT_REQUEST.search(text):
+    return True
+  if match is None:
+    return False
+  target = match["target"].strip()
+  if not target.endswith(("?", "？", "吗", "么")):
+    return True
+  # A question marker attached to the meeting ID or link can still be
+  # an invitation. Prose after the target is a question for the active call.
+  target = target.rstrip("?？").strip()
+  return bool(_number(target) or _LABELLED_NUMBER.fullmatch(target)
+              or (_URL.fullmatch(target) and _candidates(target)))
+
+
 def parse_card(card: JsonObject, message: IncomingMessage) -> tuple[str, bool]:
   """Read only the actual card returned by Lark, in the triggering chat."""
   if (card.get("msg_type") != "video_chat" or card.get("chat_id") != message.chat_id
@@ -122,7 +137,7 @@ class MeetingMessages:
     self._handled: OrderedDict[str, None] = OrderedDict()
 
   def request(self, message: IncomingMessage, text: str, *, addressed: bool,
-              allow_voice: bool = False,
+              allow_voice: bool = False, explicit_only: bool = False,
               ) -> MeetingPrompt | None:
     if message.is_internal or not message.sender_id or not message.message_id:
       return None
@@ -134,7 +149,7 @@ class MeetingMessages:
     match = _JOIN.fullmatch(text)
     direct = _candidates(text)
     self._remember_targets(message, direct)
-    if not addressed:
+    if not addressed or (explicit_only and not _live_join_requested(text, match)):
       return None
     if match and match["target"]:
       candidates = _candidates(match["target"])

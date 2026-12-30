@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url';
 const send = value => console.log(JSON.stringify(value));
 const larkMeeting = /^https:\/\/vc(?:-[a-z0-9]+)?\.(?:larksuite\.com|feishu\.cn)\//i;
 
-function installAudioBridge() {
+export function installMeetingMedia() {
   if (!navigator.mediaDevices?.getUserMedia || !window.RTCPeerConnection) return;
   const Peer = window.RTCPeerConnection;
   const hardwareMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
@@ -16,8 +16,51 @@ function installAudioBridge() {
   const sources = new Map();
   let audio;
   let microphone;
+  let camera;
+  let activity = 'connecting';
+  let resumeListening;
   let realtime;
   let lastMeetingAudio;
+  const captions = {
+    connecting: '正在连接',
+    listening: '正在听',
+    thinking: '正在处理',
+    reading: '正在读取文件',
+    searching: '正在查资料',
+    editing: '正在修改文件',
+    testing: '正在跑测试',
+    running: '正在执行命令',
+    'using-tool': '正在使用工具',
+    completed: '已完成',
+    failed: '任务未完成',
+  };
+
+  function getCamera() {
+    if (camera) return camera;
+    const canvas = document.createElement('canvas');
+    canvas.width = 640;
+    canvas.height = 360;
+    const context = canvas.getContext('2d');
+    const [track] = canvas.captureStream(5).getVideoTracks();
+    const draw = () => {
+      const accent = activity === 'failed' ? '#fda4af' :
+        activity === 'listening' || activity === 'completed' ? '#5eead4' : '#93c5fd';
+      context.fillStyle = '#101a2b';
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.fillStyle = accent;
+      context.fillRect(48, 92, 36, 4);
+      context.font = '600 26px system-ui, sans-serif';
+      context.fillText('Nemo', 48, 139);
+      context.fillStyle = '#f8fafc';
+      context.font = '600 55px system-ui, "PingFang SC", "Noto Sans CJK SC", sans-serif';
+      context.fillText(captions[activity], 48, 224, canvas.width - 96);
+    };
+    draw();
+    // Supply new frames when a camera sender or a viewer joins mid-status.
+    setInterval(draw, 200);
+    camera = { track, draw };
+    return camera;
+  }
 
   function getMicrophone() {
     audio ??= new AudioContext();
@@ -37,13 +80,28 @@ function installAudioBridge() {
   if (window.webkitRTCPeerConnection === Peer) window.webkitRTCPeerConnection = MeetingPeer;
   navigator.mediaDevices.getUserMedia = async options => {
     const captured = await hardwareMedia(options);
-    const tracks = captured.getAudioTracks();
-    if (!tracks.length) return captured;
-    for (const track of tracks) {
-      captured.removeTrack(track);
-      track.stop();
+    const audioTracks = captured.getAudioTracks();
+    if (audioTracks.length) {
+      const replacement = getMicrophone().stream.getAudioTracks()[0].clone();
+      for (const track of audioTracks) {
+        captured.removeTrack(track);
+        track.stop();
+      }
+      captured.addTrack(replacement);
     }
-    captured.addTrack(getMicrophone().stream.getAudioTracks()[0].clone());
+    const videoTracks = captured.getVideoTracks();
+    if (videoTracks.length) {
+      try {
+        const replacement = getCamera().track.clone();
+        for (const track of videoTracks) {
+          captured.removeTrack(track);
+          track.stop();
+        }
+        captured.addTrack(replacement);
+      } catch (error) {
+        console.warn('Could not replace the Lark camera track:', error.message);
+      }
+    }
     return captured;
   };
 
@@ -71,6 +129,18 @@ function installAudioBridge() {
   }
 
   window.nemoMeetingAudio = {
+    setActivity(next) {
+      if (!Object.hasOwn(captions, next) || next === activity) return;
+      clearTimeout(resumeListening);
+      activity = next;
+      camera?.draw();
+      if (next === 'completed' || next === 'failed') {
+        resumeListening = setTimeout(() => {
+          activity = 'listening';
+          camera?.draw();
+        }, 3000);
+      }
+    },
     hasAudio: () => meetingTracks().length > 0,
     async offer() {
       getMicrophone();
@@ -171,13 +241,20 @@ async function run(input) {
   input.once('close', () => { void browser.close(); });
   try {
     const context = await browser.newContext({ locale: 'zh-CN' });
-    await context.addInitScript(installAudioBridge);
+    await context.addInitScript(installMeetingMedia);
     const page = await context.newPage();
     await joinGuestPage(page, url);
     await page.waitForFunction(() => window.nemoMeetingAudio?.hasAudio(), null, { timeout: 45000 });
     if (!larkMeeting.test(page.url())) throw new Error('Lark redirected outside the meeting site.');
     const unmute = page.getByRole('button', { name: /^(取消静音|打开麦克风|开启麦克风|Unmute|Turn on microphone)/i });
     if (await unmute.count() === 1) await unmute.click({ timeout: 3000 });
+    const cameraOn = page.getByRole('button', {
+      name: /^(打开摄像头|开启摄像头|Turn on camera|Start video)/i,
+    }).filter({ visible: true });
+    if (await cameraOn.count() === 1) {
+      await cameraOn.click({ timeout: 3000 }).catch(error =>
+        console.warn('Could not turn on the Lark status camera:', error.message));
+    }
     const offer = await page.evaluate(() => window.nemoMeetingAudio.offer());
     const answer = new Promise(resolve => {
       input.once('line', resolve);
@@ -189,6 +266,19 @@ async function run(input) {
     const { sdp } = JSON.parse(line);
     await page.evaluate(sdp => window.nemoMeetingAudio.answer(sdp), sdp);
     await page.waitForFunction(() => window.nemoMeetingAudio?.connected(), null, { timeout: 18000 });
+    input.on('line', line => {
+      try {
+        const { activity } = JSON.parse(line);
+        if (typeof activity === 'string') {
+          void page.evaluate(value => window.nemoMeetingAudio?.setActivity(value), activity)
+            .catch(error => {
+              if (!page.isClosed()) console.warn('Could not update Lark status:', error.message);
+            });
+        }
+      } catch (error) {
+        console.warn('Could not read Lark status:', error.message);
+      }
+    });
     send({ status: 'connected' });
     await page.waitForFunction(() => window.nemoMeetingAudio?.ended(), null,
       { timeout: 0, polling: 500 });
