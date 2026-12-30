@@ -14,6 +14,7 @@ keeps this and the other agnostic modules SDK-free.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 from .types import JsonObject
 
@@ -101,6 +102,13 @@ class AnswerEvent:
   text: str
   task_id: str | None = None
   pending_tasks: int = 0
+
+
+@dataclass(frozen=True)
+class VoiceTranscriptEvent:
+  """One completed utterance from the current voice conversation."""
+  role: Literal["user", "assistant"]
+  text: str
 
 
 @dataclass
@@ -253,7 +261,7 @@ class BackgroundTurnDoneEvent:
 
 
 TurnEvent = (
-  ProgressEvent | AnswerEvent |
+  ProgressEvent | AnswerEvent | VoiceTranscriptEvent |
   TaskStartedEvent | TaskDoneEvent | DoneEvent | ErrorEvent |
   RateLimitNoticeEvent | CompactStartedEvent | CompactNoticeEvent |
   StaleLeakNoticeEvent | BackgroundTaskDoneEvent | BackgroundTurnDoneEvent

@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import Protocol, TYPE_CHECKING
 
 from .types import JsonObject
+from .turn import VoiceTranscriptEvent
 
 if TYPE_CHECKING:
   from .coding_agent import VoiceBridge
@@ -196,6 +197,13 @@ class Channel(ABC):
   def meeting_voice(self, url: str) -> AbstractAsyncContextManager[MeetingVoiceTool] | None:
     """Provide the current turn with a tool for its resolved meeting."""
     return None
+
+  async def send_meeting_transcript(
+    self, source: IncomingMessage, url: str, started_at: float,
+    segments: list[VoiceTranscriptEvent], *, incomplete: bool,
+  ) -> str:
+    """Publish completed utterances in the conversation that initiated the call."""
+    return ""
 
   async def set_codex_upgrade_badge(self, badge: str) -> None:
     """Refresh the runtime upgrade indicator, if the channel has one."""

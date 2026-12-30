@@ -48,7 +48,7 @@ from nemo.turn import (
   AnswerDeltaEvent, AnswerEvent, BackgroundTaskDoneEvent,
   BackgroundTurnDoneEvent,
   CompactNoticeEvent, CompactStartedEvent, DoneEvent,
-  ProgressEvent, RateLimitNoticeEvent, TaskDoneEvent, TaskStartedEvent,
+  ProgressEvent, RateLimitNoticeEvent, TaskDoneEvent, TaskStartedEvent, VoiceTranscriptEvent,
 )
 
 
@@ -114,6 +114,7 @@ class _FakeChannel:
   deliver_reply_artifacts = Channel.deliver_reply_artifacts
   meeting_request = Channel.meeting_request
   meeting_voice = Channel.meeting_voice
+  send_meeting_transcript = Channel.send_meeting_transcript
 
   def __init__(self, _chat_id):
     self.token = "tok"
@@ -836,11 +837,12 @@ def test_meeting_requests_queued_during_a_turn_keep_their_own_messages():
   assert separate == [native, explicit]
 
 
-@pytest.mark.parametrize("sender, selects_voice, expected_calls", [
-  ("ou_user", True, 1), ("ou_user", False, 0), ("ou_guest", True, 0),
+@pytest.mark.parametrize("sender, selects_voice, disconnects, expected_calls", [
+  ("ou_user", True, False, 1), ("ou_user", True, True, 1),
+  ("ou_user", False, False, 0), ("ou_guest", True, False, 0),
 ])
 def test_natural_invitation_only_connects_voice_when_the_operator_model_selects_it(
-    tmp_path, sender, selects_voice, expected_calls,
+    tmp_path, sender, selects_voice, disconnects, expected_calls,
 ):
   from contextlib import asynccontextmanager
   from nemo.lark.meetings import MeetingMessages
@@ -853,6 +855,9 @@ def test_natural_invitation_only_connects_voice_when_the_operator_model_selects_
   bridge = mock.Mock()
   tool = mock.Mock(instruction="Only the model can select this meeting tool", bridge=None)
   prompts = []
+  segments = [VoiceTranscriptEvent("user", "试一下转写"),
+              VoiceTranscriptEvent("assistant", "听见了")]
+  channel.send_meeting_transcript = mock.AsyncMock(return_value="om_transcript")
 
   @asynccontextmanager
   async def meeting_voice(url):
@@ -865,6 +870,13 @@ def test_natural_invitation_only_connects_voice_when_the_operator_model_selects_
       tool.bridge = bridge
     return 0.0, {}
 
+  async def receive_voice(bridge, on_event):
+    for segment in segments:
+      on_event(segment)
+    if disconnects:
+      raise RuntimeError("media disconnected")
+    return 0.0, {}
+
   channel.meeting_voice = meeting_voice
   runner = _FakeAgent()
   with mock.patch("nemo.agent.load_credentials", return_value={
@@ -875,7 +887,7 @@ def test_natural_invitation_only_connects_voice_when_the_operator_model_selects_
        mock.patch("nemo.agent.build_coding_agent", return_value=runner), \
        mock.patch.object(runner, "run_turn", side_effect=run_turn), \
        mock.patch.object(runner, "supports_voice", return_value=True), \
-       mock.patch.object(runner, "run_voice", new_callable=mock.AsyncMock) as run_voice, \
+       mock.patch.object(runner, "run_voice", side_effect=receive_voice) as run_voice, \
        mock.patch("nemo.agent._send_response", new_callable=mock.AsyncMock), \
        mock.patch("nemo.group_config.load_config", return_value={"need_mention": False}), \
        mock.patch("nemo.guests.get_member_roles", return_value={"ou_guest": "coowner"}), \
@@ -884,11 +896,17 @@ def test_natural_invitation_only_connects_voice_when_the_operator_model_selects_
     assert asyncio.run(main_loop("oc_test", str(tmp_path), "claude-opus-4-6")) == 0
 
   assert run_voice.await_count == expected_calls
+  assert channel.send_meeting_transcript.await_count == expected_calls
   assert tool.instruction not in prompts[0]
   assert any(msg.text in prompt for prompt in prompts)
   assert any(tool.instruction in prompt for prompt in prompts) == (sender == "ou_user")
   if expected_calls:
     assert run_voice.await_args.args[0] is bridge
+    source, url, started_at, published = channel.send_meeting_transcript.await_args.args
+    assert source == msg and url == link and started_at > 0
+    assert published == segments
+    assert channel.send_meeting_transcript.await_args.kwargs == {"incomplete": disconnects}
+  assert all(segment.text not in prompt for segment in segments for prompt in prompts)
 
 
 @pytest.mark.parametrize("command", ["/restart", "/exit", "/dissolve"])

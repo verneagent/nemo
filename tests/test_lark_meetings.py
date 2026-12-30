@@ -1,7 +1,11 @@
 import asyncio
 from dataclasses import replace
 import json
+import os
+from pathlib import Path
 import shlex
+import shutil
+import subprocess
 from unittest.mock import Mock
 
 import pytest
@@ -60,6 +64,7 @@ def test_voice_tool_uses_the_shared_target_and_preserves_the_natural_invitation(
   result = asyncio.run(request())
   assert result.voice_url == LINK
   assert invitation in result.text
+  assert "nemo.lark.meetings" not in result.text
   assert router.request(_text("elsewhere", thread_id="two"), invitation,
                         addressed=True, allow_voice=True) is None
   assert router.request(_text("unaddressed", thread_id="one"), invitation,
@@ -77,7 +82,116 @@ def test_control_without_voice_tool_support_natural_followup_does_not_select_a_v
   router.request(_text("share"), LINK, addressed=True, allow_voice=True)
   request = router.request(_text("invite"), "进来一起聊两句吧",
                            addressed=True, allow_voice=True)
-  assert asyncio.run(request()).voice_url == ""
+  result = asyncio.run(request())
+  assert result.voice_url == ""
+  assert _tool_args(result.text)[-2:] == ["join-number", NUMBER]
+
+
+def test_operator_can_explicitly_choose_the_app_bot_after_browser_failure():
+  router = meetings.MeetingMessages(Mock(return_value=_card()), Mock())
+  native = router.request(EVENT, EVENT.text, addressed=False, allow_voice=True)
+  assert asyncio.run(native()).voice_url
+  text = "请通过飞书应用机器人加入这场会议"
+  request = router.request(_text("app"), text, addressed=True, allow_voice=True)
+  result = asyncio.run(request())
+  assert result.voice_url == ""
+  assert _tool_args(result.text)[-2:] == ["join-number", NUMBER]
+
+
+def _exercise_browser_guest_form(*, desktop_launcher=False):
+  node = shutil.which("node")
+  if node is None:
+    pytest.skip("Node.js is required to exercise the guest browser bridge")
+  script = """
+    import assert from 'node:assert/strict';
+    import { pathToFileURL } from 'node:url';
+    const [path, invitation, mode] = process.argv.slice(2);
+    const { joinGuestPage } = await import(pathToFileURL(path));
+    let url, name, number, submitted;
+    const locator = methods => ({
+      or() { return this; }, filter() { return this; }, first() { return this; }, ...methods,
+    });
+    const guestName = locator({async fill(text) {
+      if (!url.pathname.startsWith('/w/')) throw new Error('Desktop launcher has no guest name field');
+      name = text;
+    }});
+    const meetingId = {async count() { return 1; }, async inputValue() { return ''; },
+                       async fill(text) { number = text; }, filter() { return this; }};
+    const joinButton = locator({async click() { submitted = true; }});
+    const page = {
+      async goto(target) {
+        url = new URL(target);
+        if (mode === 'desktop') url.pathname = new URL(invitation).pathname;
+      },
+      url() { return url.href; },
+      getByPlaceholder(pattern) { return pattern.test('ID') ? meetingId : guestName; },
+      getByRole(role) { return role === 'textbox' ? guestName : joinButton; },
+      getByText() { return joinButton; },
+    };
+    await joinGuestPage(page, invitation);
+    assert.equal(url.searchParams.get('guest'), '1');
+    assert.equal(name, 'Nemo');
+    assert.equal(number, new URL(invitation).pathname.split('/').at(-1));
+    assert.ok(submitted);
+  """
+  return subprocess.run(
+    [node, "--input-type=module", "-e", script, "guest-form-test",
+     str(Path(meeting_voice.__file__).with_suffix(".mjs")), f"{LINK}?guest=1",
+     "desktop" if desktop_launcher else "browser"],
+    text=True, capture_output=True, timeout=10,
+  )
+
+
+def test_browser_voice_opens_the_guest_web_route_directly():
+  result = _exercise_browser_guest_form()
+  assert result.returncode == 0, result.stderr
+
+
+def test_control_browsing_to_the_desktop_launcher_does_not_reach_the_guest_form():
+  result = _exercise_browser_guest_form(desktop_launcher=True)
+  assert result.returncode != 0
+  assert "Desktop launcher has no guest name field" in result.stderr
+
+
+def _capture_browser_audio_options(tmp_path, *, omit_virtual_output=False):
+  node = shutil.which("node")
+  if node is None:
+    pytest.skip("Node.js is required to exercise the browser launcher")
+  playwright = tmp_path / "node_modules" / "playwright"
+  playwright.mkdir(parents=True)
+  browser_script = tmp_path / "meeting_voice.mjs"
+  shutil.copyfile(Path(meeting_voice.__file__).with_suffix(".mjs"), browser_script)
+  entrypoint = tmp_path / "launch-meeting-voice.mjs"
+  entrypoint.symlink_to(browser_script)
+  (playwright / "index.js").write_text("""
+    exports.chromium = {launch: async options => {
+      if (process.env.NEMO_TEST_OMIT_VIRTUAL_OUTPUT === '1') {
+        options.args = options.args.filter(arg => arg !== '--disable-audio-output');
+      }
+      console.log(JSON.stringify(options));
+      throw new Error('Test stopped before opening the browser');
+    }};
+  """)
+  result = subprocess.run(
+    [node, str(entrypoint), LINK],
+    env={**os.environ, "NEMO_TEST_OMIT_VIRTUAL_OUTPUT": "1" if omit_virtual_output else "0"},
+    capture_output=True, text=True, timeout=10,
+  )
+  options, stop = (json.loads(line) for line in result.stdout.splitlines())
+  assert stop["error"] == "Test stopped before opening the browser"
+  return options
+
+
+def test_meeting_browser_launches_with_virtual_audio_output(tmp_path):
+  options = _capture_browser_audio_options(tmp_path)
+  assert "--use-fake-device-for-media-stream" in options["args"]
+  assert "--disable-audio-output" in options["args"]
+  assert "--mute-audio" not in options.get("ignoreDefaultArgs", [])
+
+
+def test_control_browser_launch_without_virtual_output_flag(tmp_path):
+  options = _capture_browser_audio_options(tmp_path, omit_virtual_output=True)
+  assert "--disable-audio-output" not in options["args"]
 
 
 def test_voice_tool_joins_only_on_model_call_and_returns_lark_failure(monkeypatch):
@@ -230,7 +344,9 @@ def test_verified_direct_card_offers_main_voice_without_an_at_mention():
   load = Mock(side_effect=[_card(), _card(ended="1798609000000")])
   router = meetings.MeetingMessages(load, join)
   request = router.request(EVENT, EVENT.text, addressed=False, allow_voice=True)
-  assert asyncio.run(request()).voice_url == f"https://vc.larksuite.com/j/{NUMBER}"
+  active = asyncio.run(request())
+  assert active.voice_url == f"https://vc.larksuite.com/j/{NUMBER}"
+  assert "join-card" not in active.text
   join.assert_not_called()
 
   fresh_router = meetings.MeetingMessages(load, join)

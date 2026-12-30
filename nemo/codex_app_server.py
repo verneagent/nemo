@@ -25,7 +25,7 @@ _TURN_NOTIFICATIONS = frozenset({
   "turn/started", "turn/completed", "item/started", "item/completed",
   "item/agentMessage/delta", "thread/tokenUsage/updated",
   "thread/realtime/started", "thread/realtime/sdp", "thread/realtime/error",
-  "thread/realtime/closed",
+  "thread/realtime/closed", "thread/realtime/transcript/done",
 })
 
 

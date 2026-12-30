@@ -102,6 +102,8 @@ class _TurnJoinTool:
       "current Codex thread and its permissions. Merely sharing a link or "
       "asking about a meeting does not authorize a join. Honor requests to wait, "
       "skip, or use the Lark app bot. Run the command yourself and read its result. "
+      "If the browser join fails, report the browser error. Use the app bot only "
+      "when the user explicitly requests it. "
       "If it succeeds, finish the turn promptly so Nemo can attach the audio. "
       "Nemo will report when audio is connected.\n\n"
       f"```sh\n{command}\n```"

@@ -11,7 +11,9 @@ import tempfile
 import time
 import urllib.error
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Callable
+from urllib.parse import urlsplit
 
 log = logging.getLogger(__name__)
 
@@ -21,6 +23,7 @@ from .cards import (
   COMPACT_ELEMENT_ID,
   STATUS_ELEMENT_ID,
   TIMELINE_ELEMENT_ID,
+  build_meeting_transcript_card,
   build_stale_card,
   build_visualization_card,
   card_with_media_as_text,
@@ -41,10 +44,33 @@ from .lark.cardkit import (
 from .lark import interactive as lark_interactive
 from .lark.events import LarkEvent, LarkEventStream
 from .relay_events import RelayEventStream
+from .turn import VoiceTranscriptEvent
 from .types import JsonObject
 from . import vision_cli
 
 ParentLookup = Callable[[str], str | None]
+
+_INLINE_TRANSCRIPT_CHARS = 1800
+_TRANSCRIPT_REPLY_CHARS = 5000
+# Lark allows five messages per second per group.
+_TRANSCRIPT_REPLY_INTERVAL = 0.25
+
+
+def _transcript_replies(transcript: str) -> list[str]:
+  """Keep utterances together unless one exceeds the reply size."""
+  replies: list[str] = []
+  start = 0
+  while len(transcript) - start > _TRANSCRIPT_REPLY_CHARS:
+    limit = start + _TRANSCRIPT_REPLY_CHARS
+    boundary = transcript.rfind("\n\n", start, limit + 2)
+    if boundary > start:
+      replies.append(transcript[start:boundary])
+      start = boundary + 2
+    else:
+      replies.append(transcript[start:limit])
+      start = limit
+  replies.append(transcript[start:])
+  return replies
 
 _CODE_FENCE = re.compile(
   r"^(?P<indent> {0,3})(?P<fence>`{3,}|~{3,})(?![`~])(?P<info>[^\r\n]*)\r?\n"
@@ -593,6 +619,53 @@ class LarkChannel(Channel):
     return self._meetings.request(message, text, addressed=addressed, allow_voice=allow_voice)
 
   meeting_voice = staticmethod(open_turn_join_tool)
+
+  async def send_meeting_transcript(
+    self, source: IncomingMessage, url: str, started_at: float,
+    segments: list[VoiceTranscriptEvent], *, incomplete: bool,
+  ) -> str:
+    if source.chat_id != self.chat_id:
+      raise ValueError("Meeting transcript belongs to a different chat.")
+    if not segments:
+      return ""
+    number = urlsplit(url).path.strip("/").rsplit("/", 1)[-1]
+    started = datetime.fromtimestamp(started_at).astimezone().strftime("%Y-%m-%d %H:%M %Z")
+    details = f"会议 {number} · {started}"
+    transcript = "\n\n".join(
+      f"{'Nemo' if segment.role == 'assistant' else '会议方'}　{segment.text}"
+      for segment in segments
+    )
+    # The current reply anchor can change while the voice session is open.
+    anchor = source.message_id if self._chat_mode == "topic" else ""
+    if self._chat_mode == "topic" and not anchor:
+      raise ValueError("No source message for the meeting transcript topic.")
+    inline = len(transcript) <= _INLINE_TRANSCRIPT_CHARS
+    if inline or self.supports_threads():
+      parts = [] if inline else _transcript_replies(transcript)
+      card = build_meeting_transcript_card(
+        details, transcript if inline else "", incomplete=incomplete, reply_count=len(parts))
+      try:
+        _, message_id, _, _ = await self._send_entity_card(
+          card, anchor=anchor, chat_id=source.chat_id)
+      except Exception as exc:
+        log.warning("Could not send meeting transcript card, delivering as text: %s", exc)
+      else:
+        for part in parts:
+          await asyncio.sleep(_TRANSCRIPT_REPLY_INTERVAL)
+          await self.send_text_in_thread(message_id, part)
+        return message_id
+
+    status = "\n语音连接中断，以下是已完成的转写。" if incomplete else ""
+    first, *remaining = _transcript_replies(f"语音对话记录\n{details}{status}\n\n{transcript}")
+    message_id = (await self.send_text_in_thread(anchor, first) if anchor else
+                  self._retry_on_auth_error(lark_api.send_text, source.chat_id, first))
+    for part in remaining:
+      await asyncio.sleep(_TRANSCRIPT_REPLY_INTERVAL)
+      if self.supports_threads():
+        await self.send_text_in_thread(message_id, part)
+      else:
+        self._retry_on_auth_error(lark_api.send_text, source.chat_id, part)
+    return message_id
 
   def join_meeting(self, *, number: str = "", invitation: IncomingMessage | None = None
                    ) -> str:

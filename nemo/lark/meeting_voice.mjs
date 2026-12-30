@@ -1,5 +1,7 @@
+import { existsSync, realpathSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
 
 // The browser owns media only. The Nemo daemon exchanges SDP and controls the
 // existing Codex thread over this child's private stdin/stdout pipes.
@@ -125,20 +127,24 @@ function installAudioBridge() {
   };
 }
 
-async function join(page, url) {
-  await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 15000 });
+export async function joinGuestPage(page, url) {
+  if (!larkMeeting.test(url)) throw new Error('Invalid Lark meeting URL.');
+  const guestUrl = new URL(url);
+  const meeting = /^\/(?:j|w)\/([0-9]{9})\/?$/.exec(guestUrl.pathname);
+  if (!meeting) throw new Error('Invalid Lark meeting number.');
+  // Lark's /j link starts the desktop-app launcher. Its browser entry
+  // navigates to /w, which can load the guest form directly.
+  guestUrl.pathname = `/w/${meeting[1]}`;
+  await page.goto(guestUrl.href, { waitUntil: 'domcontentloaded', timeout: 15000 });
   if (!larkMeeting.test(page.url())) throw new Error('Lark redirected outside the meeting site.');
-  const webLabel = /网页版入会|在(?:浏览器|网页).*加入|从浏览器加入|Join (?:on|in|from) (?:(?:this|the) )?(?:web|browser)/i;
-  const webJoin = page.getByRole('button', { name: webLabel })
-    .or(page.getByRole('link', { name: webLabel })).filter({ visible: true }).first();
-  const name = page.getByPlaceholder(/姓名|名字|your name|display name/i)
-    .filter({ visible: true }).first();
-  await name.or(webJoin).first().waitFor({ timeout: 10000 });
-  if (await webJoin.isVisible()) await webJoin.click({ timeout: 5000 });
-  await name.fill('Nemo', { timeout: 10000 });
+  const guestName = /姓名|名字|昵称|your name|display name|nickname/i;
+  const name = page.getByPlaceholder(guestName)
+    .or(page.getByRole('textbox', { name: guestName })).filter({ visible: true }).first();
+  await name.fill('Nemo', { timeout: 15000 });
+  if (!larkMeeting.test(page.url())) throw new Error('Lark redirected outside the meeting site.');
   const id = page.getByPlaceholder(/^(ID|会议号|Meeting ID)$/i).filter({ visible: true });
   if (await id.count() === 1 && !await id.inputValue()) {
-    await id.fill(new URL(url).pathname.split('/').filter(Boolean).at(-1));
+    await id.fill(meeting[1]);
   }
   const button = page.getByRole('button', { name: /^(加入|加入会议|Join|Join meeting)$/i });
   const beta = page.getByText(/^(加入|Join)\s*[（(]Beta[)）]$/i);
@@ -157,16 +163,17 @@ async function run(input) {
   }
   const browser = await chromium.launch({
     headless: true, channel: 'chromium',
-    ignoreDefaultArgs: ['--mute-audio'],
-    args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream',
-      '--autoplay-policy=no-user-gesture-required'],
+    args: [
+      '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream',
+      '--disable-audio-output', '--autoplay-policy=no-user-gesture-required',
+    ],
   });
   input.once('close', () => { void browser.close(); });
   try {
     const context = await browser.newContext({ locale: 'zh-CN' });
     await context.addInitScript(installAudioBridge);
     const page = await context.newPage();
-    await join(page, url);
+    await joinGuestPage(page, url);
     await page.waitForFunction(() => window.nemoMeetingAudio?.hasAudio(), null, { timeout: 45000 });
     if (!larkMeeting.test(page.url())) throw new Error('Lark redirected outside the meeting site.');
     const unmute = page.getByRole('button', { name: /^(取消静音|打开麦克风|开启麦克风|Unmute|Turn on microphone)/i });
@@ -191,13 +198,16 @@ async function run(input) {
   }
 }
 
-const input = createInterface({ input: process.stdin });
-try {
-  await run(input);
-} catch (error) {
-  send({ error: error.message });
-  process.exitCode = 1;
-} finally {
-  input.close();
-  process.stdin.unref();
+if (process.argv[1] && existsSync(process.argv[1]) &&
+    import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
+  const input = createInterface({ input: process.stdin });
+  try {
+    await run(input);
+  } catch (error) {
+    send({ error: error.message });
+    process.exitCode = 1;
+  } finally {
+    input.close();
+    process.stdin.unref?.();
+  }
 }

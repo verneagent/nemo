@@ -46,7 +46,7 @@ from .turn import (
   AnswerDeltaEvent, AnswerEvent, BackgroundTaskDoneEvent,
   BackgroundTurnDoneEvent, CompactNoticeEvent, CompactStartedEvent, DoneEvent,
   ProgressEvent, RateLimitNoticeEvent, StaleLeakNoticeEvent, TaskDoneEvent,
-  TaskStartedEvent, TurnEvent,
+  TaskStartedEvent, TurnEvent, VoiceTranscriptEvent,
 )
 from .watches import Watch, WatchManager, watch_done_prompt
 
@@ -4894,9 +4894,35 @@ async def main_loop(
           _on_event(event)
 
       signal_detected = None
-      meeting_tool = channel.meeting_voice(meeting.voice_url) if meeting and meeting.voice_url else None
+      voice_url = meeting.voice_url if meeting else ""
+      meeting_tool = channel.meeting_voice(voice_url) if voice_url else None
+      voice_transcript: list[VoiceTranscriptEvent] = []
+      voice_started_at = 0.0
+      voice_failed = False
+
+      def _capture_voice(event: TurnEvent) -> None:
+        if isinstance(event, VoiceTranscriptEvent):
+          voice_transcript.append(event)
+        else:
+          _capture_done(event)
+
+      async def _publish_voice_transcript() -> None:
+        if not voice_transcript:
+          return
+        try:
+          message_id = await channel.send_meeting_transcript(
+            reply, voice_url, voice_started_at, voice_transcript, incomplete=voice_failed)
+          if message_id:
+            _register_msg(message_id, chat_id)
+        except Exception as exc:
+          log.warning("Meeting transcript delivery failed: %s", exc)
+          try:
+            await _send_response(channel, chat_id, "语音对话记录发送失败。", db)
+          except Exception as notice_exc:
+            log.warning("Meeting transcript delivery notice failed: %s", notice_exc)
 
       async def _run_turn() -> tuple[float, JsonObject]:
+        nonlocal voice_started_at, voice_failed
         if meeting_tool is None:
           return await coding_agent.run_turn(prompt_for_agent, _capture_done)
         async with meeting_tool as tool:
@@ -4905,9 +4931,11 @@ async def main_loop(
           )
           if tool.bridge is None or signal_detected:
             return result
+          voice_started_at = time.time()
           try:
-            return await coding_agent.run_voice(tool.bridge, _capture_done)
+            return await coding_agent.run_voice(tool.bridge, _capture_voice)
           except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
+            voice_failed = True
             log.warning("Could not connect Codex meeting voice: %s", exc)
             if signal_detected:
               return result
@@ -5523,6 +5551,7 @@ async def main_loop(
           if done_event is not None:
             await asyncio.to_thread(_on_event, done_event)
           await _update_interrupt_card("stopped")
+          await _publish_voice_transcript()
 
         elif signal_detected in ("exit", "dissolve"):
           await _clear_ack()
@@ -5538,6 +5567,8 @@ async def main_loop(
           # only a cancellation of THIS task (a genuine shutdown).
           await _interrupt_and_drain(coding_agent, sdk_task)
           await _settle_steers(stopped=True)
+          if signal_detected == "exit":
+            await _publish_voice_transcript()
           if done_event is not None:
             await asyncio.to_thread(_on_event, done_event)
           if signal_detected == "dissolve":
@@ -5558,6 +5589,7 @@ async def main_loop(
           pass  # expected on watcher cancel
         # Settle independently of the renderer and the SDK's own event loop.
         await _settle_steers(stopped=False)
+        await _publish_voice_transcript()
         # Check for errors from run_turn (timeout, rate limit, SDK errors)
         try:
           sdk_task.result()

@@ -3354,6 +3354,32 @@ def build_markdown_card(content: str, title: str = "", color: str = "") -> JsonO
   return _markdown_card([content], title=title, color=color)
 
 
+def build_meeting_transcript_card(
+  meeting_details: str, transcript: str, *, incomplete: bool, reply_count: int,
+) -> JsonObject:
+  """Use literal text so speech cannot turn into card markup or actions."""
+  elements: list[JsonObject] = [
+    {"tag": "div", "text": {"tag": "plain_text", "content": meeting_details}},
+  ]
+  if incomplete:
+    elements.append(_note_element("语音连接中断，以下是已完成的转写。"))
+  if transcript:
+    elements.append({
+      "tag": "collapsible_panel",
+      "expanded": False,
+      "header": {"title": {"tag": "plain_text", "content": "展开转写"}},
+      "elements": [{"tag": "div", "text": {"tag": "plain_text", "content": transcript}}],
+    })
+  else:
+    elements.append(_note_element(f"完整记录共 {reply_count} 条，点卡片下方的回复数查看。"))
+  return {
+    "schema": "2.0",
+    "config": _card_config(elements),
+    "header": {"title": {"tag": "plain_text", "content": "语音对话记录"}},
+    "body": {"direction": "vertical", "elements": elements},
+  }
+
+
 def build_sections_card(
   sections: list[str], title: str = "", color: str = "", note: str = "",
 ) -> JsonObject:

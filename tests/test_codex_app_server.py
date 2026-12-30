@@ -14,11 +14,11 @@ from unittest import mock
 import pytest
 from lzstring import LZString
 
-from nemo import cards, codex_agent
+from nemo import cards, codex_agent, codex_app_server
 from nemo.codex_agent import CodexCodingAgent
 from nemo.lark import livecodes
 from nemo.lark_channel import LarkChannel
-from nemo.turn import AnswerEvent, DoneEvent, ErrorEvent, ProgressEvent
+from nemo.turn import AnswerEvent, DoneEvent, ErrorEvent, ProgressEvent, VoiceTranscriptEvent
 
 
 def _fake_server():
@@ -85,10 +85,23 @@ def _fake_server():
       assert params["threadId"] == thread_id
       reply()
       notify("thread/realtime/sdp", threadId="other-fork-thread", sdp="v=unrelated")
+      if case == "voice_transcript":
+        notify("thread/realtime/transcript/done", threadId="other-fork-thread",
+               role="user", text="fork words")
+        notify("thread/realtime/transcript/done", threadId=thread_id,
+               role="user", text=" hello ")
       notify("thread/realtime/sdp", threadId=thread_id, sdp="v=answer")
+      if case == "voice_transcript":
+        notify("thread/realtime/transcript/delta", threadId=thread_id,
+               role="assistant", delta="unconfirmed")
+        notify("thread/realtime/transcript/done", threadId=thread_id,
+               role="assistant", text="Hi.")
     elif method == "thread/realtime/stop":
       assert params["threadId"] == thread_id
       reply()
+      if case == "voice_transcript":
+        notify("thread/realtime/transcript/done", threadId=thread_id,
+               role="user", text="hello")
       notify("thread/realtime/closed", threadId=thread_id)
     elif method == "turn/start":
       if case == "startup_eof":
@@ -245,6 +258,32 @@ def test_voice_reports_a_missing_main_thread_without_starting_another_one(tmp_pa
     assert agent._session_id == "missing-thread"
 
   asyncio.run(run())
+
+
+async def _voice_transcript_events(tmp_path, app_server):
+  agent = app_server("voice_transcript")
+  await agent.start(str(tmp_path), "default", resume="fixture-thread")
+  events = []
+  await agent.run_voice(_VoiceBridge(), events.append)
+  return [event for event in events if isinstance(event, VoiceTranscriptEvent)]
+
+
+def test_voice_forwards_final_speech_from_the_current_thread_through_hangup(tmp_path, app_server):
+  assert asyncio.run(_voice_transcript_events(tmp_path, app_server)) == [
+    VoiceTranscriptEvent("user", "hello"),
+    VoiceTranscriptEvent("assistant", "Hi."),
+    VoiceTranscriptEvent("user", "hello"),
+  ]
+
+
+def test_control_voice_drops_transcript_without_the_app_server_notification(
+    tmp_path, app_server, monkeypatch,
+):
+  monkeypatch.setattr(
+    codex_app_server, "_TURN_NOTIFICATIONS",
+    codex_app_server._TURN_NOTIFICATIONS - {"thread/realtime/transcript/done"},
+  )
+  assert asyncio.run(_voice_transcript_events(tmp_path, app_server)) == []
 
 
 def test_control_voice_missing_thread_would_fall_back_if_it_used_the_text_default(

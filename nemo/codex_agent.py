@@ -28,6 +28,7 @@ from .codex_app_server import (
 from .db import Database
 from .turn import (
   AnswerDeltaEvent, AnswerEvent, DoneEvent, ErrorEvent, ProgressEvent, TurnEvent, canonical_usage,
+  VoiceTranscriptEvent,
 )
 from .types import JsonObject, JsonValue
 
@@ -582,9 +583,10 @@ class CodexCodingAgent(CodingAgent):
       active.thread_id = self._session_id
       if not active.interrupted.is_set():
         await self._run_realtime(connection, active, bridge, on_event)
-    except (OSError, RuntimeError, TimeoutError):
+    except (OSError, RuntimeError, TimeoutError, ValueError):
       if not active.interrupted.is_set():
         raise
+      log.debug("Codex voice ended during interruption", exc_info=True)
     finally:
       try:
         await bridge.close()
@@ -613,53 +615,63 @@ class CodexCodingAgent(CodingAgent):
       "transport": {"type": "webrtc", "sdp": offer},
     })
     async with asyncio.timeout(25):
-      await self._connect_voice_media(connection, active.thread_id, bridge)
+      while True:
+        method, params = await self._voice_notification(connection, active.thread_id, on_event)
+        if method in ("thread/realtime/error", "thread/realtime/closed"):
+          raise RuntimeError(str(params.get("message") or "Codex voice closed during setup."))
+        sdp = params.get("sdp")
+        if method == "thread/realtime/sdp" and isinstance(sdp, str) and sdp:
+          await bridge.answer(sdp)
+          break
     await self._emit_event(on_event, ProgressEvent(
       kind="thinking", summary="Voice connected to the current Codex conversation.", first=True,
     ))
-    await self._wait_for_voice_end(connection, active.thread_id, bridge)
+    await self._wait_for_voice_end(connection, active, bridge, on_event)
 
-  @staticmethod
-  async def _connect_voice_media(connection: AppServer, thread_id: str, bridge: VoiceBridge) -> None:
+  async def _voice_notification(
+    self, connection: AppServer, thread_id: str, on_event: Callable[[TurnEvent], None],
+  ) -> tuple[str, JsonObject]:
     while True:
       method, params = await connection.notification()
       if params.get("threadId") != thread_id:
         continue
-      if method in ("thread/realtime/error", "thread/realtime/closed"):
-        raise RuntimeError(str(params.get("message") or "Codex voice closed during setup."))
-      sdp = params.get("sdp")
-      if method == "thread/realtime/sdp" and isinstance(sdp, str) and sdp:
-        await bridge.answer(sdp)
-        return
+      if method != "thread/realtime/transcript/done":
+        return method, params
+      role, text = params.get("role"), params.get("text")
+      if role in ("user", "assistant") and isinstance(text, str) and text.strip():
+        await self._emit_event(on_event, VoiceTranscriptEvent(role, text.strip()))
 
-  @staticmethod
-  async def _wait_for_voice_end(connection: AppServer, thread_id: str, bridge: VoiceBridge) -> None:
-    closed = asyncio.create_task(bridge.wait_closed())
-    event = asyncio.create_task(connection.notification())
-    try:
+  async def _wait_for_voice_end(
+    self, connection: AppServer, active: _AppTurn, bridge: VoiceBridge,
+    on_event: Callable[[TurnEvent], None],
+  ) -> None:
+    async def drain_realtime() -> None:
       while True:
-        done, _ = await asyncio.wait({closed, event}, return_when=asyncio.FIRST_COMPLETED)
-        if event in done:
-          method, params = event.result()
-          if params.get("threadId") == thread_id:
-            if method == "thread/realtime/error":
-              raise RuntimeError(str(params.get("message") or "Codex voice disconnected."))
-            if method == "thread/realtime/closed":
-              return
-          event = asyncio.create_task(connection.notification())
-        if closed in done:
-          closed.result()
-          await connection.request("thread/realtime/stop", {"threadId": thread_id})
-          async with asyncio.timeout(5):
-            while True:
-              method, params = await event
-              if method == "thread/realtime/closed" and params.get("threadId") == thread_id:
-                return
-              event = asyncio.create_task(connection.notification())
+        method, params = await self._voice_notification(connection, active.thread_id, on_event)
+        if method == "thread/realtime/error":
+          raise RuntimeError(str(params.get("message") or "Codex voice disconnected."))
+        if method == "thread/realtime/closed":
+          return
+
+    media = asyncio.create_task(bridge.wait_closed())
+    realtime = asyncio.create_task(drain_realtime())
+    try:
+      done, _ = await asyncio.wait({media, realtime}, return_when=asyncio.FIRST_COMPLETED)
+      if realtime in done:
+        realtime.result()
+        if media in done:
+          media.result()
+        return
+      # Drain finalized speech even if the Lark media leg failed. Report a
+      # media error after the final Codex notifications have been consumed.
+      if not active.interrupted.is_set():
+        await connection.request("thread/realtime/stop", {"threadId": active.thread_id})
+      await asyncio.wait_for(realtime, timeout=5)
+      media.result()
     finally:
-      for task in (closed, event):
+      for task in (media, realtime):
         task.cancel()
-      await asyncio.gather(closed, event, return_exceptions=True)
+      await asyncio.gather(media, realtime, return_exceptions=True)
 
   async def _open_thread(self, connection: AppServer, *, replace_missing: bool = True) -> None:
     params = self._thread_params()
@@ -820,6 +832,8 @@ class CodexCodingAgent(CodingAgent):
         except (AppServerError, AppServerDisconnected, TimeoutError) as exc:
           log.debug("Codex voice stop did not settle: %s", exc)
       await active.voice_bridge.close()
+      # The voice runner closes the App Server after draining its transcript.
+      return
     if connection is None or active.terminal.is_set():
       return
     if not active.starting:
