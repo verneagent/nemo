@@ -1,6 +1,7 @@
 // The same processor feeds the Codex input track in both meeting modes.
 const detectorRate = 16000;
 const packetSamples = 1920;
+const wakeTailFrames = Math.round(sampleRate * 0.22);
 
 class MeetingWakeInput extends AudioWorkletProcessor {
   constructor(options) {
@@ -14,6 +15,7 @@ class MeetingWakeInput extends AudioWorkletProcessor {
     this.generation = 0;
     this.deadline = 0;
     this.pendingActivation = undefined;
+    this.openAt = 0;
     this.lockAt = 0;
     this.closedAt = -1;
     this.phase = 0;
@@ -63,10 +65,7 @@ class MeetingWakeInput extends AudioWorkletProcessor {
       }
       if (!this.requireWake || this.recording || this.closed) return;
       const sameWindow = data.generation === this.generation;
-      if (this.pendingActivation !== undefined) {
-        if (data.command === 'listen' && sameWindow) this.openInput();
-        return;
-      }
+      if (this.pendingActivation !== undefined) return;
       const recentAudio = data.capturedAt <= currentFrame && currentFrame - data.capturedAt <= sampleRate;
       if (data.command === 'lock' && sameWindow && this.deadline) this.requestLock();
       else if (data.command === 'wake' && recentAudio && (sameWindow || (
@@ -95,6 +94,7 @@ class MeetingWakeInput extends AudioWorkletProcessor {
     this.deadline = 0;
     this.nextGeneration();
     this.pendingActivation = activationGeneration;
+    this.openAt = currentFrame + wakeTailFrames;
     this.port.postMessage({ wakeAccepted: true, generation: this.generation });
   }
 
@@ -115,6 +115,7 @@ class MeetingWakeInput extends AudioWorkletProcessor {
   nextGeneration() {
     this.generation++;
     this.pendingActivation = undefined;
+    this.openAt = 0;
     this.lockAt = 0;
     this.phase = this.sum = this.count = this.offset = 0;
   }
@@ -125,6 +126,7 @@ class MeetingWakeInput extends AudioWorkletProcessor {
 
   process(inputs, outputs) {
     if (this.closed) return true;
+    if (this.pendingActivation !== undefined && currentFrame >= this.openAt) this.openInput();
     if (this.lockAt && currentFrame >= this.lockAt) this.closeInput('lock');
     else if (this.deadline && currentFrame >= this.deadline) this.closeInput('timeout');
     const input = inputs[0];

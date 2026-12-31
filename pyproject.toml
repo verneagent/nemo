@@ -45,8 +45,6 @@ include = ["nemo*"]
 [tool.setuptools.package-data]
 nemo = [
   "assets/*.png",
-  "assets/meeting-wake.opus",
-  "assets/meeting-goodbye.opus",
   "lark/meeting_voice.mjs",
   "lark/meeting_wake.kws",
   "lark/meeting_wake.mjs",

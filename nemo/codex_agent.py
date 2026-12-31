@@ -378,6 +378,8 @@ class _VoiceSession:
   on_event: Callable[[TurnEvent], None]
   ready: bool = False
   active_turn_id: str = ""
+  interrupting_turn_id: str = ""
+  wake_sequence: int = 0
   displayed_turn_id: str = ""
   progress: VoiceProgress = field(default_factory=lambda: VoiceProgress("connecting"))
   tools: dict[str, VoiceProgress] = field(default_factory=dict)
@@ -850,15 +852,13 @@ class CodexCodingAgent(CodingAgent):
           raise
 
     async def interrupt_for_wake() -> None:
-      turn_id = voice.active_turn_id
-      if not turn_id or not voice.ready:
+      if not voice.ready:
         return
-      try:
-        await connection.request("turn/interrupt", {
-          "threadId": active.thread_id, "turnId": turn_id,
-        }, timeout=1)
-      except (AppServerError, AppServerDisconnected, TimeoutError) as exc:
-        log.debug("Could not interrupt Codex voice turn for the wake word: %s", exc)
+      voice.wake_sequence += 1
+      turn_id = voice.active_turn_id
+      await self._interrupt_voice_turn(connection, active.thread_id, voice, turn_id)
+      if voice.ready and voice.active_turn_id in ("", turn_id):
+        await voice.set_activity("listening", "")
 
     media = asyncio.create_task(bridge.wait_closed(interrupt_for_wake))
     realtime = asyncio.create_task(drain_realtime())
@@ -916,6 +916,21 @@ class CodexCodingAgent(CodingAgent):
         task.cancel()
       await asyncio.gather(media, realtime, return_exceptions=True)
 
+  async def _interrupt_voice_turn(
+    self, connection: AppServer, thread_id: str, voice: _VoiceSession, turn_id: str,
+  ) -> None:
+    if not turn_id or turn_id != voice.active_turn_id or turn_id == voice.interrupting_turn_id:
+      return
+    voice.interrupting_turn_id = turn_id
+    if voice.displayed_turn_id == turn_id:
+      voice.displayed_turn_id = ""
+    try:
+      await connection.request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id}, timeout=3)
+    except (AppServerError, AppServerDisconnected, TimeoutError) as exc:
+      if voice.interrupting_turn_id == turn_id:
+        voice.interrupting_turn_id = ""
+      log.debug("Codex voice turn interrupt did not settle: %s", exc)
+
   async def _voice_turn_event(
     self, voice: _VoiceSession, method: str, params: JsonObject,
     on_event: Callable[[TurnEvent], None],
@@ -926,6 +941,8 @@ class CodexCodingAgent(CodingAgent):
       if not isinstance(turn_id, str) or not turn_id:
         return
       if method == "turn/started":
+        if turn_id == voice.interrupting_turn_id:
+          return
         voice.displayed_turn_id = turn_id
         voice.tools.clear()
         voice.reasoning_items.clear()
@@ -933,6 +950,10 @@ class CodexCodingAgent(CodingAgent):
           await voice.set_activity("thinking", "")
       else:
         status = turn.get("status")
+        if voice.interrupting_turn_id == turn_id:
+          voice.interrupting_turn_id = ""
+          if voice.ready and not voice.active_turn_id:
+            await voice.set_activity("listening", "")
         if voice.active_turn_id == turn_id:
           voice.active_turn_id = ""
         if turn_id == voice.displayed_turn_id:
@@ -943,7 +964,12 @@ class CodexCodingAgent(CodingAgent):
             await voice.set_activity("completed" if status == "completed" else "failed")
         typed = voice.text_turns.pop(turn_id, None)
         answer = typed.answer if typed is not None else voice.unbound_answers.pop(turn_id, "")
-        text = (answer or "这条文字请求已处理。") if status == "completed" else "这条文字请求未能完成。"
+        if status == "completed":
+          text = answer or "这条文字请求已处理。"
+        elif status == "interrupted":
+          text = "这条文字请求已中断。"
+        else:
+          text = "这条文字请求未能完成。"
         if typed is not None:
           await self._emit_event(on_event, VoiceTextReplyEvent(typed.source_message_id, text))
         elif voice.start_calls:
@@ -1169,7 +1195,9 @@ class CodexCodingAgent(CodingAgent):
     voice.starts.add(client_id)
     settled = asyncio.Event()
     voice.start_calls.add(settled)
+    wake_sequence = voice.wake_sequence
     completed_reply = None
+    started_turn_id = ""
     try:
       # Realtime appendText only appends context. As in the terminal,
       # an ordinary turn on this same thread answers a typed request.
@@ -1185,6 +1213,7 @@ class CodexCodingAgent(CodingAgent):
     else:
       turn_id = json_object(result.get("turn")).get("id")
       if isinstance(turn_id, str) and turn_id:
+        started_turn_id = turn_id
         if client_id in voice.starts:
           completed_reply = voice.unbound_results.pop(turn_id, None)
           if completed_reply is not None:
@@ -1202,6 +1231,8 @@ class CodexCodingAgent(CodingAgent):
         voice.unbound_results.clear()
     if completed_reply is not None:
       await self._emit_event(voice.on_event, VoiceTextReplyEvent(client_id, completed_reply))
+    if voice.ready and wake_sequence != voice.wake_sequence:
+      await self._interrupt_voice_turn(connection, active.thread_id, voice, started_turn_id)
     return receipt
 
   async def _submit_turn_steer(
@@ -1241,12 +1272,7 @@ class CodexCodingAgent(CodingAgent):
       if connection is not None and connection.connected and active.thread_id:
         turn_id = voice.active_turn_id
         if turn_id in voice.text_turns:
-          try:
-            await connection.request("turn/interrupt", {
-              "threadId": active.thread_id, "turnId": turn_id,
-            }, timeout=3)
-          except (AppServerError, AppServerDisconnected, TimeoutError) as exc:
-            log.debug("Codex voice text stop did not settle: %s", exc)
+          await self._interrupt_voice_turn(connection, active.thread_id, voice, turn_id)
         try:
           await connection.request("thread/realtime/stop", {
             "threadId": active.thread_id,

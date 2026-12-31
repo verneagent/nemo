@@ -4,8 +4,10 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
+from random import Random
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 from unittest.mock import AsyncMock, Mock
@@ -213,10 +215,6 @@ def _exercise_browser_voice_shutdown(
   browser_script.parent.mkdir(parents=True)
   for name in ("meeting_voice.mjs", "meeting_wake.mjs"):
     shutil.copyfile(source / name, browser_script.with_name(name))
-  assets = browser_script.parents[1] / "assets"
-  assets.mkdir()
-  for name in ("meeting-wake.opus", "meeting-goodbye.opus"):
-    shutil.copyfile(source.parent / "assets" / name, assets / name)
   trace = tmp_path / "guest-actions"
   (playwright / "index.js").write_text("""
     const { appendFileSync } = require('node:fs');
@@ -437,7 +435,7 @@ def test_meeting_reports_wake_audio_and_gate_activity_without_logging_pcm(tmp_pa
   assert set(errors.splitlines()) == {
     "Lark wake audio: packets=1 max_rms_dbfs=-6 detections=1 opened=1",
     *(f"Lark audio output ({phase}): senders=1 enabled=1 packets=42 energy=0.025"
-      for phase in ("connected", "wake cue", "leaving")),
+      for phase in ("connected", "wake", "leaving")),
   }
 
 
@@ -462,13 +460,10 @@ def meeting_wake_audio(tmp_path_factory):
     pytest.skip("macOS speech synthesis and FFmpeg are required for the audio recognition check")
   path = tmp_path_factory.mktemp("meeting-wake")
 
-  def render(text):
-    source = path / f"{text}.aiff"
-    result = subprocess.run([say, "-v", "Daniel", "-o", str(source), text], capture_output=True, timeout=10)
-    if result.returncode != 0:
-      pytest.skip("The Daniel speech synthesis voice is unavailable")
+  def encode(source, gain=1):
     opus = subprocess.check_output(
-      [ffmpeg, "-v", "error", "-i", str(source), "-ac", "1", "-c:a", "libopus", "-b:a", "24k", "-f", "opus", "-"],
+      [ffmpeg, "-v", "error", "-i", str(source), "-af", f"volume={gain}", "-ac", "1",
+       "-c:a", "libopus", "-b:a", "24k", "-f", "opus", "-"],
       timeout=10,
     )
     return subprocess.check_output(
@@ -476,13 +471,27 @@ def meeting_wake_audio(tmp_path_factory):
       input=opus, timeout=10,
     )
 
-  return {phrase: render(phrase) for phrase in ("Nemo, Nemo", "Nemo", "We need more, need more time")}
+  def render(text):
+    source = path / f"{text}.aiff"
+    result = subprocess.run([say, "-v", "Daniel", "-o", str(source), text], capture_output=True, timeout=10)
+    if result.returncode != 0:
+      pytest.skip("The Daniel speech synthesis voice is unavailable")
+    return encode(source)
+
+  samples = {phrase: render(phrase) for phrase in ("Nemo, Nemo", "Nemo", "We need more, need more time")}
+  samples["Quiet Nemo, Nemo"] = encode(path / "Nemo, Nemo.aiff", gain=0.08)
+  samples["Amplified Nemo, Nemo"] = subprocess.check_output(
+    [ffmpeg, "-v", "error", "-i", str(path / "Nemo, Nemo.aiff"), "-af", "volume=1.6",
+     "-ac", "1", "-ar", "16000", "-f", "s16le", "-"],
+    timeout=10,
+  )
+  return samples
 
 
-def _matches_wake_audio(detector, pcm):
+def _matches_wake_audio(detector, pcm, generation=0):
   pcm = bytes(4400) + pcm + bytes(32000)
   size = detector.packet_bytes
-  return any(detector.process(pcm[i:i + size], awake=False, generation=0) == "wake"
+  return any(detector.process(pcm[i:i + size], awake=False, generation=generation) == "wake"
              for i in range(0, len(pcm) - size + 1, size))
 
 
@@ -497,33 +506,71 @@ def test_control_without_pause_keyword_misses_a_paused_wake_phrase(meeting_wake_
   keywords = Path(meeting_wake.__file__).with_suffix(".kws").read_text().splitlines(keepends=True)
   legacy = tmp_path / "legacy.kws"
   legacy.write_text("".join(line for line in keywords if " <sil> " not in line))
-  detector._decoder.add_kws("legacy", str(legacy))
-  detector._decoder.activate_search("legacy")
+  for search in (detector._decoder, detector._repeat_decoder):
+    search.add_kws("legacy", str(legacy))
+    search.activate_search("legacy")
   assert not _matches_wake_audio(detector, meeting_wake_audio["Nemo, Nemo"])
 
 
-@pytest.fixture
-def short_hey_nemo_detector():
+def test_wake_detector_handles_an_amplified_phrase(meeting_wake_audio):
+  pcm = meeting_wake_audio["Amplified Nemo, Nemo"]
+  assert _matches_wake_audio(meeting_wake.MeetingWakeDetector(), pcm)
+
+
+def test_control_without_level_limiting_misses_an_amplified_phrase(meeting_wake_audio, monkeypatch):
+  detector = meeting_wake.MeetingWakeDetector()
+  monkeypatch.setattr(detector, "_limit_decoder_level", lambda pcm: pcm)
+  assert not _matches_wake_audio(detector, meeting_wake_audio["Amplified Nemo, Nemo"])
+
+
+def _repeated_wake_after_noisy_audio(detector, pcm):
+  noise = Random(82)
+  prior = struct.pack("<80000h", *(noise.randint(-2500, 2500) for _ in range(80000)))
+  size = detector.packet_bytes
+  prior += bytes((-len(prior)) % size)
+  for generation in range(3):
+    for offset in range(0, len(prior), size):
+      assert detector.process(prior[offset:offset + size], awake=True, generation=generation) != "wake"
+  return _matches_wake_audio(detector, pcm, generation=3)
+
+
+def test_quiet_repeated_wake_after_several_noisy_turns(meeting_wake_audio):
+  assert _repeated_wake_after_noisy_audio(
+    meeting_wake.MeetingWakeDetector(), meeting_wake_audio["Quiet Nemo, Nemo"],
+  )
+
+
+def test_control_adaptive_mean_alone_misses_quiet_repeated_wake(meeting_wake_audio, monkeypatch):
+  detector = meeting_wake.MeetingWakeDetector()
+  repeat_decoder = Mock(wraps=detector._repeat_decoder)
+  repeat_decoder.set_cmn.return_value = None
+  monkeypatch.setattr(detector, "_repeat_decoder", repeat_decoder)
+  assert not _repeated_wake_after_noisy_audio(detector, meeting_wake_audio["Quiet Nemo, Nemo"])
+
+
+@pytest.fixture(params=["hi nemo", "hey nemo(2)"])
+def short_greeting_wake_detector(request):
   pytest.importorskip("pocketsphinx")
   detector = meeting_wake.MeetingWakeDetector()
   detector._decoder = Mock()
-  detector._decoder.seg.return_value = [Mock(word="hey nemo(2)", start_frame=7, end_frame=43)]
+  detector._decoder.seg.return_value = [Mock(word=request.param, start_frame=7, end_frame=43)]
   return detector
 
 
-def test_short_hey_nemo_match_does_not_wake(short_hey_nemo_detector):
-  detector = short_hey_nemo_detector
+def test_short_greeting_match_does_not_wake(short_greeting_wake_detector):
+  detector = short_greeting_wake_detector
   pcm = bytes(detector.packet_bytes)
   assert detector.process(pcm, awake=False, generation=0) is None
-  detector._decoder.seg.return_value = [Mock(word="hey nemo(2)", start_frame=9, end_frame=63)]
+  segment = detector._decoder.seg.return_value[0]
+  segment.end_frame = 63
   assert detector.process(pcm, awake=False, generation=0) == "wake"
 
 
-def test_control_without_hey_nemo_duration_guard_accepts_a_short_match(
-  short_hey_nemo_detector, monkeypatch,
+def test_control_without_greeting_duration_guard_accepts_a_short_match(
+  short_greeting_wake_detector, monkeypatch,
 ):
-  monkeypatch.setattr(meeting_wake, "MIN_HEY_NEMO_FRAMES", 0)
-  detector = short_hey_nemo_detector
+  monkeypatch.setattr(meeting_wake, "MIN_GREETING_WAKE_FRAMES", 0)
+  detector = short_greeting_wake_detector
   assert detector.process(bytes(detector.packet_bytes), awake=False, generation=0) == "wake"
 
 
@@ -557,8 +604,9 @@ def _exercise_meeting_wake_gate(*, immediate_lock=False, immediate_open=False):
     function send(command, generation, capturedAt = currentFrame) {
       gate.port.onmessage({data:{command, generation, capturedAt}});
     }
-    function completeCue() {
-      send('listen', events.findLast(event => event.wakeAccepted).generation);
+    function finishWakeTail() {
+      chunk(0, 11520);
+      chunk(0);
     }
     function chunk(sample = 0.25, length = 128) {
       const output = new Float32Array(length);
@@ -572,9 +620,9 @@ def _exercise_meeting_wake_gate(*, immediate_lock=False, immediate_open=False):
     assert.equal(events.at(-1).pcm.byteLength, 3840);
     assert.equal(events.at(-1).awake, false);
     send('wake', events.at(-1).generation);
-    const duringCue = chunk()[0];
-    completeCue();
-    assert.equal(events.at(-1).gateOpen, true);
+    const duringTail = chunk()[0];
+    finishWakeTail();
+    assert.equal(events.findLast(event => typeof event.gateOpen === 'boolean').gateOpen, true);
     assert.equal(chunk()[0], 0.25);
     for (let i = 0; i < 1200; i++) chunk(0); // a pause after the wake phrase
     assert.equal(chunk()[0], 0.25);
@@ -585,12 +633,12 @@ def _exercise_meeting_wake_gate(*, immediate_lock=False, immediate_open=False):
     send('extend', openGeneration);
     assert.ok(silent(chunk()));
     send('wake', openGeneration + 1);
-    completeCue();
+    finishWakeTail();
     assert.equal(chunk()[0], 0.25);
     send('lock', openGeneration);
     assert.equal(chunk()[0], 0.25);
     send('wake', openGeneration + 2);
-    completeCue();
+    finishWakeTail();
     assert.equal(events.at(-1).generation, openGeneration + 3);
     send('lock', openGeneration + 2);
     assert.equal(chunk()[0], 0.25);
@@ -606,9 +654,9 @@ def _exercise_meeting_wake_gate(*, immediate_lock=False, immediate_open=False):
     assert.ok(silent(chunk()));
     assert.equal(events.findLast(event => typeof event.gateOpen === 'boolean').gateOpen, false);
     send('wake', openGeneration + 3, freshWakeFrame);
-    completeCue();
-    const reopened = events.at(-1).activationGeneration === openGeneration + 3;
-    console.log(JSON.stringify({duringCue, duringPause, reopened, afterWake: chunk()[0]}));
+    finishWakeTail();
+    const reopened = events.findLast(event => typeof event.gateOpen === 'boolean').activationGeneration === openGeneration + 3;
+    console.log(JSON.stringify({duringTail, duringPause, reopened, afterWake: chunk()[0]}));
   """
   worklet = Path(meeting_voice.__file__).with_name("meeting_wake.mjs")
   result = subprocess.run(
@@ -622,18 +670,18 @@ def _exercise_meeting_wake_gate(*, immediate_lock=False, immediate_open=False):
 
 def test_meeting_wake_gate_stays_open_when_speech_continues_after_a_realtime_stop():
   assert _exercise_meeting_wake_gate() == {
-    "duringCue": 0, "duringPause": [0.25, 0.25, 0.25], "reopened": True, "afterWake": 0.25,
+    "duringTail": 0, "duringPause": [0.25, 0.25, 0.25], "reopened": True, "afterWake": 0.25,
   }
 
 
 def test_control_immediate_realtime_stop_discards_continued_speech():
   assert _exercise_meeting_wake_gate(immediate_lock=True) == {
-    "duringCue": 0, "duringPause": [0, 0, 0], "reopened": False, "afterWake": 0,
+    "duringTail": 0, "duringPause": [0, 0, 0], "reopened": False, "afterWake": 0,
   }
 
 
-def test_control_opening_before_the_wake_cue_forwards_the_wake_tail():
-  assert _exercise_meeting_wake_gate(immediate_open=True)["duringCue"] == 0.25
+def test_control_opening_immediately_forwards_the_wake_tail():
+  assert _exercise_meeting_wake_gate(immediate_open=True)["duringTail"] == 0.25
 
 
 def _exercise_live_wake_policy(*, apply_policy):
@@ -673,17 +721,16 @@ def _exercise_live_wake_policy(*, apply_policy):
     if (currentPacket?.pcm) {
       send({ command: 'wake', generation: currentPacket.generation, capturedAt: currentPacket.capturedAt });
     }
-    if (events.at(-1)?.wakeAccepted) send({ command: 'listen', generation: events.at(-1).generation });
+    if (events.at(-1)?.wakeAccepted) globalThis.currentFrame += 11520;
     levels.push(chunk());
     const utterancePacket = events.at(-1);
     if (utterancePacket?.pcm) {
       send({ command: 'wake', generation: utterancePacket.generation, capturedAt: utterancePacket.capturedAt });
     }
-    const pendingCue = events.at(-1);
     send({ command: 'policy', policyId: 2, requireWake: false });
     levels.push(chunk());
     send({ command: 'policy', policyId: 3, requireWake: true });
-    if (pendingCue?.wakeAccepted) send({ command: 'listen', generation: pendingCue.generation });
+    globalThis.currentFrame += 11520;
     if (currentPacket?.pcm) {
       send({ command: 'wake', generation: currentPacket.generation, capturedAt: currentFrame });
     }
@@ -1070,7 +1117,7 @@ def test_control_counting_unacknowledged_wake_as_open_blocks_a_retry(monkeypatch
   assert asyncio.run(_wake_attempts_after_stale_audio(monkeypatch, mark_open_before_ack=True)) == ([4800], 0)
 
 
-def _exercise_chromium_wake_cues(tmp_path, *, restore_legacy_controls=False):
+def _exercise_chromium_wake(tmp_path, *, restore_legacy_controls=False):
   node, cli = shutil.which("node"), shutil.which("playwright-cli")
   if node is None or cli is None:
     pytest.skip("The Playwright Chromium installation is needed for the worklet test")
@@ -1080,24 +1127,22 @@ def _exercise_chromium_wake_cues(tmp_path, *, restore_legacy_controls=False):
     import { createRequire } from 'node:module';
     import { readFile } from 'node:fs/promises';
     import { pathToFileURL } from 'node:url';
-    const [bridge, worklet, wakeAsset, goodbyeAsset, legacyControls] = process.argv.slice(2);
+    const [bridge, worklet, legacyControls] = process.argv.slice(2);
     const { enableGuestMicrophone, installMeetingMedia } = await import(pathToFileURL(bridge));
     const { chromium } = createRequire(import.meta.url)('playwright');
     const browser = await chromium.launch({headless:true, channel:'chromium',
-      args:['--disable-audio-output', '--autoplay-policy=no-user-gesture-required']});
+      args:['--disable-audio-output', '--autoplay-policy=no-user-gesture-required',
+        '--use-fake-device-for-media-stream']});
     const server = createServer((_request, response) => {
       response.setHeader('Content-Type', 'text/html');
       response.end('<!doctype html>');
     });
     try {
       await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-      const page = await browser.newPage();
+      const page = await browser.newPage({permissions: ['camera']});
       await page.addInitScript(installMeetingMedia, {
         wakeModule: await readFile(worklet, 'utf8'),
         requireWake: true,
-        wakeCues: {
-          wake: await readFile(wakeAsset, 'base64'), goodbye: await readFile(goodbyeAsset, 'base64'),
-        },
       });
       await page.goto(`http://127.0.0.1:${server.address().port}`);
       await page.setContent('<button hidden>取消静音（Control+Shift+A）</button>' +
@@ -1105,10 +1150,15 @@ def _exercise_chromium_wake_cues(tmp_path, *, restore_legacy_controls=False):
       await enableGuestMicrophone(page);
       assert.ok(await page.getByRole('button', {name: '静音（Control+Shift+A）', exact: true}).isVisible());
       const {
-        sdp, stages, cues, policyIds, sameTrack, outbound, playback, microphone, quickReplyAudible, openedAfterCue,
+        sdp, eyes, syntheticOutput, policyIds, sameTrack, outbound, playback, microphone, quickReplyAudible,
       } = await page.evaluate(async legacy => {
-        const cues = [];
-        const stages = [];
+        let syntheticOutput = 0;
+        let eyeHeight;
+        const roundRect = CanvasRenderingContext2D.prototype.roundRect;
+        CanvasRenderingContext2D.prototype.roundRect = function(x, y, width, height, radius) {
+          eyeHeight = height;
+          return roundRect.call(this, x, y, width, height, radius);
+        };
         let outputGain;
         let microphoneGain;
         const createGain = AudioContext.prototype.createGain;
@@ -1118,21 +1168,9 @@ def _exercise_chromium_wake_cues(tmp_path, *, restore_legacy_controls=False):
           return outputGain = gain;
         };
         const createSource = AudioContext.prototype.createBufferSource;
-        AudioContext.prototype.createBufferSource = function() {
-          const source = createSource.call(this);
-          const connect = source.connect.bind(source);
-          source.connect = destination => {
-            const cue = {
-              routedToMicrophone: destination === microphoneGain,
-              duration: source.buffer.duration,
-              hasSound: source.buffer.getChannelData(0).some(sample => sample !== 0),
-              ended: false,
-            };
-            cues.push(cue);
-            source.addEventListener('ended', () => { cue.ended = true; }, { once: true });
-            return connect(destination);
-          };
-          return source;
+        AudioContext.prototype.createBufferSource = function(...args) {
+          syntheticOutput++;
+          return createSource.apply(this, args);
         };
         let port;
         let workletNode;
@@ -1153,6 +1191,9 @@ def _exercise_chromium_wake_cues(tmp_path, *, restore_legacy_controls=False):
         };
         window.nemoWakeFrame = window.nemoWakeOpened = async () => {};
         const sdp = await window.nemoMeetingAudio.offer();
+        const camera = await navigator.mediaDevices.getUserMedia({video: true});
+        window.nemoMeetingAudio.setActivity('listening');
+        const eyes = [eyeHeight];
         const outbound = [];
         Object.defineProperty(events, 'readyState', { value: 'open' });
         events.send = data => outbound.push(JSON.parse(data).type);
@@ -1166,47 +1207,9 @@ def _exercise_chromium_wake_cues(tmp_path, *, restore_legacy_controls=False):
           };
         }
         const originalTrack = peer.getSenders()[0].track;
-        const gate = (gateOpen, generation, reason) => {
-          if (gateOpen) port.onmessage({ data: { wakeAccepted: true, generation } });
-          port.onmessage({ data: { gateOpen, generation, reason } });
-        };
         const event = (type, fields) => events.dispatchEvent(new MessageEvent('message', {
           data: JSON.stringify({ type, ...fields }),
         }));
-        gate(true, 1, 'wake');
-        stages.push(cues.length);
-        event('input_audio_buffer.speech_started', { item_id: 'request' });
-        event('input_audio_buffer.speech_stopped', { item_id: 'request' });
-        gate(false, 2, 'lock');
-        stages.push(cues.length);
-        event('output_audio_buffer.started', { response_id: 'progress' });
-        event('response.done', { response: { id: 'progress', output: [{ type: 'function_call' }] } });
-        event('output_audio_buffer.stopped', { response_id: 'progress' });
-        stages.push(cues.length);
-        event('output_audio_buffer.started', { response_id: 'reply' });
-        event('output_audio_buffer.stopped', { response_id: 'progress' });
-        stages.push(cues.length);
-        event('output_audio_buffer.stopped', { response_id: 'reply' });
-        event('output_audio_buffer.stopped', { response_id: 'reply' });
-        stages.push(cues.length);
-        gate(true, 3, 'wake');
-        gate(false, 4, 'lock');
-        event('output_audio_buffer.started', { response_id: 'interrupted' });
-        gate(true, 5, 'wake');
-        event('output_audio_buffer.cleared', { response_id: 'interrupted' });
-        event('output_audio_buffer.stopped', { response_id: 'interrupted' });
-        stages.push(cues.length);
-        gate(false, 6, 'timeout');
-        stages.push(cues.length);
-        gate(true, 7, 'wake');
-        event('input_audio_buffer.speech_started', { item_id: 'short-request' });
-        event('input_audio_buffer.speech_stopped', { item_id: 'short-request' });
-        event('output_audio_buffer.started', { response_id: 'short-reply' });
-        const quickReplyAudible = outputGain.gain.value === 1;
-        event('output_audio_buffer.stopped', { response_id: 'short-reply' });
-        stages.push(cues.length);
-        gate(false, 8, 'lock');
-        stages.push(cues.length);
         const setPolicy = (id, required) => new Promise(resolve => {
           window.nemoWakePolicyApplied = async policyId => resolve(policyId);
           window.nemoMeetingAudio.setWakePolicy(id, required);
@@ -1227,15 +1230,22 @@ def _exercise_chromium_wake_cues(tmp_path, *, restore_legacy_controls=False):
         tone.start();
         window.nemoMeetingAudio.setWakeGate('start');
         const activatedGeneration = await activation;
-        const openedAfterCue = cues.at(-1).ended;
+        eyes.push(eyeHeight);
         playback.push(outputGain.gain.value);
         const locked = new Promise(resolve => {
-          window.nemoWakeFrame = async (_pcm, awake) => {
-            if (!awake) resolve();
+          const onmessage = port.onmessage;
+          port.onmessage = message => {
+            onmessage.call(port, message);
+            if (message.data.gateOpen === false) resolve();
           };
         });
-        window.nemoMeetingAudio.setWakeGate('lock', activatedGeneration + 1);
+        event('input_audio_buffer.speech_started', { item_id: 'short-request' });
+        event('input_audio_buffer.speech_stopped', { item_id: 'short-request' });
+        event('output_audio_buffer.started', { response_id: 'short-reply' });
+        const quickReplyAudible = outputGain.gain.value === 1;
+        window.nemoWakeFrame = async () => {};
         await locked;
+        eyes.push(eyeHeight);
         playback.push(outputGain.gain.value);
         tone.stop();
         let releaseFrame;
@@ -1249,11 +1259,9 @@ def _exercise_chromium_wake_cues(tmp_path, *, restore_legacy_controls=False):
         const microphone = [microphoneGain.gain.value];
         await window.nemoMeetingAudio.setRecording(1, true);
         microphone.push(microphoneGain.gain.value);
-        // A wake accepted before the recording switch can still be queued
-        // on the browser side. It must not start another cue while muted.
-        const cuesBeforeLateWake = cues.length;
+        // A wake accepted before the recording switch can still be queued.
         port.onmessage({ data: { wakeAccepted: true, generation: activatedGeneration + 1 } });
-        if (cues.length !== cuesBeforeLateWake) throw new Error('A late wake played a cue while muted.');
+        if (outputGain.gain.value !== 1) throw new Error('Recording applied a stale wake notification.');
         const recordingTone = workletNode.context.createOscillator();
         recordingTone.connect(workletNode);
         recordingTone.start();
@@ -1277,18 +1285,19 @@ def _exercise_chromium_wake_cues(tmp_path, *, restore_legacy_controls=False):
         microphone.push(microphoneGain.gain.value);
         await window.nemoMeetingAudio.setRecording(2, false);
         microphone.push(microphoneGain.gain.value);
-        return { sdp, stages, cues, policyIds, outbound, playback, quickReplyAudible, openedAfterCue,
+        camera.getTracks().forEach(track => track.stop());
+        return { sdp, eyes, syntheticOutput, policyIds, outbound, playback, quickReplyAudible,
           microphone, sameTrack: originalTrack === peer.getSenders()[0].track };
       }, legacyControls === 'true');
       assert.match(sdp, /m=audio/);
-      assert.deepEqual(stages, [1, 1, 1, 1, 2, 4, 5, 6, 7]);
-      assert.ok(cues.every(cue => cue.routedToMicrophone && cue.hasSound));
-      assert.deepEqual(cues.map(cue => Math.round(cue.duration * 1000)), [220, 200, 220, 220, 200, 220, 200, 220]);
+      assert.equal(syntheticOutput, 0);
+      assert.equal(eyes[0], 16);
+      assert.ok(eyes[1] > 60);
+      assert.equal(eyes[2], 16);
       assert.deepEqual(policyIds, [1, 2]);
       assert.ok(sameTrack);
       assert.deepEqual(microphone, [1, 0, 0, 0, 1]);
       assert.ok(quickReplyAudible);
-      assert.ok(openedAfterCue);
       console.log(JSON.stringify({outbound, playback}));
     } finally {
       await browser.close();
@@ -1296,12 +1305,10 @@ def _exercise_chromium_wake_cues(tmp_path, *, restore_legacy_controls=False):
     }
   """
   bridge = Path(meeting_voice.__file__).with_suffix(".mjs")
-  assets = bridge.parents[1] / "assets"
   modules = Path(cli).resolve().parent / "node_modules"
   result = subprocess.run(
     [node, "--input-type=module", "-e", script, "wake-worklet-test",
-     str(bridge), str(bridge.with_name("meeting_wake.mjs")),
-     str(assets / "meeting-wake.opus"), str(assets / "meeting-goodbye.opus"), str(restore_legacy_controls).lower()],
+     str(bridge), str(bridge.with_name("meeting_wake.mjs")), str(restore_legacy_controls).lower()],
     env={**os.environ, "NODE_PATH": os.pathsep.join(filter(None, (str(modules), os.environ.get("NODE_PATH"))))},
     cwd=tmp_path, capture_output=True, text=True, timeout=15,
   )
@@ -1311,12 +1318,12 @@ def _exercise_chromium_wake_cues(tmp_path, *, restore_legacy_controls=False):
   return json.loads(result.stdout)
 
 
-def test_chromium_preserves_playback_on_mention_switch_and_plays_the_next_wake_cue(tmp_path):
-  assert _exercise_chromium_wake_cues(tmp_path) == {"outbound": [], "playback": [1, 1, 0, 1]}
+def test_chromium_shows_wake_with_the_eyes_and_preserves_reply_playback(tmp_path):
+  assert _exercise_chromium_wake(tmp_path) == {"outbound": [], "playback": [1, 1, 0, 1]}
 
 
 def test_control_chromium_legacy_mention_switch_sends_a_control_rejected_by_codex_v3(tmp_path):
-  result = _exercise_chromium_wake_cues(tmp_path, restore_legacy_controls=True)
+  result = _exercise_chromium_wake(tmp_path, restore_legacy_controls=True)
   assert result["outbound"] == ["input_audio_buffer.clear"]
 
 
