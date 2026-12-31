@@ -68,11 +68,10 @@ nemo -v
 
 Meetings in chats with `/mention` off pass audio through as usual. With `/mention` on,
 Nemo waits for **Hi Nemo**, **Hey Nemo**, **你好 Nemo**, or **Nemo Nemo** using a local detector before
-sending meeting audio to Codex. You can pause after the phrase. The window closes when you finish
-speaking your request or after five seconds without speech. Say any wake phrase again to interrupt or
-ask another question.
-Nemo plays a short cue in the meeting when it wakes, then a second cue after its reply or when
-the listening window times out without a request.
+sending meeting audio to Codex. Start your request after the wake cue finishes or the status video
+shows **正在听**. The window closes when you finish speaking your request or after five seconds
+without speech. Say any wake phrase again to interrupt or ask another question.
+Nemo plays a second cue after its reply or when the listening window times out without a request.
 In an active meeting, `/mention on` closes the input until the next wake phrase and
 `@Nemo /mention off` restores direct input on the same call.
 
