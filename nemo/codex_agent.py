@@ -765,10 +765,10 @@ class CodexCodingAgent(CodingAgent):
         if method == "thread/realtime/sdp" and isinstance(sdp, str) and sdp:
           await bridge.answer(sdp)
           break
+    await self._emit_event(on_event, VoiceMediaStartedEvent())
     await self._emit_event(on_event, ProgressEvent(
       kind="thinking", summary="Voice connected to the current Codex conversation.", first=True,
     ))
-    await self._emit_event(on_event, VoiceMediaStartedEvent())
     await self._wait_for_voice_end(connection, active, bridge, on_event)
 
   async def _voice_notification(

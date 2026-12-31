@@ -80,6 +80,13 @@ Install the optional detector in the same environment as Nemo with
 `pip install 'captain-nemo[voice-wake]'` (or `pipx inject captain-nemo 'pocketsphinx>=5.1.1,<6'`).
 If the detector is missing, a protected meeting reports the dependency and keeps its audio private.
 
+Once Codex meeting audio connects, the Working card shows **Leave** and **Mute**.
+Mute switches Nemo to local transcription. Nemo stays in the meeting, silences its
+microphone and cues, and keeps the meeting audio out of Codex. Text goes to the
+meeting transcript card. **Unmute** restores the chat's wake-phrase policy.
+Local transcription requires `whisper-cli` on the Nemo daemon's `PATH` and
+`NEMO_MEETING_WHISPER_MODEL` set to the path of a local multilingual whisper.cpp model.
+
 ### Coding agents
 
 | Agent | Default model | Runtime | Extra requirements |

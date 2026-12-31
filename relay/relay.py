@@ -623,6 +623,7 @@ async def _handle_card_action(event: dict) -> tuple[int, dict]:
     BOT_OWNED_CARD_PREFIXES = (
       "askq:", "model_switch:", "model_picker_submit", "effort_switch:", "effort_picker_submit",
       "session_recall:", "fork_merge:", "fork_drop:", "fork_close:", "fork_open:", "codex_upgrade:",
+      "meeting_voice:",
     )
     if action_text.startswith(BOT_OWNED_CARD_PREFIXES):
         content = f"{toast_verb}: {action_text}"
@@ -638,6 +639,8 @@ async def _handle_card_action(event: dict) -> tuple[int, dict]:
             content = "Reasoning effort selection received"
         elif action_text.startswith("codex_upgrade:"):
             content = "Codex upgrade request received"
+        elif action_text.startswith("meeting_voice:"):
+            content = "Meeting control received"
         return 200, {
             "toast": {"type": toast_type, "content": content},
         }

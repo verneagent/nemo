@@ -7,6 +7,7 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -14,6 +15,7 @@ import pytest
 from nemo import config, group_config
 from nemo.channel import IncomingMessage
 from nemo.lark import api, meeting_voice, meeting_wake, meetings
+from nemo.lark import meeting_transcription
 from nemo.lark_channel import LarkChannel
 
 
@@ -197,7 +199,7 @@ def test_control_browser_launch_without_virtual_output_flag(tmp_path):
   assert "--disable-audio-output" not in options["args"]
 
 
-def _exercise_browser_voice_shutdown(tmp_path, *, leave_control=True):
+def _exercise_browser_voice_shutdown(tmp_path, *, leave_control=True, record_only=False):
   node = shutil.which("node")
   if node is None:
     pytest.skip("Node.js is required to exercise the guest browser bridge")
@@ -217,7 +219,7 @@ def _exercise_browser_voice_shutdown(tmp_path, *, leave_control=True):
     const { appendFileSync } = require('node:fs');
     const record = action => appendFileSync(process.env.NEMO_TEST_GUEST_ACTIONS, action + '\\n');
     let url, browserClosed, waitingForClose, confirmVisible = false, inMeeting = false;
-    let waits = 0;
+    let waits = 0, recording = false, captureId;
     const bindings = new Map();
     const action = (role, name, visible, click) => ({role, name, visible, click});
     const actions = [
@@ -268,10 +270,26 @@ def _exercise_browser_voice_shutdown(tmp_path, *, leave_control=True):
           entry.name !== '挂断' || process.env.NEMO_TEST_LEAVE_CONTROL === '1'
         )));
       },
-      async evaluate(_fn, argument) {
+      async evaluate(fn, argument) {
+        const frame = { parentFrame: () => null, url: () => url };
         if (Number.isInteger(argument?.policyId)) {
-          const frame = { parentFrame: () => null, url: () => url };
           await bindings.get('nemoWakePolicyApplied')({frame}, argument.policyId, argument.policyId);
+        }
+        if (Number.isInteger(argument?.recordingId) || fn.toString().includes('setRecording(0')) {
+          globalThis.window = {nemoMeetingAudio: {
+            async setRecording(recordingId, enabled) {
+              if (!enabled && recording) {
+                await bindings.get('nemoRecordingFrame')({frame}, 'AQA=', captureId, true);
+                record('flushed recording');
+              } else if (!enabled) {
+                return;
+              }
+              recording = enabled;
+              captureId = recordingId;
+              return { recordingId, recording, generation: 3 };
+            },
+          }};
+          return fn(argument);
         }
         if (argument === undefined) return 'v=offer';
       },
@@ -312,7 +330,20 @@ def _exercise_browser_voice_shutdown(tmp_path, *, leave_control=True):
         process.stdin.write(b'{"policyId":2,"requireWake":false}\n')
         await process.stdin.drain()
         assert json.loads(await process.stdout.readline()) == {"policyId": 2, "generation": 2}
+        if record_only:
+          process.stdin.write(b'{"recordingId":1,"recording":true}\n')
+          await process.stdin.drain()
+          assert json.loads(await process.stdout.readline()) == {
+            "recordingId": 1, "recording": True, "generation": 3,
+          }
         process.stdin.close()
+        if record_only:
+          assert json.loads(await process.stdout.readline()) == {
+            "recordingAudio": "AQA=", "captureId": 1, "final": True,
+          }
+          assert json.loads(await process.stdout.readline()) == {
+            "recordingId": 0, "recording": False, "generation": 3,
+          }
         assert json.loads(await process.stdout.readline()) == {"status": "closed"}
         assert await process.wait() == 0
         return trace.read_text().splitlines(), (await process.stderr.read()).decode()
@@ -334,6 +365,12 @@ def test_control_stopping_voice_without_a_leave_control_only_closes_the_browser(
   actions, errors = _exercise_browser_voice_shutdown(tmp_path, leave_control=False)
   assert actions == ["closed browser"]
   assert "Could not confirm leaving Lark meeting" in errors
+
+
+def test_browser_flushes_recording_before_leaving_the_meeting(tmp_path):
+  actions, errors = _exercise_browser_voice_shutdown(tmp_path, record_only=True)
+  assert actions == ["flushed recording", "left meeting", "closed browser"]
+  assert errors == ""
 
 
 def test_local_wake_detector_loads_full_phrases():
@@ -532,6 +569,247 @@ def test_control_without_live_policy_messages_audio_keeps_passing_through():
   assert result == {"levels": [[0.25, 0.5]] * 5, "ids": [], "packets": 0}
 
 
+def _recording_worklet_levels(*, bypass_recording_gate=False, bypass_unmute_barrier=False):
+  node = shutil.which("node")
+  if node is None:
+    pytest.skip("Node.js is required to exercise recording-only audio")
+  script = r"""
+    import { pathToFileURL } from 'node:url';
+    const events = [];
+    let Worklet;
+    globalThis.sampleRate = 48000;
+    globalThis.currentFrame = 0;
+    globalThis.registerProcessor = (_name, processor) => { Worklet = processor; };
+    globalThis.AudioWorkletProcessor = class {
+      constructor() { this.port = { postMessage: event => events.push(event) }; }
+    };
+    await import(pathToFileURL(process.argv[2]));
+    const gate = new Worklet({ processorOptions: { requireWake: false } });
+    const send = data => gate.port.onmessage({data});
+    const chunk = () => {
+      const original = gate.recording;
+      if (process.argv[3] === 'true') gate.recording = false;
+      const output = new Float32Array(2880);
+      gate.process([[new Float32Array(output.length).fill(0.25)]], [[output]]);
+      gate.recording = original;
+      currentFrame += output.length;
+      return output[0];
+    };
+    const levels = [chunk()];
+    send({recordingId: 1, recording: true});
+    levels.push(chunk());
+    send({command: 'policy', policyId: 1, requireWake: false});
+    levels.push(chunk());
+    levels.push(chunk());
+    if (process.argv[4] === 'true') gate.preparedUnmute = 2;
+    send({recordingId: 2, recording: false});
+    levels.push(chunk());
+    send({recordingId: 2, recording: true, prepareUnmute: true});
+    levels.push(chunk());
+    send({recordingId: 2, recording: false});
+    levels.push(chunk());
+    send({recordingId: 3, recording: true});
+    levels.push(chunk());
+    send({recordingId: 0, recording: false, closing: true});
+    levels.push(chunk());
+    console.log(JSON.stringify({levels,
+      packets: events.flatMap(event => event.recordingAudio?.byteLength ?? []),
+      acknowledgements: events.flatMap(event => event.recordingId ?? [])}));
+  """
+  worklet = Path(meeting_voice.__file__).with_name("meeting_wake.mjs")
+  result = subprocess.run(
+    [node, "--input-type=module", "-e", script, "recording-gate", str(worklet),
+     str(bypass_recording_gate).lower(), str(bypass_unmute_barrier).lower()],
+    capture_output=True, text=True, timeout=10, check=True,
+  )
+  return json.loads(result.stdout)
+
+
+def test_recording_only_keeps_pcm_local_and_flushes_on_unmute_and_leave():
+  assert _recording_worklet_levels() == {
+    "levels": [0.25, 0, 0, 0, 0, 0, 0.25, 0, 0],
+    "packets": [3840, 3840, 1920, 1920], "acknowledgements": [1, 2, 2, 3, 0],
+  }
+
+
+def test_control_without_recording_gate_sends_muted_speech_to_codex():
+  result = _recording_worklet_levels(bypass_recording_gate=True)
+  assert result["levels"] == [0.25] * 8 + [0]
+
+
+def test_control_without_unmute_barrier_passes_speech_before_preparation():
+  result = _recording_worklet_levels(bypass_unmute_barrier=True)
+  assert result["levels"][4] == 0.25
+
+
+def test_recording_frames_go_to_offline_whisper_and_are_drained_at_hangup(monkeypatch, tmp_path):
+  executable = tmp_path / "whisper-cli"
+  executable.write_text(f"#!{sys.executable}\n" + """
+import sys
+from pathlib import Path
+import wave
+args = sys.argv
+with wave.open(args[args.index('-f') + 1]) as audio:
+    assert (audio.getnchannels(), audio.getsampwidth(), audio.getframerate()) == (1, 2, 16000)
+    assert audio.readframes(10) == b'\\x01\\x00' * 10
+Path(args[args.index('-of') + 1] + '.txt').write_text('仅在本地转写')
+""", encoding="utf-8")
+  executable.chmod(0o700)
+  model = tmp_path / "model.bin"
+  model.touch()
+  monkeypatch.setenv("PATH", str(tmp_path))
+  monkeypatch.setenv("NEMO_MEETING_WHISPER_MODEL", str(model))
+
+  async def run():
+    bridge = meeting_voice.LarkVoiceBridge(LINK)
+    received = asyncio.Queue()
+    written = asyncio.Queue()
+    monkeypatch.setattr(bridge, "_read_process", received.get)
+    monkeypatch.setattr(bridge, "_write", written.put)
+    texts = []
+    reader = asyncio.create_task(bridge._read_output())
+    try:
+      mute = asyncio.create_task(bridge.set_recording_only(True, texts.append))
+      assert await written.get() == {"recordingId": 1, "recording": True}
+      assert not mute.done()
+      received.put_nowait({"recordingId": 1, "recording": True, "generation": 1})
+      await mute
+      received.put_nowait({
+        "recordingAudio": base64.b64encode(b"\x01\x00" * 10).decode(), "captureId": 1, "final": True,
+      })
+      received.put_nowait({"recordingId": 0, "recording": False, "generation": 2})
+      received.put_nowait({"status": "closed"})
+      assert not await bridge.finish_recording()
+      assert texts == ["仅在本地转写"]
+      assert await bridge._read() == {"status": "closed"}
+    finally:
+      reader.cancel()
+      await asyncio.gather(reader, return_exceptions=True)
+
+  asyncio.run(asyncio.wait_for(run(), timeout=3))
+
+
+def _exercise_unmute_barrier(monkeypatch, *, skip_barrier=False, acknowledge=False):
+  async def run():
+    bridge = meeting_voice.LarkVoiceBridge(LINK)
+    bridge._recording = True
+    sent = []
+    monkeypatch.setattr(meeting_voice, "_RECORDING_ACK_TIMEOUT", 0.01)
+
+    async def write(frame):
+      sent.append(frame)
+      prepare = frame.get("prepareUnmute", False)
+      if acknowledge or not prepare:
+        bridge._recording_reply.set_result({
+          "generation": 2, "recording": frame["recording"], "prepared": prepare,
+        })
+
+    monkeypatch.setattr(bridge, "_write", write)
+    if skip_barrier:
+      apply = bridge._apply_recording
+
+      async def without_barrier(enabled, *, prepare=False):
+        if not prepare:
+          await apply(enabled)
+
+      monkeypatch.setattr(bridge, "_apply_recording", without_barrier)
+    try:
+      await bridge.set_recording_only(False)
+    except RuntimeError as exc:
+      assert "仍处于静音" in str(exc)
+    return bridge._recording, sent
+
+  return asyncio.run(run())
+
+
+def test_unmute_requires_the_recording_barrier_to_be_acknowledged(monkeypatch):
+  muted, sent = _exercise_unmute_barrier(monkeypatch)
+  assert muted
+  assert sent == [{"recordingId": 1, "recording": True, "prepareUnmute": True}]
+
+
+def test_unmute_commits_after_the_recording_barrier(monkeypatch):
+  muted, sent = _exercise_unmute_barrier(monkeypatch, acknowledge=True)
+  assert not muted
+  assert sent == [
+    {"recordingId": 1, "recording": True, "prepareUnmute": True},
+    {"recordingId": 1, "recording": False},
+  ]
+
+
+def test_control_skipping_the_recording_barrier_sends_an_unconfirmed_unmute(monkeypatch):
+  muted, sent = _exercise_unmute_barrier(monkeypatch, skip_barrier=True)
+  assert not muted
+  assert sent == [{"recordingId": 1, "recording": False}]
+
+
+def test_unknown_unmute_commit_closes_the_connection(monkeypatch):
+  async def run():
+    bridge = meeting_voice.LarkVoiceBridge(LINK)
+    bridge._recording = True
+    monkeypatch.setattr(meeting_voice, "_RECORDING_ACK_TIMEOUT", 0.01)
+    close = AsyncMock()
+    monkeypatch.setattr(bridge, "close", close)
+
+    async def write(frame):
+      if frame.get("prepareUnmute"):
+        bridge._recording_reply.set_result({"recording": True, "prepared": True, "generation": 1})
+
+    monkeypatch.setattr(bridge, "_write", write)
+    with pytest.raises(RuntimeError, match="已关闭会议语音连接"):
+      await bridge.set_recording_only(False)
+    close.assert_awaited_once()
+
+  asyncio.run(run())
+
+
+def _exercise_transcription_backlog(monkeypatch, tmp_path, *, bounded=True):
+  model = tmp_path / "model.bin"
+  model.touch()
+  with monkeypatch.context() as patch:
+    patch.setenv("NEMO_MEETING_WHISPER_MODEL", str(model))
+    patch.setattr(shutil, "which", lambda _: "/test/whisper-cli")
+    if not bounded:
+      patch.setattr(meeting_transcription, "_MAX_PENDING_CHUNKS", 0)
+    transcript = meeting_transcription.LocalMeetingTranscript()
+  text = []
+
+  async def run():
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def transcribe(_pcm):
+      started.set()
+      await release.wait()
+      return "speech"
+
+    monkeypatch.setattr(transcript, "_transcribe", transcribe)
+    on_text = text.append
+    transcript.add(b"\x01\x00", on_text)
+    transcript.flush()
+    await started.wait()
+    count = meeting_transcription._MAX_PENDING_CHUNKS + 2
+    for _ in range(count):
+      transcript.add(b"\x01\x00", on_text)
+      transcript.flush()
+    release.set()
+    return await transcript.finish(), len(text)
+
+  return asyncio.run(run())
+
+
+def test_local_transcription_bounds_a_slow_whisper_queue(monkeypatch, tmp_path):
+  assert _exercise_transcription_backlog(monkeypatch, tmp_path) == (
+    True, meeting_transcription._MAX_PENDING_CHUNKS + 1,
+  )
+
+
+def test_control_unbounded_whisper_queue_accepts_every_chunk(monkeypatch, tmp_path):
+  assert _exercise_transcription_backlog(monkeypatch, tmp_path, bounded=False) == (
+    False, meeting_transcription._MAX_PENDING_CHUNKS + 3,
+  )
+
+
 def test_meeting_wake_policy_acknowledgements_use_the_existing_bridge(monkeypatch):
   async def run():
     bridge = meeting_voice.LarkVoiceBridge(LINK)
@@ -679,20 +957,16 @@ def _exercise_chromium_wake_cues(tmp_path, *, restore_legacy_controls=False):
         },
       });
       await page.goto(`http://127.0.0.1:${server.address().port}`);
-      const { sdp, stages, cues, policyIds, sameTrack, outbound, playback } = await page.evaluate(async legacy => {
-        const destinations = [];
+      const { sdp, stages, cues, policyIds, sameTrack, outbound, playback, microphone } = await page.evaluate(async legacy => {
         const cues = [];
         const stages = [];
         let outputGain;
+        let microphoneGain;
         const createGain = AudioContext.prototype.createGain;
         AudioContext.prototype.createGain = function() {
-          return outputGain = createGain.call(this);
-        };
-        const createDestination = AudioContext.prototype.createMediaStreamDestination;
-        AudioContext.prototype.createMediaStreamDestination = function() {
-          const destination = createDestination.call(this);
-          destinations.push(destination);
-          return destination;
+          const gain = createGain.call(this);
+          microphoneGain ??= gain;
+          return outputGain = gain;
         };
         const createSource = AudioContext.prototype.createBufferSource;
         AudioContext.prototype.createBufferSource = function() {
@@ -700,7 +974,7 @@ def _exercise_chromium_wake_cues(tmp_path, *, restore_legacy_controls=False):
           const connect = source.connect.bind(source);
           source.connect = destination => {
             cues.push({
-              destination: destinations.indexOf(destination),
+              routedToMicrophone: destination === microphoneGain,
               duration: source.buffer.duration,
               hasSound: source.buffer.getChannelData(0).some(sample => sample !== 0),
             });
@@ -807,15 +1081,50 @@ def _exercise_chromium_wake_cues(tmp_path, *, restore_legacy_controls=False):
         await locked;
         playback.push(outputGain.gain.value);
         tone.stop();
+        let releaseFrame;
+        const frameBlocked = new Promise(resolve => { releaseFrame = resolve; });
+        const frameReceived = new Promise(resolve => {
+          window.nemoRecordingFrame = () => {
+            resolve();
+            return frameBlocked;
+          };
+        });
+        const microphone = [microphoneGain.gain.value];
+        await window.nemoMeetingAudio.setRecording(1, true);
+        microphone.push(microphoneGain.gain.value);
+        const recordingTone = workletNode.context.createOscillator();
+        recordingTone.connect(workletNode);
+        recordingTone.start();
+        await frameReceived;
+        let workletPrepared;
+        const prepared = new Promise(resolve => { workletPrepared = resolve; });
+        const onmessage = port.onmessage;
+        port.onmessage = message => {
+          onmessage.call(port, message);
+          if (message.data.prepared) workletPrepared();
+        };
+        let barrierReturned = false;
+        const barrier = window.nemoMeetingAudio.setRecording(2, true, false, true)
+          .then(() => { barrierReturned = true; });
+        await prepared;
+        if (barrierReturned) throw new Error('Unmute preparation completed before the recorder caught up.');
+        microphone.push(microphoneGain.gain.value);
+        recordingTone.stop();
+        releaseFrame();
+        await barrier;
+        microphone.push(microphoneGain.gain.value);
+        await window.nemoMeetingAudio.setRecording(2, false);
+        microphone.push(microphoneGain.gain.value);
         return { sdp, stages, cues, policyIds, outbound, playback,
-          sameTrack: originalTrack === peer.getSenders()[0].track };
+          microphone, sameTrack: originalTrack === peer.getSenders()[0].track };
       }, legacyControls === 'true');
       assert.match(sdp, /m=audio/);
       assert.deepEqual(stages, [1, 1, 1, 1, 2, 4, 5, 6, 7]);
-      assert.ok(cues.every(cue => cue.destination === 0 && cue.hasSound));
+      assert.ok(cues.every(cue => cue.routedToMicrophone && cue.hasSound));
       assert.deepEqual(cues.map(cue => Math.round(cue.duration * 1000)), [220, 200, 220, 220, 200, 220, 200, 220]);
       assert.deepEqual(policyIds, [1, 2]);
       assert.ok(sameTrack);
+      assert.deepEqual(microphone, [1, 0, 0, 0, 1]);
       console.log(JSON.stringify({outbound, playback}));
     } finally {
       await browser.close();

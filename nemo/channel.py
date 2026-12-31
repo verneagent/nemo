@@ -39,6 +39,12 @@ class MeetingVoiceTool(Protocol):
 
   async def reconfigure_wake(self, *, require_wake: bool) -> None: ...
 
+  async def set_recording_only(
+    self, enabled: bool, on_text: Callable[[str], None] | None = None,
+  ) -> None: ...
+
+  async def finish_recording(self) -> bool: ...
+
 
 @dataclass
 class PendingQuestion:
