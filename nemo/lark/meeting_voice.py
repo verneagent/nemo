@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 import json
 import logging
@@ -204,7 +204,7 @@ class LarkVoiceBridge:
     except (OSError, RuntimeError, TimeoutError) as exc:
       log.debug("Could not lock the Lark meeting voice input: %s", exc)
 
-  async def wait_closed(self, on_wake: Callable[[], Awaitable[None]]) -> None:
+  async def wait_closed(self) -> None:
     pending_activation: int | None = None
     while True:
       frame = await self._read()
@@ -217,7 +217,6 @@ class LarkVoiceBridge:
           self._last_opened_generation = opened
           pending_activation = None
           log.debug("Lark meeting wake gate opened (generation=%d)", opened)
-          await on_wake()
         continue
       encoded, awake, generation = frame.get("wakeAudio"), frame.get("awake"), frame.get("generation")
       captured_at = frame.get("capturedAt")
