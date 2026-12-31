@@ -324,11 +324,6 @@ export function installMeetingMedia({ wakeModule = '', wakeCues = {}, requireWak
         wakeSession = undefined;
         playCue(goodbyeCue);
       };
-      const finishReplyIfReady = () => {
-        if (wakeGeneration === undefined && wakeSession?.responseStopped && !wakeSession.callsTool) {
-          finishWakeSession();
-        }
-      };
       if (wakeModule) {
         const moduleUrl = URL.createObjectURL(new Blob([wakeModule], { type: 'text/javascript' }));
         try {
@@ -389,7 +384,7 @@ export function installMeetingMedia({ wakeModule = '', wakeCues = {}, requireWak
             if (recording || recordingChange) return;
             wakeGeneration = data.gateOpen ? data.generation : undefined;
             if (data.gateOpen) {
-              wakeSession = { heardSpeech: false, responseId: null, responseStopped: false, callsTool: false };
+              wakeSession = { heardSpeech: false, responseId: null, callsTool: false };
               playCue(wakeCue);
               // The daemon interrupts any active Codex turn after this acknowledgement.
               void window.nemoWakeOpened(data.activationGeneration).catch(error =>
@@ -400,7 +395,6 @@ export function installMeetingMedia({ wakeModule = '', wakeCues = {}, requireWak
               finishWakeSession();
             }
             wakeOutput.gain.value = data.gateOpen ? 0 : 1;
-            finishReplyIfReady();
             return;
           }
           const { pcm, awake, generation, capturedAt } = data;
@@ -439,11 +433,7 @@ export function installMeetingMedia({ wakeModule = '', wakeCues = {}, requireWak
         if (type === 'input_audio_buffer.speech_started' && typeof itemId === 'string' && wakeGeneration !== undefined) {
           if (voiceItems.size >= 8) voiceItems.delete(voiceItems.keys().next().value);
           voiceItems.set(itemId, wakeGeneration);
-          if (wakeSession) {
-            wakeSession.heardSpeech = true;
-            wakeSession.responseId = null;
-            wakeSession.responseStopped = false;
-          }
+          if (wakeSession) wakeSession.heardSpeech = true;
         } else if (type === 'input_audio_buffer.speech_stopped' && voiceItems.has(itemId)) {
           const generation = voiceItems.get(itemId);
           voiceItems.delete(itemId);
@@ -452,15 +442,13 @@ export function installMeetingMedia({ wakeModule = '', wakeCues = {}, requireWak
         } else if (type === 'output_audio_buffer.started') {
           if (wakeSession?.heardSpeech && typeof event.response_id === 'string') {
             wakeSession.responseId = event.response_id;
-            wakeSession.responseStopped = false;
             wakeSession.callsTool = false;
           }
         } else if (type === 'response.done' && wakeSession?.responseId && event.response?.id === wakeSession.responseId) {
           wakeSession.callsTool = event.response.output?.some(item => item.type === 'function_call');
-        } else if (type === 'output_audio_buffer.stopped' &&
-            wakeSession?.responseId && event.response_id === wakeSession.responseId) {
-          wakeSession.responseStopped = true;
-          finishReplyIfReady();
+        } else if (type === 'output_audio_buffer.stopped' && wakeGeneration === undefined &&
+            wakeSession?.responseId && !wakeSession.callsTool && event.response_id === wakeSession.responseId) {
+          finishWakeSession();
         }
       });
       realtime.addEventListener('track', ({track}) => {

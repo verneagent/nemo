@@ -13,7 +13,6 @@ class MeetingWakeInput extends AudioWorkletProcessor {
     this.tracking = false;
     this.generation = 0;
     this.deadline = 0;
-    this.lockAt = 0;
     this.closedAt = -1;
     this.phase = 0;
     this.sum = 0;
@@ -63,14 +62,13 @@ class MeetingWakeInput extends AudioWorkletProcessor {
       if (!this.requireWake || this.recording || this.closed) return;
       const sameWindow = data.generation === this.generation;
       const recentAudio = data.capturedAt <= currentFrame && currentFrame - data.capturedAt <= sampleRate;
-      if (data.command === 'lock' && sameWindow && this.deadline) this.requestLock();
+      if (data.command === 'lock' && sameWindow && this.deadline) this.changeGate(false, 'lock');
       else if (data.command === 'wake' && recentAudio && (sameWindow || (
         !this.deadline && data.generation === this.generation - 1 && data.capturedAt <= this.closedAt
       ))) {
         this.changeGate(true, 'wake', data.generation);
       } else if (data.command === 'extend' && sameWindow && recentAudio && currentFrame < this.deadline) {
         this.deadline = data.capturedAt + 5 * sampleRate;
-        if (this.lockAt) this.lockAt = Math.max(this.lockAt, data.capturedAt + sampleRate);
       }
     };
   }
@@ -78,12 +76,6 @@ class MeetingWakeInput extends AudioWorkletProcessor {
   allocatePacket() {
     this.packet = new DataView(new ArrayBuffer(packetSamples * 2));
     this.offset = 0;
-  }
-
-  requestLock() {
-    // Realtime can end an item on a brief pause while the speaker continues.
-    // Let local speech extend the window until there has been time to resume.
-    if (!this.lockAt) this.lockAt = currentFrame + sampleRate;
   }
 
   changeGate(open, reason, activationGeneration) {
@@ -95,7 +87,6 @@ class MeetingWakeInput extends AudioWorkletProcessor {
 
   nextGeneration() {
     this.generation++;
-    this.lockAt = 0;
     this.phase = this.sum = this.count = this.offset = 0;
   }
 
@@ -105,13 +96,11 @@ class MeetingWakeInput extends AudioWorkletProcessor {
 
   process(inputs, outputs) {
     if (this.closed) return true;
-    if (this.lockAt && currentFrame >= this.lockAt) this.changeGate(false, 'lock');
-    else if (this.deadline && currentFrame >= this.deadline) this.changeGate(false, 'timeout');
+    if (this.deadline && currentFrame >= this.deadline) this.changeGate(false, 'timeout');
     const input = inputs[0];
     if (!input[0]) return true;
     if (!this.recording && (!this.requireWake || this.deadline)) {
-      const length = this.requireWake
-        ? Math.min(this.deadline, this.lockAt || this.deadline) - currentFrame : input[0].length;
+      const length = this.requireWake ? this.deadline - currentFrame : input[0].length;
       for (const [index, output] of outputs[0].entries()) {
         output.set((input[index] ?? input[0]).subarray(0, length));
       }
