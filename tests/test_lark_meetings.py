@@ -374,7 +374,7 @@ def test_control_without_hey_nemo_duration_guard_accepts_a_short_match(
   assert detector.process(bytes(detector.packet_bytes), awake=False, generation=0) == "wake"
 
 
-def test_meeting_wake_gate_never_forwards_audio_before_wake_or_after_relock():
+def _exercise_meeting_wake_gate(*, immediate_lock=False):
   node = shutil.which("node")
   if node is None:
     pytest.skip("Node.js is required to exercise the meeting wake gate")
@@ -390,6 +390,9 @@ def test_meeting_wake_gate_never_forwards_audio_before_wake_or_after_relock():
       constructor() { this.port = {postMessage: event => events.push(event)}; }
     };
     await import(pathToFileURL(process.argv[2]));
+    if (process.argv[3] === 'true') {
+      Worklet.prototype.requestLock = function() { this.changeGate(false, 'lock'); };
+    }
     const gate = new Worklet();
     function send(command, generation, capturedAt = currentFrame) {
       gate.port.onmessage({data:{command, generation, capturedAt}});
@@ -424,20 +427,40 @@ def test_meeting_wake_gate_never_forwards_audio_before_wake_or_after_relock():
     assert.equal(events.at(-1).generation, openGeneration + 3);
     send('lock', openGeneration + 2);
     assert.equal(chunk()[0], 0.25);
-    const freshWakeFrame = currentFrame;
     send('lock', openGeneration + 3);
+    const duringPause = [chunk()[0]];
+    chunk(0, 36000);
+    duringPause.push(chunk()[0]);
+    send('extend', openGeneration + 3);
+    chunk(0, 36000);
+    duringPause.push(chunk()[0]);
+    const freshWakeFrame = currentFrame;
+    chunk(0, 15000);
     assert.ok(silent(chunk()));
-    assert.equal(events.at(-1).gateOpen, false);
+    assert.equal(events.findLast(event => typeof event.gateOpen === 'boolean').gateOpen, false);
     send('wake', openGeneration + 3, freshWakeFrame);
-    assert.equal(chunk()[0], 0.25);
-    assert.equal(events.at(-1).activationGeneration, openGeneration + 3);
+    const reopened = events.at(-1).activationGeneration === openGeneration + 3;
+    console.log(JSON.stringify({duringPause, reopened, afterWake: chunk()[0]}));
   """
   worklet = Path(meeting_voice.__file__).with_name("meeting_wake.mjs")
   result = subprocess.run(
-    [node, "--input-type=module", "-e", script, "wake-gate-test", str(worklet)],
+    [node, "--input-type=module", "-e", script, "wake-gate-test", str(worklet), str(immediate_lock).lower()],
     capture_output=True, text=True, timeout=10,
   )
   assert result.returncode == 0, result.stderr
+  return json.loads(result.stdout)
+
+
+def test_meeting_wake_gate_stays_open_when_speech_continues_after_a_realtime_stop():
+  assert _exercise_meeting_wake_gate() == {
+    "duringPause": [0.25, 0.25, 0.25], "reopened": True, "afterWake": 0.25,
+  }
+
+
+def test_control_immediate_realtime_stop_discards_continued_speech():
+  assert _exercise_meeting_wake_gate(immediate_lock=True) == {
+    "duringPause": [0, 0, 0], "reopened": False, "afterWake": 0,
+  }
 
 
 def _exercise_live_wake_policy(*, apply_policy):
@@ -588,6 +611,44 @@ def test_meeting_voice_relocks_current_speech_after_an_abandoned_window(monkeypa
   asyncio.run(run())
 
 
+async def _wake_attempts_after_stale_audio(monkeypatch, *, mark_open_before_ack=False):
+  bridge = meeting_voice.LarkVoiceBridge(LINK, require_wake=True)
+  bridge._wake_detector = Mock(packet_bytes=2, process=Mock(return_value="wake"))
+  pcm = base64.b64encode(b"\x00\x00").decode()
+  frame = {"wakeAudio": pcm, "awake": False, "generation": 0}
+  writes = []
+  received = asyncio.Queue()
+  # The worklet ignores the first command because the packet is stale. Only
+  # the second attempt, in the same closed window, can get an acknowledgement.
+  received.put_nowait({**frame, "capturedAt": 4800})
+  received.put_nowait({**frame, "capturedAt": 144000})
+  received.put_nowait({"status": "closed"})
+
+  async def write(command):
+    writes.append(command)
+    if mark_open_before_ack:
+      bridge._last_opened_generation = command["generation"]
+    if command["capturedAt"] == 144000:
+      received.get_nowait()
+      received.put_nowait({"wakeOpened": 0})
+      received.put_nowait({**frame, "capturedAt": 149760})
+      received.put_nowait({"status": "closed"})
+
+  monkeypatch.setattr(bridge, "_read", received.get)
+  monkeypatch.setattr(bridge, "_write", write)
+  on_wake = AsyncMock()
+  await bridge.wait_closed(on_wake)
+  return [command["capturedAt"] for command in writes], on_wake.await_count
+
+
+def test_meeting_can_wake_again_after_a_detection_on_stale_audio(monkeypatch):
+  assert asyncio.run(_wake_attempts_after_stale_audio(monkeypatch)) == ([4800, 144000], 1)
+
+
+def test_control_counting_unacknowledged_wake_as_open_blocks_a_retry(monkeypatch):
+  assert asyncio.run(_wake_attempts_after_stale_audio(monkeypatch, mark_open_before_ack=True)) == ([4800], 0)
+
+
 def _exercise_chromium_wake_cues(tmp_path, *, restore_legacy_controls=False):
   node, cli = shutil.which("node"), shutil.which("playwright-cli")
   if node is None or cli is None:
@@ -708,6 +769,14 @@ def _exercise_chromium_wake_cues(tmp_path, *, restore_legacy_controls=False):
         stages.push(cues.length);
         gate(false, 6, 'timeout');
         stages.push(cues.length);
+        gate(true, 7, 'wake');
+        event('input_audio_buffer.speech_started', { item_id: 'short-request' });
+        event('input_audio_buffer.speech_stopped', { item_id: 'short-request' });
+        event('output_audio_buffer.started', { response_id: 'short-reply' });
+        event('output_audio_buffer.stopped', { response_id: 'short-reply' });
+        stages.push(cues.length);
+        gate(false, 8, 'lock');
+        stages.push(cues.length);
         const setPolicy = (id, required) => new Promise(resolve => {
           window.nemoWakePolicyApplied = async policyId => resolve(policyId);
           window.nemoMeetingAudio.setWakePolicy(id, required);
@@ -742,9 +811,9 @@ def _exercise_chromium_wake_cues(tmp_path, *, restore_legacy_controls=False):
           sameTrack: originalTrack === peer.getSenders()[0].track };
       }, legacyControls === 'true');
       assert.match(sdp, /m=audio/);
-      assert.deepEqual(stages, [1, 1, 1, 1, 2, 4, 5]);
+      assert.deepEqual(stages, [1, 1, 1, 1, 2, 4, 5, 6, 7]);
       assert.ok(cues.every(cue => cue.destination === 0 && cue.hasSound));
-      assert.deepEqual(cues.map(cue => Math.round(cue.duration * 1000)), [220, 200, 220, 220, 200, 220]);
+      assert.deepEqual(cues.map(cue => Math.round(cue.duration * 1000)), [220, 200, 220, 220, 200, 220, 200, 220]);
       assert.deepEqual(policyIds, [1, 2]);
       assert.ok(sameTrack);
       console.log(JSON.stringify({outbound, playback}));
