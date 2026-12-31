@@ -17,6 +17,7 @@ export function installMeetingMedia({ wakeModule = '', wakeCues = {}, requireWak
   const sources = new Map();
   let audio;
   let microphone;
+  let microphoneGain;
   let camera;
   let activity = 'connecting';
   let detail = '';
@@ -26,8 +27,12 @@ export function installMeetingMedia({ wakeModule = '', wakeCues = {}, requireWak
   let codexSpeechMeter;
   let wakeInput;
   let wakeOutput;
+  let wakeRequired = requireWake;
   let wakeGeneration;
   let wakeSession;
+  let recording = false;
+  let recordingChange;
+  let recordingFrames = Promise.resolve();
   let playingCue;
   let nativeSpeechBoundaries = false;
   const voiceItems = new Map();
@@ -143,7 +148,10 @@ export function installMeetingMedia({ wakeModule = '', wakeCues = {}, requireWak
       context.textAlign = 'start';
       context.fillText('Nemo', 40, 52);
       context.textAlign = 'center';
-      const caption = pose === 'speaking' && activity === 'reasoning' ? '' : captions[activity];
+      let caption = pose === 'speaking' && activity === 'reasoning' ? '' : captions[activity];
+      if (activity === 'listening' && wakeRequired && pose !== 'speaking') {
+        caption = wakeGeneration === undefined ? '等待唤醒' : '正在听';
+      }
       if (caption) {
         context.fillStyle = '#f8fafc';
         context.font = `700 ${progressFont}`;
@@ -170,7 +178,11 @@ export function installMeetingMedia({ wakeModule = '', wakeCues = {}, requireWak
 
   function getMicrophone() {
     audio ??= new AudioContext();
-    microphone ??= audio.createMediaStreamDestination();
+    if (!microphone) {
+      microphone = audio.createMediaStreamDestination();
+      microphoneGain = audio.createGain();
+      microphoneGain.connect(microphone);
+    }
     void audio.resume().catch(() => {});
     return microphone;
   }
@@ -182,16 +194,28 @@ export function installMeetingMedia({ wakeModule = '', wakeCues = {}, requireWak
       console.warn('Could not decode Lark wake cue:', error.message));
   }
 
-  function playCue(buffer) {
-    playingCue?.stop();
-    if (!buffer) return;
+  function stopCue() {
+    const source = playingCue;
+    playingCue = undefined;
+    source?.stop();
+  }
+
+  function playCue(buffer, onEnded) {
+    stopCue();
+    if (!buffer) {
+      onEnded?.();
+      return;
+    }
     const source = audio.createBufferSource();
     source.buffer = buffer;
     // Cues are audible to the meeting through the virtual microphone only.
-    source.connect(microphone);
+    source.connect(microphoneGain);
     source.onended = () => {
       source.disconnect();
-      if (playingCue === source) playingCue = undefined;
+      if (playingCue === source) {
+        playingCue = undefined;
+        onEnded?.();
+      }
     };
     playingCue = source;
     source.start();
@@ -274,6 +298,19 @@ export function installMeetingMedia({ wakeModule = '', wakeCues = {}, requireWak
   }
 
   window.nemoMeetingAudio = {
+    async setRecording(recordingId, enabled, closing = false, prepareUnmute = false) {
+      if (!wakeInput) throw new Error('The meeting audio gate is unavailable.');
+      if (closing && !recording && !recordingChange) return;
+      if (enabled || closing) {
+        microphoneGain.gain.value = 0;
+        stopCue();
+      }
+      recordingChange?.reject(new Error('Recording mode was superseded.'));
+      return new Promise((resolve, reject) => {
+        recordingChange = { id: recordingId, resolve, reject, closing, prepareUnmute };
+        wakeInput.port.postMessage({ recordingId, recording: enabled, closing, prepareUnmute });
+      });
+    },
     setWakePolicy(policyId, requireWake) {
       if (!wakeInput) throw new Error('The meeting audio gate is unavailable.');
       wakeInput.port.postMessage({ command: 'policy', policyId, requireWake });
@@ -328,32 +365,74 @@ export function installMeetingMedia({ wakeModule = '', wakeCues = {}, requireWak
           URL.revokeObjectURL(moduleUrl);
         }
         wakeOutput = audio.createGain();
-        wakeOutput.connect(microphone);
+        wakeOutput.connect(microphoneGain);
         wakeInput = new AudioWorkletNode(audio, 'nemo-meeting-wake-input', {
           channelCount: 2, channelCountMode: 'explicit', outputChannelCount: [2],
           processorOptions: { requireWake },
         });
         wakeInput.port.onmessage = ({data}) => {
-          if (Number.isInteger(data.policyId)) {
+          if (data.recordingAudio) {
+            const encoded = btoa(String.fromCharCode(...new Uint8Array(data.recordingAudio)));
+            recordingFrames = recordingFrames
+              .then(() => window.nemoRecordingFrame(encoded, data.captureId, data.final))
+              .catch(error => console.warn('Could not pass Lark audio to the local recorder:', error.message));
+            return;
+          }
+          if (Number.isInteger(data.recordingId)) {
+            if (recordingChange?.id !== data.recordingId
+                || recordingChange.prepareUnmute !== (data.prepared === true)) return;
+            const { resolve, closing } = recordingChange;
+            recordingChange = undefined;
+            if (data.prepared) {
+              // Keep capturing with both voice paths closed until the daemon
+              // receives this barrier and explicitly commits the switch.
+              void recordingFrames.then(() => resolve(data));
+              return;
+            }
+            recording = data.recording;
             wakeGeneration = undefined;
             wakeSession = undefined;
             nativeSpeechBoundaries = false;
             voiceItems.clear();
-            playingCue?.stop();
             wakeOutput.gain.value = 1;
+            if (!recording && !closing) microphoneGain.gain.value = 1;
+            camera?.draw();
+            if (closing) void recordingFrames.then(() => resolve(data));
+            else resolve(data);
+            return;
+          }
+          if (Number.isInteger(data.policyId)) {
+            wakeRequired = data.requireWake;
+            wakeGeneration = undefined;
+            wakeSession = undefined;
+            nativeSpeechBoundaries = false;
+            voiceItems.clear();
+            stopCue();
+            wakeOutput.gain.value = 1;
+            camera?.draw();
             // The worklet owns the input gate. Changing it leaves Codex's
             // current reply playing and sends no realtime control events.
             void window.nemoWakePolicyApplied(data.policyId, data.generation, data.requireWake).catch(error =>
               console.warn('Could not acknowledge the Lark wake policy:', error.message));
             return;
           }
+          if (data.wakeAccepted) {
+            if (recording || recordingChange) return;
+            wakeGeneration = undefined;
+            wakeSession = undefined;
+            wakeOutput.gain.value = 0;
+            // Keep the Realtime track silent during the cue and discard the wake phrase's tail.
+            playCue(wakeCue, () => wakeInput.port.postMessage({ command: 'listen', generation: data.generation }));
+            camera?.draw();
+            return;
+          }
           if (typeof data.gateOpen === 'boolean') {
+            if (recording || recordingChange) return;
             wakeGeneration = data.gateOpen ? data.generation : undefined;
             if (data.gateOpen) {
               wakeSession = {
                 heardSpeech: false, awaitingReply: false, responseId: null, responseStopped: false, callsTool: false,
               };
-              playCue(wakeCue);
               // The daemon interrupts any active Codex turn after this acknowledgement.
               void window.nemoWakeOpened(data.activationGeneration).catch(error =>
                 console.warn('Lark wake detector acknowledgement failed:', error.message));
@@ -363,6 +442,7 @@ export function installMeetingMedia({ wakeModule = '', wakeCues = {}, requireWak
               finishWakeSession();
             }
             wakeOutput.gain.value = data.gateOpen ? 0 : 1;
+            camera?.draw();
             finishReplyIfReady();
             return;
           }
@@ -435,7 +515,7 @@ export function installMeetingMedia({ wakeModule = '', wakeCues = {}, requireWak
         const meter = audio.createAnalyser();
         meter.fftSize = speechSamples.length;
         source.connect(meter);
-        source.connect(wakeOutput ?? microphone);
+        source.connect(wakeOutput ?? microphoneGain);
         codexSpeechMeter = meter;
         track.addEventListener('ended', () => {
           if (codexSpeechMeter === meter) codexSpeechMeter = undefined;
@@ -545,6 +625,20 @@ async function run(input) {
   };
   const closeBrowser = () => closing ??= (async () => {
     if (joined && !page.isClosed()) {
+      if (connected) {
+        let timer;
+        try {
+          const receipt = await Promise.race([
+            page.evaluate(() => window.nemoMeetingAudio.setRecording(0, false, true)),
+            new Promise(resolve => { timer = setTimeout(resolve, 500); }),
+          ]);
+          if (receipt?.recordingId === 0) send(receipt);
+        } catch (error) {
+          console.warn('Could not flush the Lark recording:', error.message);
+        } finally {
+          clearTimeout(timer);
+        }
+      }
       await leaveGuestPage(page).catch(error => console.warn('Could not confirm leaving Lark meeting:', error.message));
     }
     await browser.close();
@@ -592,6 +686,9 @@ async function run(input) {
       }
       send({ policyId, generation });
     });
+    await context.exposeBinding('nemoRecordingFrame', ({frame}, recordingAudio, captureId, final) => {
+      if (!frame.parentFrame() && larkMeeting.test(frame.url())) send({ recordingAudio, captureId, final });
+    });
     await context.addInitScript(installMeetingMedia, { wakeModule: worklet, wakeCues: {wake, goodbye}, requireWake });
     page = await context.newPage();
     await joinGuestPage(page, url);
@@ -615,11 +712,21 @@ async function run(input) {
     });
     input.on('line', line => {
       try {
-        const { sdp, activity, detail, gate, generation, capturedAt, policyId, requireWake } = JSON.parse(line);
+        const {
+          sdp, activity, detail, gate, generation, capturedAt, policyId, requireWake,
+          recordingId, recording, prepareUnmute,
+        } = JSON.parse(line);
         if (typeof sdp === 'string') acceptAnswer(sdp);
         if (Number.isInteger(policyId) && typeof requireWake === 'boolean') {
           void page.evaluate(({policyId, requireWake}) => window.nemoMeetingAudio.setWakePolicy(policyId, requireWake),
             { policyId, requireWake }).catch(error => send({ policyId, policyError: error.message }));
+        }
+        if (Number.isInteger(recordingId) && typeof recording === 'boolean') {
+          void page.evaluate(
+            ({recordingId, recording, prepareUnmute}) =>
+              window.nemoMeetingAudio.setRecording(recordingId, recording, false, prepareUnmute),
+            { recordingId, recording, prepareUnmute: prepareUnmute === true },
+          ).then(send, error => send({ recordingId, prepared: prepareUnmute === true, recordingError: error.message }));
         }
         if (gate === 'wake' || gate === 'extend' || gate === 'lock') {
           if (gate === 'wake') wakeDetections++;
