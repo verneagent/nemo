@@ -126,6 +126,15 @@ class CardRef:
 
 
 @dataclass
+class MeetingTranscriptDelivery:
+  """Delivery progress for one call, retained across rendering retries."""
+
+  active_card: CardRef | None = None
+  sealed_fragments: int = 0
+  new_messages: list[str] = field(default_factory=list)
+
+
+@dataclass
 class ReplyDelivery:
   """Reply text by segment, or a card that already completed the turn."""
   parts: list[str]
@@ -203,17 +212,9 @@ class Channel(ABC):
   async def update_meeting_transcript(
     self, source: IncomingMessage, url: str, started_at: float,
     segments: list[VoiceTranscriptEvent], drafts: list[VoiceTranscriptEvent], *,
-    ref: CardRef | None, final: bool, incomplete: bool,
-  ) -> CardRef | None:
-    """Create or update a live transcript in the originating conversation."""
-    return None
-
-  async def send_meeting_transcript(
-    self, source: IncomingMessage, url: str, started_at: float,
-    segments: list[VoiceTranscriptEvent], *, incomplete: bool,
-  ) -> str:
-    """Publish completed utterances in the conversation that initiated the call."""
-    return ""
+    delivery: MeetingTranscriptDelivery, final: bool, incomplete: bool,
+  ) -> None:
+    """Render the latest transcript snapshot and record newly sent messages."""
 
   async def send_voice_text_reply(
     self, chat_id: str, source_message_id: str, text: str,

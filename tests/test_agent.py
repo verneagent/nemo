@@ -116,7 +116,6 @@ class _FakeChannel:
   meeting_request = Channel.meeting_request
   meeting_voice = Channel.meeting_voice
   update_meeting_transcript = Channel.update_meeting_transcript
-  send_meeting_transcript = Channel.send_meeting_transcript
   send_voice_text_reply = Channel.send_voice_text_reply
 
   def __init__(self, _chat_id):
@@ -920,7 +919,7 @@ def _exercise_operator_meeting_invitation(
   prompts = []
   segments = [VoiceTranscriptEvent("user", "试一下转写"),
               VoiceTranscriptEvent("assistant", "听见了")]
-  channel.send_meeting_transcript = mock.AsyncMock(return_value="om_transcript")
+  channel.update_meeting_transcript = mock.AsyncMock()
   ref = CardRef("om_live", "card_live", msg.message_id)
   card_open = asyncio.Event()
   draft_seen = asyncio.Event()
@@ -933,14 +932,16 @@ def _exercise_operator_meeting_invitation(
   if live_card:
     async def update_transcript(*args, **kwargs):
       nonlocal failed_live_create
-      if kwargs["ref"] is None:
+      delivery = kwargs["delivery"]
+      if delivery.active_card is None:
         if not failed_live_create:
           failed_live_create = True
           raise RuntimeError("transient live card failure")
+        delivery.active_card = ref
+        delivery.new_messages.append(ref.message_id)
         card_open.set()
       if args[4] == [first_draft, unfinished_draft]:
         draft_seen.set()
-      return ref
     channel.update_meeting_transcript = mock.AsyncMock(side_effect=update_transcript)
 
   @asynccontextmanager
@@ -981,8 +982,10 @@ def _exercise_operator_meeting_invitation(
         channel._messages.append(end)
     if live_card:
       on_event(VoiceMediaStartedEvent())
-      await asyncio.wait_for(card_open.wait(), 2)
+      await asyncio.sleep(0)
+      channel.update_meeting_transcript.assert_not_awaited()
       on_event(replace(first_draft, text="试"))
+      await asyncio.wait_for(card_open.wait(), 2)
       on_event(unfinished_draft)
       on_event(replace(first_draft, text="一"))
       await asyncio.wait_for(draft_seen.wait(), 2)
@@ -1016,16 +1019,14 @@ def _exercise_operator_meeting_invitation(
     assert asyncio.run(main_loop("oc_test", str(tmp_path), "claude-opus-4-6")) == 0
 
   assert run_voice.await_count == expected_calls
-  assert channel.send_meeting_transcript.await_count == (0 if live_card else expected_calls)
   if live_card:
     failed, first, draft, last = channel.update_meeting_transcript.await_args_list
     assert failed == first
-    assert first.args[4] == []
-    assert first.kwargs["ref"] is None
+    assert first.args[4] == [replace(first_draft, text="试")]
     assert draft.args[4] == [first_draft, unfinished_draft]
-    assert draft.kwargs["ref"] == ref
     assert last.args[3:5] == (segments, [unfinished_draft])
-    assert last.kwargs == {"ref": ref, "final": True, "incomplete": False}
+    assert last.kwargs["delivery"] is first.kwargs["delivery"]
+    assert last.kwargs["final"] is True and last.kwargs["incomplete"] is False
   assert tool.instruction not in prompts[0]
   assert any(invitation in prompt for prompt in prompts)
   assert any(tool.instruction in prompt for prompt in prompts) == (sender == "ou_user")
@@ -1039,10 +1040,13 @@ def _exercise_operator_meeting_invitation(
   if expected_calls:
     assert run_voice.await_args.args[0] is bridge
   if expected_calls and not live_card:
-    source, url, started_at, published = channel.send_meeting_transcript.await_args.args
+    source, url, started_at, published, drafts = channel.update_meeting_transcript.await_args.args
     assert source == msg and url == link and started_at > 0
-    assert published == segments
-    assert channel.send_meeting_transcript.await_args.kwargs == {"incomplete": disconnects}
+    assert published == segments and not drafts
+    assert channel.update_meeting_transcript.await_args.kwargs["final"] is True
+    assert channel.update_meeting_transcript.await_args.kwargs["incomplete"] is disconnects
+  if not expected_calls:
+    channel.update_meeting_transcript.assert_not_awaited()
   assert all(segment.text not in prompt for segment in segments for prompt in prompts)
   return notices
 

@@ -33,7 +33,9 @@ from .coding_agent import (
   CodingAgent, EffortOptions, EndpointConfig, SteerReceipt,
   unknown_steer_message,
 )
-from .channel import CardRef, Channel, IncomingMessage, MeetingPrompt, MeetingVoiceTool, TurnCardCtx
+from .channel import (
+  CardRef, Channel, IncomingMessage, MeetingPrompt, MeetingTranscriptDelivery, MeetingVoiceTool, TurnCardCtx,
+)
 from .fork import (
   FORK_ACTION_PREFIXES, FORK_OPEN_PREFIX, ForkManager, ForkSession,
   build_listing_card, fork_listing_markdown,
@@ -4909,7 +4911,7 @@ async def main_loop(
       voice_policy_settled: asyncio.Event | None = None
       voice_publish: asyncio.Task[None] | None = None
       voice_drafts: dict[tuple[str, str], VoiceTranscriptEvent] = {}
-      voice_card: CardRef | None = None
+      voice_delivery = MeetingTranscriptDelivery()
       voice_refresh: asyncio.Task[None] | None = None
       voice_dirty = False
 
@@ -4923,18 +4925,23 @@ async def main_loop(
         except Exception as exc:
           log.warning("Voice text reply delivery failed: %s", exc)
 
+      async def _render_voice_transcript(*, final: bool, incomplete: bool = False) -> None:
+        try:
+          await channel.update_meeting_transcript(
+            reply, voice_url, voice_started_at, list(voice_transcript), list(voice_drafts.values()),
+            delivery=voice_delivery, final=final, incomplete=incomplete,
+          )
+        finally:
+          for message_id in voice_delivery.new_messages:
+            _register_msg(message_id, chat_id)
+          voice_delivery.new_messages.clear()
+
       async def _refresh_voice_card() -> None:
-        nonlocal voice_dirty, voice_card
+        nonlocal voice_dirty
         while voice_dirty and voice_publish is None:
           voice_dirty = False
           try:
-            previous = voice_card
-            voice_card = await channel.update_meeting_transcript(
-              reply, voice_url, voice_started_at, list(voice_transcript), list(voice_drafts.values()),
-              ref=voice_card, final=False, incomplete=False,
-            )
-            if voice_card and (previous is None or voice_card.message_id != previous.message_id):
-              _register_msg(voice_card.message_id, chat_id)
+            await _render_voice_transcript(final=False)
           except Exception as exc:
             log.warning("Live meeting transcript update failed, retrying the latest snapshot: %s", exc)
             voice_dirty = True
@@ -4942,26 +4949,27 @@ async def main_loop(
           else:
             await asyncio.sleep(0.4)
 
-      def _queue_voice_card(event: VoiceTranscriptEvent | None = None) -> None:
+      def _queue_voice_card(event: VoiceTranscriptEvent) -> None:
         nonlocal voice_dirty, voice_refresh
         if voice_publish is not None:
           return
-        if event is not None:
-          key = (event.role, event.item_id)
-          if event.final:
-            previous = voice_drafts.pop(key, None)
-            # The older flat stream has no utterance IDs. If a completion
-            # matches a prefix, keep any remaining text waiting for its own done.
-            if not event.item_id and previous is not None and event.text:
-              draft = previous.text.lstrip()
-              if draft.startswith(event.text) and (remaining := draft[len(event.text):].strip()):
-                voice_drafts[key] = dataclasses.replace(previous, text=remaining)
-            if event.text:
-              voice_transcript.append(event)
-          else:
-            previous = voice_drafts.get(key)
-            voice_drafts[key] = (dataclasses.replace(event, text=previous.text + event.text)
-                                 if previous else event)
+        key = (event.role, event.item_id)
+        if event.final:
+          previous = voice_drafts.pop(key, None)
+          # The older flat stream has no utterance IDs. If a completion
+          # matches a prefix, keep any remaining text waiting for its own done.
+          if not event.item_id and previous is not None and event.text:
+            draft = previous.text.lstrip()
+            if draft.startswith(event.text) and (remaining := draft[len(event.text):].strip()):
+              voice_drafts[key] = dataclasses.replace(previous, text=remaining)
+          if event.text.strip():
+            voice_transcript.append(event)
+        else:
+          previous = voice_drafts.get(key)
+          voice_drafts[key] = (dataclasses.replace(event, text=previous.text + event.text)
+                               if previous else event)
+        if not (event.text or (previous and previous.text)):
+          return
         voice_dirty = True
         if voice_refresh is None or voice_refresh.done():
           voice_refresh = asyncio.create_task(_refresh_voice_card())
@@ -4972,7 +4980,6 @@ async def main_loop(
           main_loop_ref.call_soon_threadsafe(_queue_voice_card, event)
         elif isinstance(event, VoiceMediaStartedEvent):
           voice_connected = True
-          main_loop_ref.call_soon_threadsafe(_queue_voice_card)
         elif isinstance(event, VoiceTextReplyEvent):
           _await_channel(_deliver_voice_text_reply(event))
         elif isinstance(event, VoiceMediaEndedEvent):
@@ -4992,21 +4999,10 @@ async def main_loop(
       async def _deliver_voice_transcript(incomplete: bool) -> None:
         if voice_refresh is not None:
           await voice_refresh
-        if voice_card is None and not (voice_transcript or voice_drafts):
+        if voice_delivery.active_card is None and not voice_transcript:
           return
         try:
-          final_card = await channel.update_meeting_transcript(
-            reply, voice_url, voice_started_at, list(voice_transcript), list(voice_drafts.values()),
-            ref=voice_card, final=True, incomplete=incomplete,
-          )
-          if final_card:
-            if voice_card is None or final_card.message_id != voice_card.message_id:
-              _register_msg(final_card.message_id, chat_id)
-          elif voice_transcript:
-            message_id = await channel.send_meeting_transcript(
-              reply, voice_url, voice_started_at, voice_transcript, incomplete=incomplete)
-            if message_id:
-              _register_msg(message_id, chat_id)
+          await _render_voice_transcript(final=True, incomplete=incomplete)
         except Exception as exc:
           log.warning("Meeting transcript delivery failed: %s", exc)
           try:

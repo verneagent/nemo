@@ -25,6 +25,9 @@ from typing import TYPE_CHECKING
 from .lark.livecodes import Preview, preview_text as preview_visualization
 from .types import JsonObject, JsonValue
 
+if TYPE_CHECKING:
+  from .turn import VoiceTranscriptEvent
+
 
 # The inline thinking timeline is trimmed (oldest entries dropped first) to
 # this many characters so a very long turn — hundreds of thinking/tool steps,
@@ -3355,11 +3358,11 @@ def build_markdown_card(content: str, title: str = "", color: str = "") -> JsonO
 
 
 def build_meeting_transcript_card(
-  meeting_details: str, transcript: str, *, incomplete: bool, reply_count: int,
-  live: bool = False, draft: str = "", unfinished: bool = False,
-  delivered_count: int | None = None, delivering: bool = False,
+  meeting_details: str, segments: list[VoiceTranscriptEvent], *,
+  live: bool = False, drafts: list[VoiceTranscriptEvent] | None = None,
+  incomplete: bool = False, unfinished: bool = False,
 ) -> JsonObject:
-  """Use literal text so speech cannot turn into card markup or actions."""
+  """Style the role labels separately from the literal speech text."""
   elements: list[JsonObject] = [
     {"tag": "div", "text": {"tag": "plain_text", "content": meeting_details}},
   ]
@@ -3367,31 +3370,20 @@ def build_meeting_transcript_card(
     elements.append(_note_element("语音连接中断，以下是已完成的转写。"))
   if unfinished:
     elements.append(_note_element("通话结束时还有未定稿的语音，以下仅保留已完成的转写。"))
-  if live:
+  for segment in segments + (drafts or []):
+    name, color = ("Nemo", "blue") if segment.role == "assistant" else ("会议方", "grey")
+    if not segment.final:
+      name += " · 转写中"
+    elements.append({"tag": "markdown", "text_size": "notation",
+                     "content": f"<font color='{color}'>**{name}**</font>"})
     elements.append({"tag": "div", "text": {
-      "tag": "plain_text", "content": (transcript + ("\n\n" if transcript and draft else "") + draft)
-      or "等待通话转写…",
+      "tag": "plain_text", "content": segment.text,
     }})
-  elif transcript:
-    elements.append({
-      "tag": "collapsible_panel",
-      "expanded": False,
-      "header": {"title": {"tag": "plain_text", "content": "展开转写"}},
-      "elements": [{"tag": "div", "text": {"tag": "plain_text", "content": transcript}}],
-    })
-  elif delivering:
-    elements.append(_note_element(f"正在发送完整记录，共 {reply_count} 条。"))
-  elif delivered_count is not None and delivered_count < reply_count:
-    elements.append(_note_element(f"只确认送达 {delivered_count}/{reply_count} 条转写，请查看后续消息。"))
-  elif reply_count:
-    elements.append(_note_element(f"完整记录共 {reply_count} 条，请查看后续消息。"))
-  else:
-    elements.append(_note_element("没有已完成的转写。"))
   return {
     "schema": "2.0",
     "config": _card_config(elements),
     "header": {"title": {"tag": "plain_text", "content": "通话转写 · 进行中" if live else "语音对话记录"}},
-    "body": {"direction": "vertical", "elements": elements},
+    "body": {"direction": "vertical", "vertical_spacing": "4px", "elements": elements},
   }
 
 
