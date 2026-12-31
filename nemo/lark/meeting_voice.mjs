@@ -289,6 +289,27 @@ export function installMeetingMedia({ wakeModule = '', wakeCues = {}, requireWak
       .filter(track => track?.kind === 'audio' && track.readyState === 'live');
   }
 
+  async function meetingAudioOutput() {
+    const senders = [...meetingPeers].filter(peer => peer.connectionState === 'connected')
+      .flatMap(peer => peer.getTransceivers())
+      .filter(transceiver => ['sendonly', 'sendrecv'].includes(transceiver.currentDirection))
+      .map(transceiver => transceiver.sender)
+      .filter(sender => sender.track?.kind === 'audio');
+    const active = senders.filter(({track}) => track.enabled && track.readyState === 'live');
+    const stats = await Promise.all(senders.map(sender => sender.getStats()));
+    let packets = 0;
+    let energy = null;
+    for (const report of stats) {
+      for (const entry of report.values()) {
+        if (entry.type === 'outbound-rtp' && entry.kind === 'audio') packets += entry.packetsSent ?? 0;
+        if (entry.type === 'media-source' && entry.kind === 'audio' && typeof entry.totalAudioEnergy === 'number') {
+          energy = (energy ?? 0) + entry.totalAudioEnergy;
+        }
+      }
+    }
+    return { senders: senders.length, enabled: active.length, packets, energy };
+  }
+
   function requestWakeLock(generation) {
     if (wakeSession && generation === wakeGeneration) {
       wakeSession.heardSpeech = true;
@@ -340,6 +361,7 @@ export function installMeetingMedia({ wakeModule = '', wakeCues = {}, requireWak
       }
     },
     hasAudio: () => meetingTracks().length > 0,
+    meetingAudioOutput,
     async offer() {
       getMicrophone();
       await audio.resume();
@@ -576,6 +598,27 @@ export async function joinGuestPage(page, url) {
   await button.or(beta).filter({ visible: true }).first().click({ timeout: 10000 });
 }
 
+export async function enableGuestMicrophone(page) {
+  const unmute = page.getByRole('button', {
+    name: /^(?:取消静音|解除静音|打开麦克风|开启麦克风|Unmute(?: microphone| mic| myself)?|Turn on (?:the )?(?:microphone|mic))\s*(?:[(（][^)）]*[)）])?$/i,
+  }).filter({ visible: true }).first();
+  const mute = page.getByRole('button', {
+    name: /^(?:静音|关闭麦克风|Mute(?: microphone| mic| myself)?|Turn off (?:the )?(?:microphone|mic))\s*(?:[(（][^)）]*[)）])?$/i,
+  }).filter({ visible: true }).first();
+  try {
+    await unmute.or(mute).first().waitFor({ state: 'visible', timeout: 3000 });
+  } catch (error) {
+    if (error.name !== 'TimeoutError') throw error;
+    console.warn('Could not identify the Lark guest microphone control:', error.message);
+    return;
+  }
+  if (!await unmute.isVisible()) return;
+  await unmute.click({ timeout: 3000 });
+  await unmute.waitFor({ state: 'hidden', timeout: 3000 }).catch(error => {
+    throw new Error('The Lark guest microphone stayed muted after clicking Unmute.', { cause: error });
+  });
+}
+
 async function leaveGuestPage(page) {
   const name = /^(?:离开(?:会议|通话)?|退出(?:会议|通话)?|挂断(?:会议|通话)?|Leave(?: (?:the )?(?:meeting|call))?|Hang up)$/i;
   const button = page.getByRole('button', { name }).filter({ visible: true }).first();
@@ -616,6 +659,16 @@ async function run(input) {
   let wakePeakRms = 0;
   let wakeDetections = 0;
   let wakeOpenings = 0;
+  const logAudioOutput = async label => {
+    try {
+      const output = await page.evaluate(() => window.nemoMeetingAudio.meetingAudioOutput());
+      if (!output || !Number.isInteger(output.senders)) return;
+      console.error(`Lark audio output (${label}): senders=${output.senders} enabled=${output.enabled} ` +
+        `packets=${output.packets} energy=${output.energy ?? 'unknown'}`);
+    } catch (error) {
+      if (!page.isClosed()) console.warn('Could not read the Lark audio output:', error.message);
+    }
+  };
   const logWakeStats = () => {
     if (!connected || !wakeRequired) return;
     const level = wakePeakRms ? Math.round(20 * Math.log10(wakePeakRms / 32768)) : 'silent';
@@ -626,6 +679,7 @@ async function run(input) {
   const closeBrowser = () => closing ??= (async () => {
     if (joined && !page.isClosed()) {
       if (connected) {
+        void logAudioOutput('leaving');
         let timer;
         try {
           const receipt = await Promise.race([
@@ -676,6 +730,7 @@ async function run(input) {
       if (!frame.parentFrame() && larkMeeting.test(frame.url())) {
         wakeOpenings++;
         send({ wakeOpened: generation });
+        void logAudioOutput('wake cue');
       }
     });
     await context.exposeBinding('nemoWakePolicyApplied', ({frame}, policyId, generation, required) => {
@@ -695,8 +750,7 @@ async function run(input) {
     joined = true;
     await page.waitForFunction(() => window.nemoMeetingAudio?.hasAudio(), null, { timeout: 45000 });
     if (!larkMeeting.test(page.url())) throw new Error('Lark redirected outside the meeting site.');
-    const unmute = page.getByRole('button', { name: /^(取消静音|打开麦克风|开启麦克风|Unmute|Turn on microphone)/i });
-    if (await unmute.count() === 1) await unmute.click({ timeout: 3000 });
+    await enableGuestMicrophone(page);
     const cameraOn = page.getByRole('button', {
       name: /^(打开摄像头|开启摄像头|Turn on camera|Start video)/i,
     }).filter({ visible: true });
@@ -754,6 +808,7 @@ async function run(input) {
     await page.waitForFunction(() => window.nemoMeetingAudio?.connected(), null, { timeout: 18000 });
     connected = true;
     send({ status: 'connected' });
+    void logAudioOutput('connected');
     await page.evaluate(() => window.nemoMeetingAudio.setWakeGate('start'));
     wakeStatsTimer = setInterval(logWakeStats, 10000);
     await page.waitForFunction(() => window.nemoMeetingAudio?.ended(), null,
