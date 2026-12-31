@@ -46,7 +46,7 @@ nemo --project-dir /path/to/project
 # Specify chat directly
 nemo --chat-id oc_xxx
 
-# Sidecar mode (only respond to @mentions)
+# Sidecar mode (ordinary prompts need an @mention or a reply to Nemo)
 nemo --sidecar --chat-id oc_xxx
 
 # Use a different model
@@ -64,6 +64,10 @@ nemo --provider codex --effort medium
 nemo -v
 ```
 
+Slash commands such as `/help` and `/esc` work with or without @-mentioning Nemo,
+including when `/mention on` is set. To receive unmentioned commands in a group,
+the Lark app needs `im:message.group_msg`. [Lark message permissions](https://open.larkenterprise.com/document/server-docs/im-v1/faq)
+
 ### Lark meeting wake phrases
 
 Meetings in chats with `/mention` off pass audio through as usual. With `/mention` on,
@@ -73,7 +77,7 @@ shows **正在听**. The window closes when you finish speaking your request or 
 without speech. Say any wake phrase again to interrupt or ask another question.
 Nemo plays a second cue after its reply or when the listening window times out without a request.
 In an active meeting, `/mention on` closes the input until the next wake phrase and
-`@Nemo /mention off` restores direct input on the same call.
+`/mention off` restores direct input on the same call.
 
 Install the optional detector in the same environment as Nemo with
 `pip install 'captain-nemo[voice-wake]'` (or `pipx inject captain-nemo 'pocketsphinx>=5.1.1,<6'`).

@@ -1620,7 +1620,8 @@ def test_shared_number_or_link_needs_an_explicit_join(shared):
   join.assert_not_called()
 
 
-def test_explicit_target_and_quoted_target_stay_in_their_context():
+@pytest.mark.parametrize("addressed", [False, True])
+def test_explicit_target_and_quoted_target_stay_in_their_context(addressed):
   join = Mock()
   router = meetings.MeetingMessages(Mock(), join)
   router.request(_text("om_old", thread_id="omt_one"), NUMBER, addressed=True)
@@ -1631,7 +1632,7 @@ def test_explicit_target_and_quoted_target_stay_in_their_context():
   assert router.request(no_target, "加入", addressed=True) is None
   assert "Ask for one" in _prepare(router.request(no_target, "加入会议", addressed=True))
   explicit = _text("om_explicit", thread_id="omt_two")
-  requested = _prepare(router.request(explicit, f"/meeting join {LINK}", addressed=True))
+  requested = _prepare(router.request(explicit, f"/meeting join {LINK}", addressed=addressed))
   assert _tool_args(requested)[-2:] == ["join-number", NUMBER]
   join.assert_not_called()
 

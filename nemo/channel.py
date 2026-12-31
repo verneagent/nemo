@@ -171,6 +171,8 @@ class IncomingMessage:
   display_text: str | None = None
   # A batch can mix messages from multiple senders under one display sender.
   is_batch: bool = False
+  # Text explicitly submitted through /queue or /esc and requeued locally.
+  is_command_follow_up: bool = False
 
 
 class Channel(ABC):

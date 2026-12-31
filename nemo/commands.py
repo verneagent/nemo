@@ -241,6 +241,7 @@ def try_dispatch(
   t = text.strip().lower()
   if not t.startswith("/"):
     return False, None
+  command = t.split(None, 1)[0]
 
   # /clear
   if t == "/clear":
@@ -253,7 +254,7 @@ def try_dispatch(
     return True, "__undo_clear__"
 
   # /model
-  if t.startswith("/model"):
+  if command == "/model":
     from .agent_factory import is_model_compatible
     parts = text.strip().split(None, 1)
     if len(parts) >= 2:
@@ -279,7 +280,7 @@ def try_dispatch(
     return True, "__model_picker__"
 
   # /agent
-  if t.startswith("/agent"):
+  if command == "/agent":
     from .agent_factory import AGENT_KINDS, default_model_for_agent
     parts = text.strip().split(None, 1)
     if len(parts) >= 2:
@@ -297,7 +298,7 @@ def try_dispatch(
     # registry exposes at click time.
     return True, "__agent_picker__"
 
-  if t == "/effort" or t.split(None, 1)[0] == "/effort":
+  if command == "/effort":
     parts = text.strip().split(None, 1)
     return True, "__effort_picker__:" + (parts[1].strip() if len(parts) > 1 else "")
 
@@ -556,7 +557,7 @@ def try_dispatch(
       ("/restart", "Restart this Nemo daemon"),
       ("/upgrade check", "Check for a newer Nemo release and Codex App Server compatibility"),
       ("/upgrade", "Run `pipx upgrade captain-nemo`, then restart"),
-      ("/mention", "Toggle @mention requirement"),
+      ("/mention", "Toggle @mention for ordinary messages"),
       ("/name <name>", "Rename this group"),
       ("/norm", "Manage group norms"),
       ("/guest", "Manage guests"),
@@ -582,13 +583,14 @@ def try_dispatch(
       "| Command | Description | In branch |\n"
       "|---|---|---|\n"
       f"{table}\n\n"
+      "Slash commands work with or without @-mentioning Nemo.\n\n"
       "**In branch** = usable inside a `/fork` / `/consult` thread. "
       "❌ means the branch refuses it — send it in the main chat. "
       "A branch cannot open another branch, so `/fork`/`/consult` there "
       "only accept `close`.")
 
   # /norm
-  if t.startswith("/norm"):
+  if command == "/norm":
     parts = text.strip().split(None, 3)
     if len(parts) >= 2:
       sub = parts[1].lower()
@@ -616,7 +618,7 @@ def try_dispatch(
     return True, "__mention__:off"
 
   # /name <new name>
-  if t.startswith("/name"):
+  if command == "/name":
     parts = text.strip().split(None, 1)
     if len(parts) < 2 or not parts[1].strip():
       return True, "Usage: `/name <new group name>`"
@@ -643,7 +645,7 @@ def try_dispatch(
     return True, f"__autoesc__:{'on' if enabled else 'off'}"
 
   # /guest
-  if t.startswith("/guest"):
+  if command == "/guest":
     parts = text.strip().split()
     if len(parts) < 2:
       return True, (
@@ -677,7 +679,7 @@ def try_dispatch(
   # (claude JSONL / codex rollout). "recall" is read-only — it injects
   # the session's contents as memory context, never SDK-resumes (that
   # would cross the per-endpoint isolation boundary).
-  if t.startswith("/session"):
+  if command == "/session":
     parts = text.strip().split(None, 2)
     if len(parts) >= 2:
       sub = parts[1].lower()
