@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Literal
 
 
-WAKE_PHRASE = "hi nemo"
 PCM_BYTES = 3840  # 120 ms of 16 kHz, mono, signed 16-bit PCM.
+MIN_HEY_NEMO_FRAMES = 45  # PocketSphinx uses 10 ms frames by default.
 
 WakeCommand = Literal["wake", "extend"]
 
@@ -19,10 +20,16 @@ class MeetingWakeDetector:
       from pocketsphinx import Decoder, Vad
     except ImportError as exc:
       raise RuntimeError(
-        "This @mention-only meeting requires local Hi Nemo detection. "
+        "This @mention-only meeting requires local wake-word detection. "
         "Install captain-nemo[voice-wake] in the Nemo environment."
       ) from exc
-    self._decoder = Decoder(lm=None, keyphrase=WAKE_PHRASE, loglevel="ERROR")
+    self._decoder = Decoder(lm=None, loglevel="ERROR")
+    # Supplement the English dictionary for the mixed Mandarin wake phrase.
+    self._decoder.add_word("nemo(2)", "N IY M OW", False)
+    self._decoder.add_word("nemo(3)", "N IY M AO", False)
+    self._decoder.add_word("nihao", "N IY K AA", False)
+    self._decoder.add_kws("wake", str(Path(__file__).with_suffix(".kws")))
+    self._decoder.activate_search("wake")
     self._vad = Vad(Vad.LOOSE, sample_rate=16000, frame_length=0.03)
     self._generation: int | None = None
     self._decoding = False
@@ -40,8 +47,12 @@ class MeetingWakeDetector:
       self._decoder.start_utt()
       self._decoding = True
     self._decoder.process_raw(pcm, False, False)
-    hypothesis = self._decoder.hyp()
-    if hypothesis is not None and hypothesis.hypstr == WAKE_PHRASE:
+    # A single Nemo can be decoded as an unusually short Hey Nemo.
+    if self._decoder.hyp() is not None and any(
+      segment.word.strip() != "hey nemo(2)"
+      or segment.end_frame - segment.start_frame + 1 >= MIN_HEY_NEMO_FRAMES
+      for segment in self._decoder.seg()
+    ):
       self._reset_decoder()
       return "wake"
 

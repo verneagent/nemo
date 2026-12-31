@@ -25,7 +25,8 @@ _TURN_NOTIFICATIONS = frozenset({
   "turn/started", "turn/completed", "turn/plan/updated", "item/started", "item/completed",
   "item/agentMessage/delta", "thread/tokenUsage/updated",
   "thread/realtime/started", "thread/realtime/sdp", "thread/realtime/error",
-  "thread/realtime/closed", "thread/realtime/transcript/done",
+  "thread/realtime/closed", "thread/realtime/transcript/done", "thread/realtime/transcript/delta",
+  "thread/realtime/item/started", "thread/realtime/item/transcript/delta", "thread/realtime/item/completed",
 })
 
 
@@ -146,6 +147,10 @@ class AppServer:
     if isinstance(event, AppServerDisconnected):
       raise event
     return event
+
+  @property
+  def has_notifications(self) -> bool:
+    return not self._events.empty()
 
   def _disconnect(self, message: str) -> None:
     if self._failure is not None:

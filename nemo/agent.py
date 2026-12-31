@@ -33,7 +33,7 @@ from .coding_agent import (
   CodingAgent, EffortOptions, EndpointConfig, SteerReceipt,
   unknown_steer_message,
 )
-from .channel import CardRef, Channel, IncomingMessage, MeetingPrompt, TurnCardCtx
+from .channel import CardRef, Channel, IncomingMessage, MeetingPrompt, MeetingVoiceTool, TurnCardCtx
 from .fork import (
   FORK_ACTION_PREFIXES, FORK_OPEN_PREFIX, ForkManager, ForkSession,
   build_listing_card, fork_listing_markdown,
@@ -46,7 +46,7 @@ from .turn import (
   AnswerDeltaEvent, AnswerEvent, BackgroundTaskDoneEvent,
   BackgroundTurnDoneEvent, CompactNoticeEvent, CompactStartedEvent, DoneEvent,
   ProgressEvent, RateLimitNoticeEvent, StaleLeakNoticeEvent, TaskDoneEvent,
-  TaskStartedEvent, TurnEvent, VoiceMediaEndedEvent, VoiceTextReplyEvent, VoiceTranscriptEvent,
+  TaskStartedEvent, TurnEvent, VoiceMediaEndedEvent, VoiceMediaStartedEvent, VoiceTextReplyEvent, VoiceTranscriptEvent,
 )
 from .watches import Watch, WatchManager, watch_done_prompt
 
@@ -4904,10 +4904,13 @@ async def main_loop(
       voice_started_at = 0.0
       voice_failed = False
       voice_running = False
-      voice_bridge = None
-      voice_requires_wake = False
-      voice_protection_settled: asyncio.Event | None = None
-      voice_transcript_published = False
+      active_voice_tool: MeetingVoiceTool | None = None
+      voice_policy_settled: asyncio.Event | None = None
+      voice_publish: asyncio.Task[None] | None = None
+      voice_drafts: dict[tuple[str, str], VoiceTranscriptEvent] = {}
+      voice_card: CardRef | None = None
+      voice_refresh: asyncio.Task[None] | None = None
+      voice_dirty = False
 
       async def _deliver_voice_text_reply(event: VoiceTextReplyEvent) -> None:
         try:
@@ -4919,26 +4922,88 @@ async def main_loop(
         except Exception as exc:
           log.warning("Voice text reply delivery failed: %s", exc)
 
+      async def _refresh_voice_card() -> None:
+        nonlocal voice_dirty, voice_card
+        while voice_dirty and voice_publish is None:
+          voice_dirty = False
+          try:
+            previous = voice_card
+            voice_card = await channel.update_meeting_transcript(
+              reply, voice_url, voice_started_at, list(voice_transcript), list(voice_drafts.values()),
+              ref=voice_card, final=False, incomplete=False,
+            )
+            if voice_card and (previous is None or voice_card.message_id != previous.message_id):
+              _register_msg(voice_card.message_id, chat_id)
+          except Exception as exc:
+            log.warning("Live meeting transcript update failed, retrying the latest snapshot: %s", exc)
+            voice_dirty = True
+            await asyncio.sleep(1)
+          else:
+            await asyncio.sleep(0.4)
+
+      def _queue_voice_card(event: VoiceTranscriptEvent | None = None) -> None:
+        nonlocal voice_dirty, voice_refresh
+        if voice_publish is not None:
+          return
+        if event is not None:
+          key = (event.role, event.item_id)
+          if event.final:
+            previous = voice_drafts.pop(key, None)
+            # The older flat stream has no utterance IDs. If a completion
+            # matches a prefix, keep any remaining text waiting for its own done.
+            if not event.item_id and previous is not None and event.text:
+              draft = previous.text.lstrip()
+              if draft.startswith(event.text) and (remaining := draft[len(event.text):].strip()):
+                voice_drafts[key] = dataclasses.replace(previous, text=remaining)
+            if event.text:
+              voice_transcript.append(event)
+          else:
+            previous = voice_drafts.get(key)
+            voice_drafts[key] = (dataclasses.replace(event, text=previous.text + event.text)
+                                 if previous else event)
+        voice_dirty = True
+        if voice_refresh is None or voice_refresh.done():
+          voice_refresh = asyncio.create_task(_refresh_voice_card())
+
       def _capture_voice(event: TurnEvent) -> None:
         if isinstance(event, VoiceTranscriptEvent):
-          voice_transcript.append(event)
+          main_loop_ref.call_soon_threadsafe(_queue_voice_card, event)
+        elif isinstance(event, VoiceMediaStartedEvent):
+          main_loop_ref.call_soon_threadsafe(_queue_voice_card)
         elif isinstance(event, VoiceTextReplyEvent):
           _await_channel(_deliver_voice_text_reply(event))
         elif isinstance(event, VoiceMediaEndedEvent):
-          _await_channel(_publish_voice_transcript())
+          main_loop_ref.call_soon_threadsafe(_start_voice_publication, event.incomplete)
         else:
           _capture_done(event)
 
+      def _start_voice_publication(incomplete: bool) -> asyncio.Task[None]:
+        nonlocal voice_publish
+        if voice_publish is None:
+          voice_publish = asyncio.create_task(_deliver_voice_transcript(incomplete))
+        return voice_publish
+
       async def _publish_voice_transcript() -> None:
-        nonlocal voice_transcript_published
-        if not voice_transcript or voice_transcript_published:
+        await _start_voice_publication(voice_failed)
+
+      async def _deliver_voice_transcript(incomplete: bool) -> None:
+        if voice_refresh is not None:
+          await voice_refresh
+        if voice_card is None and not (voice_transcript or voice_drafts):
           return
-        voice_transcript_published = True
         try:
-          message_id = await channel.send_meeting_transcript(
-            reply, voice_url, voice_started_at, voice_transcript, incomplete=voice_failed)
-          if message_id:
-            _register_msg(message_id, chat_id)
+          final_card = await channel.update_meeting_transcript(
+            reply, voice_url, voice_started_at, list(voice_transcript), list(voice_drafts.values()),
+            ref=voice_card, final=True, incomplete=incomplete,
+          )
+          if final_card:
+            if voice_card is None or final_card.message_id != voice_card.message_id:
+              _register_msg(final_card.message_id, chat_id)
+          elif voice_transcript:
+            message_id = await channel.send_meeting_transcript(
+              reply, voice_url, voice_started_at, voice_transcript, incomplete=incomplete)
+            if message_id:
+              _register_msg(message_id, chat_id)
         except Exception as exc:
           log.warning("Meeting transcript delivery failed: %s", exc)
           try:
@@ -4947,7 +5012,7 @@ async def main_loop(
             log.warning("Meeting transcript delivery notice failed: %s", notice_exc)
 
       async def _run_turn() -> tuple[float, JsonObject]:
-        nonlocal voice_started_at, voice_failed, voice_running, voice_bridge, voice_requires_wake
+        nonlocal voice_started_at, voice_failed, voice_running, active_voice_tool
         if meeting_tool is None:
           return await coding_agent.run_turn(prompt_for_agent, _capture_done)
         async with meeting_tool as tool:
@@ -4965,18 +5030,17 @@ async def main_loop(
             bridge = tool.bridge
             if bridge is None or signal_detected:
               return result
-            voice_bridge = bridge
-            voice_requires_wake = require_wake
+            active_voice_tool = tool
             voice_running = True
             try:
               return await coding_agent.run_voice(bridge, _capture_voice)
             finally:
               voice_running = False
-              voice_bridge = None
-              if voice_protection_settled is not None:
-                await voice_protection_settled.wait()
+              active_voice_tool = None
+              if voice_policy_settled is not None:
+                await voice_policy_settled.wait()
           except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
-            if signal_detected or voice_protection_settled is not None:
+            if signal_detected:
               return result
             voice_failed = True
             log.warning("Could not connect Codex meeting voice: %s", exc)
@@ -5019,7 +5083,7 @@ async def main_loop(
 
       async def _dispatch_inline(response: str | None, msg: IncomingMessage) -> None:
         """Handle an inline-safe command during an active turn."""
-        nonlocal need_mention, autoesc, voice_protection_settled
+        nonlocal need_mention, autoesc, voice_policy_settled
         try:
           # Remove THINKING reaction from the command message
           if msg.message_id:
@@ -5056,24 +5120,47 @@ async def main_loop(
               f"cancel the running turn.", db)
           elif response and (response == "__mention_toggle__" or response.startswith("__mention__:")):
             enabled = not need_mention if response == "__mention_toggle__" else response.endswith(":on")
-            notice = ""
-            bridge = voice_bridge
-            if enabled and bridge is not None and not voice_requires_wake:
-              notice = " Nemo left the meeting before enabling wake protection."
-              voice_protection_settled = asyncio.Event()
+            tool = active_voice_tool if enabled != need_mention else None
+            if tool is not None:
+              voice_policy_settled = asyncio.Event()
             try:
-              if notice and bridge is not None:
-                await bridge.close()
+              group_config = gcfg.load_config(channel.token, chat_id)
+              if tool is not None:
+                try:
+                  await tool.reconfigure_wake(require_wake=enabled)
+                except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
+                  log.warning("Could not switch the Lark meeting's wake requirement: %s", exc)
+                  await _send_response(channel, chat_id, (
+                    "Could not switch the meeting's wake requirement. "
+                    f"{exc or 'The audio gate did not confirm the change.'}"
+                  ), db)
+                  return
+              group_config["need_mention"] = enabled
+              try:
+                gcfg.save_config(channel.token, chat_id, group_config)
+              except Exception as exc:
+                log.warning("Could not save the Lark mention requirement: %s", exc)
+                if tool is not None:
+                  try:
+                    await tool.reconfigure_wake(require_wake=need_mention)
+                  except (OSError, RuntimeError, TimeoutError, ValueError) as rollback_exc:
+                    log.warning("Could not restore the meeting's previous wake requirement: %s", rollback_exc)
+                    if tool.bridge is not None:
+                      await tool.bridge.close()
+                await _send_response(channel, chat_id, "Could not save the @mention requirement.", db)
+                return
               need_mention = enabled
-              _gc = gcfg.load_config(channel.token, chat_id)
-              _gc["need_mention"] = need_mention
-              gcfg.save_config(channel.token, chat_id, _gc)
+              notice = ""
+              if tool is not None:
+                notice = (" The current meeting now requires a wake phrase." if enabled
+                          else " The current meeting now passes audio through directly.")
               await _send_response(
                 channel, chat_id,
                 f"@mention requirement **{'on' if need_mention else 'off'}**.{notice}", db)
             finally:
-              if voice_protection_settled is not None:
-                voice_protection_settled.set()
+              if voice_policy_settled is not None:
+                voice_policy_settled.set()
+                voice_policy_settled = None
           elif response == "__norm_list__":
             from .norms import get_norms
             norms = get_norms(channel.token, chat_id)

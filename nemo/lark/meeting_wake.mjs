@@ -1,10 +1,11 @@
-// Only this processor feeds the Codex input track when wake detection is enabled.
+// The same processor feeds the Codex input track in both meeting modes.
 const detectorRate = 16000;
 const packetSamples = 1920;
 
 class MeetingWakeInput extends AudioWorkletProcessor {
-  constructor() {
+  constructor(options) {
     super();
+    this.requireWake = options?.processorOptions?.requireWake ?? true;
     this.tracking = false;
     this.generation = 0;
     this.deadline = 0;
@@ -14,10 +15,22 @@ class MeetingWakeInput extends AudioWorkletProcessor {
     this.count = 0;
     this.allocatePacket();
     this.port.onmessage = ({data}) => {
+      if (data.command === 'policy') {
+        this.requireWake = data.requireWake;
+        this.deadline = 0;
+        this.closedAt = -1;
+        this.nextGeneration();
+        this.port.postMessage({ policyId: data.policyId, requireWake: this.requireWake, generation: this.generation });
+        return;
+      }
+      if (data.command === 'start') {
+        this.tracking = true;
+        return;
+      }
+      if (!this.requireWake) return;
       const sameWindow = data.generation === this.generation;
       const recentAudio = data.capturedAt <= currentFrame && currentFrame - data.capturedAt <= sampleRate;
-      if (data.command === 'start') this.tracking = true;
-      else if (data.command === 'lock' && sameWindow && this.deadline) this.changeGate(false, 'lock');
+      if (data.command === 'lock' && sameWindow && this.deadline) this.changeGate(false, 'lock');
       else if (data.command === 'wake' && recentAudio && (sameWindow || (
         !this.deadline && data.generation === this.generation - 1 && data.capturedAt <= this.closedAt
       ))) {
@@ -36,18 +49,30 @@ class MeetingWakeInput extends AudioWorkletProcessor {
   changeGate(open, reason, activationGeneration) {
     this.deadline = open ? currentFrame + 5 * sampleRate : 0;
     if (!open) this.closedAt = currentFrame;
+    this.nextGeneration();
+    this.port.postMessage({ gateOpen: open, generation: this.generation, reason, activationGeneration });
+  }
+
+  nextGeneration() {
     this.generation++;
     this.phase = this.sum = this.count = this.offset = 0;
-    this.port.postMessage({ gateOpen: open, generation: this.generation, reason, activationGeneration });
   }
 
   process(inputs, outputs) {
     if (this.deadline && currentFrame >= this.deadline) this.changeGate(false, 'timeout');
-    const input = inputs[0][0];
-    if (!input || !this.tracking) return true;
-    if (this.deadline) outputs[0][0].set(input.subarray(0, this.deadline - currentFrame));
+    const input = inputs[0];
+    if (!input[0]) return true;
+    if (!this.requireWake || this.deadline) {
+      const length = this.requireWake ? this.deadline - currentFrame : input[0].length;
+      for (const [index, output] of outputs[0].entries()) {
+        output.set((input[index] ?? input[0]).subarray(0, length));
+      }
+    }
+    if (!this.requireWake || !this.tracking) return true;
 
-    for (const sample of input) {
+    for (let index = 0; index < input[0].length; index++) {
+      const left = input[0][index];
+      const sample = (left + (input[1]?.[index] ?? left)) / 2;
       this.phase += detectorRate;
       this.sum += sample;
       this.count++;

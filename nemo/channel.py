@@ -200,6 +200,14 @@ class Channel(ABC):
     """Provide the current turn with a tool for its resolved meeting."""
     return None
 
+  async def update_meeting_transcript(
+    self, source: IncomingMessage, url: str, started_at: float,
+    segments: list[VoiceTranscriptEvent], drafts: list[VoiceTranscriptEvent], *,
+    ref: CardRef | None, final: bool, incomplete: bool,
+  ) -> CardRef | None:
+    """Create or update a live transcript in the originating conversation."""
+    return None
+
   async def send_meeting_transcript(
     self, source: IncomingMessage, url: str, started_at: float,
     segments: list[VoiceTranscriptEvent], *, incomplete: bool,

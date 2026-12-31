@@ -20,7 +20,7 @@ from nemo.coding_agent import VoiceProgress
 from nemo.lark import livecodes
 from nemo.lark_channel import LarkChannel
 from nemo.turn import (
-  AnswerEvent, DoneEvent, ErrorEvent, ProgressEvent, VoiceTextReplyEvent, VoiceTranscriptEvent,
+  AnswerEvent, DoneEvent, ErrorEvent, ProgressEvent, VoiceMediaEndedEvent, VoiceTextReplyEvent, VoiceTranscriptEvent,
 )
 
 
@@ -100,15 +100,43 @@ def _fake_server():
         notify("thread/realtime/transcript/delta", threadId=thread_id,
                role="assistant", delta="unconfirmed")
         notify("thread/realtime/transcript/done", threadId=thread_id,
+               role="assistant", text="")
+        notify("thread/realtime/transcript/done", threadId=thread_id,
                role="assistant", text="Hi.")
+      if case == "voice_item_transcript":
+        notify("thread/realtime/item/started", threadId=thread_id,
+               item={"id": "voice", "type": "realtimeSessionStarted"})
+        for item_id, partial in (("one", "first"), ("two", "second")):
+          notify("thread/realtime/item/started", threadId=thread_id,
+                 item={"id": item_id, "type": "transcriptSegment", "role": "user", "text": ""})
+          notify("thread/realtime/item/transcript/delta", threadId=thread_id,
+                 itemId=item_id, delta=partial)
+          notify("thread/realtime/transcript/delta", threadId=thread_id, role="user", delta=partial)
+        notify("thread/realtime/item/completed", threadId=thread_id,
+               item={"id": "one", "type": "transcriptSegment", "role": "user", "text": "first complete"})
+        notify("thread/realtime/transcript/done", threadId=thread_id, role="user", text="first complete")
+        notify("thread/realtime/item/transcript/delta", threadId=thread_id, itemId="two", delta=" more")
     elif method == "thread/realtime/stop":
       assert params["threadId"] == thread_id
-      reply()
+      if case == "voice_stop_rpc_error":
+        # A stop rejection and a completed utterance arrive in the same batch.
+        print("\n".join(map(json.dumps, [
+          {"id": request_id, "error": {"code": -32600, "message": "audio already closed"}},
+          {"method": "thread/realtime/item/completed", "params": {
+            "threadId": thread_id, "item": {"id": "last-spoken", "type": "transcriptSegment",
+                                            "role": "user", "text": "spoken before hangup"},
+          }},
+        ])), flush=True)
+      else:
+        reply()
       if case == "voice_transcript":
         notify("thread/realtime/transcript/done", threadId=thread_id,
                role="user", text="hello")
-      notify("thread/realtime/closed", threadId=thread_id)
-      if case == "voice_text_after_hangup":
+      if case == "voice_realtime_error":
+        notify("thread/realtime/error", threadId=thread_id, message="realtime sideband failed")
+      elif case != "voice_stop_rpc_error":
+        notify("thread/realtime/closed", threadId=thread_id)
+      if case in {"voice_text_after_hangup", "voice_stop_rpc_error", "voice_realtime_error"}:
         item("item/completed", "agentMessage", id="answer", text="finished after hangup")
         completed()
       elif case == "voice_start_racing_hangup":
@@ -129,7 +157,7 @@ def _fake_server():
           marker.touch()
           refuse("failed to connect to websocket")
           continue
-      if case in {"voice_text", "voice_text_after_hangup", "voice_steer_unsupported",
+      if case in {"voice_text", "voice_text_after_hangup", "voice_stop_rpc_error", "voice_realtime_error", "voice_steer_unsupported",
                   "voice_start_racing_hangup", "voice_early_text_failure"}:
         client_id = params["clientUserMessageId"]
         assert params["threadId"] == thread_id
@@ -343,10 +371,40 @@ def test_voice_forwards_final_speech_from_the_current_thread_through_hangup(tmp_
   events, input_locks = asyncio.run(_voice_transcript_events(tmp_path, app_server))
   assert events == [
     VoiceTranscriptEvent("user", "hello"),
+    VoiceTranscriptEvent("assistant", "unconfirmed", final=False),
+    VoiceTranscriptEvent("assistant", ""),
     VoiceTranscriptEvent("assistant", "Hi."),
     VoiceTranscriptEvent("user", "hello"),
   ]
   assert input_locks == 1
+
+
+async def _item_transcript_events(tmp_path, app_server):
+  agent = app_server("voice_item_transcript")
+  await agent.start(str(tmp_path), "default", resume="fixture-thread")
+  events = []
+  await agent.run_voice(_VoiceBridge(), events.append)
+  return [event for event in events if isinstance(event, VoiceTranscriptEvent)]
+
+
+def test_item_transcript_keeps_overlapping_speech_separate_and_ignores_duplicate_flat_events(tmp_path, app_server):
+  assert asyncio.run(_item_transcript_events(tmp_path, app_server)) == [
+    VoiceTranscriptEvent("user", "", False, "one"),
+    VoiceTranscriptEvent("user", "first", False, "one"),
+    VoiceTranscriptEvent("user", "", False, "two"),
+    VoiceTranscriptEvent("user", "second", False, "two"),
+    VoiceTranscriptEvent("user", "first complete", item_id="one"),
+    VoiceTranscriptEvent("user", " more", False, "two"),
+  ]
+
+
+def test_control_without_item_notifications_same_role_drafts_lose_utterance_identity(tmp_path, app_server, monkeypatch):
+  monkeypatch.setattr(codex_app_server, "_TURN_NOTIFICATIONS", frozenset(
+    method for method in codex_app_server._TURN_NOTIFICATIONS if not method.startswith("thread/realtime/item/")))
+  assert asyncio.run(_item_transcript_events(tmp_path, app_server)) == [
+    VoiceTranscriptEvent("user", "first", False), VoiceTranscriptEvent("user", "second", False),
+    VoiceTranscriptEvent("user", "first complete"),
+  ]
 
 
 class _OpenVoiceBridge(_VoiceBridge):
@@ -362,6 +420,40 @@ class _OpenVoiceBridge(_VoiceBridge):
 
   async def wait_closed(self, on_wake):
     await self.hangup.wait()
+
+
+@pytest.mark.parametrize(("case", "failure"), [
+  ("voice_text_after_hangup", "media leg failed"),
+  ("voice_stop_rpc_error", "audio already closed"),
+  ("voice_realtime_error", "realtime sideband failed"),
+])
+def test_voice_reports_failed_media_end_before_delivering_the_pending_text_reply(tmp_path, app_server, case, failure):
+  async def run():
+    class FailedMediaBridge(_OpenVoiceBridge):
+      async def wait_closed(self, on_wake):
+        await super().wait_closed(on_wake)
+        if case == "voice_text_after_hangup":
+          raise RuntimeError("media leg failed")
+
+    agent = app_server(case)
+    await agent.start(str(tmp_path), "default", resume="fixture-thread")
+    bridge = FailedMediaBridge()
+    events = []
+    call = asyncio.create_task(agent.run_voice(bridge, events.append))
+    await asyncio.wait_for(bridge.listening.wait(), timeout=3)
+    receipt = await agent.submit_steer("run tests", "om_typed")
+    assert receipt is not None and receipt.disposition == "consumed"
+    bridge.hangup.set()
+    with pytest.raises(RuntimeError, match=failure):
+      await asyncio.wait_for(call, timeout=3)
+    if case == "voice_stop_rpc_error":
+      spoken = VoiceTranscriptEvent("user", "spoken before hangup", item_id="last-spoken")
+      assert events.index(spoken) < events.index(VoiceMediaEndedEvent(incomplete=True))
+    assert [event for event in events if isinstance(event, (VoiceMediaEndedEvent, VoiceTextReplyEvent))] == [
+      VoiceMediaEndedEvent(incomplete=True), VoiceTextReplyEvent("om_typed", "finished after hangup"),
+    ]
+
+  asyncio.run(run())
 
 
 def test_new_wake_interrupts_the_current_codex_turn_without_hanging_up(tmp_path, app_server):
@@ -535,7 +627,7 @@ def test_control_voice_drops_transcript_without_the_app_server_notification(
 ):
   monkeypatch.setattr(
     codex_app_server, "_TURN_NOTIFICATIONS",
-    codex_app_server._TURN_NOTIFICATIONS - {"thread/realtime/transcript/done"},
+    codex_app_server._TURN_NOTIFICATIONS - {"thread/realtime/transcript/done", "thread/realtime/transcript/delta"},
   )
   assert asyncio.run(_voice_transcript_events(tmp_path, app_server)) == ([], 0)
 

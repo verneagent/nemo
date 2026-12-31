@@ -49,7 +49,7 @@ from nemo.turn import (
   BackgroundTurnDoneEvent,
   CompactNoticeEvent, CompactStartedEvent, DoneEvent,
   ProgressEvent, RateLimitNoticeEvent, TaskDoneEvent, TaskStartedEvent, VoiceTextReplyEvent,
-  VoiceTranscriptEvent,
+  VoiceMediaStartedEvent, VoiceTranscriptEvent,
 )
 
 
@@ -115,6 +115,7 @@ class _FakeChannel:
   deliver_reply_artifacts = Channel.deliver_reply_artifacts
   meeting_request = Channel.meeting_request
   meeting_voice = Channel.meeting_voice
+  update_meeting_transcript = Channel.update_meeting_transcript
   send_meeting_transcript = Channel.send_meeting_transcript
   send_voice_text_reply = Channel.send_voice_text_reply
 
@@ -843,7 +844,9 @@ def test_meeting_requests_queued_during_a_turn_keep_their_own_messages():
   ("ou_user", True, False, 1, False, ""), ("ou_user", True, True, 1, False, ""),
   ("ou_user", False, False, 0, False, ""), ("ou_guest", True, False, 0, False, ""),
   ("ou_user", True, False, 1, True, ""), ("ou_user", True, False, 1, False, "invite"),
-  ("ou_user", True, False, 1, False, "connect"),
+  ("ou_user", True, False, 1, False, "on"), ("ou_user", True, False, 1, True, "off"),
+  ("ou_user", True, False, 1, False, "unavailable"), ("ou_user", True, False, 1, False, "save_error"),
+  ("ou_user", True, False, 1, False, "live"),
 ])
 def test_natural_invitation_only_connects_voice_when_the_operator_model_selects_it(
     tmp_path, sender, selects_voice, disconnects, expected_calls, need_mention, switch_mention,
@@ -851,6 +854,9 @@ def test_natural_invitation_only_connects_voice_when_the_operator_model_selects_
   from contextlib import asynccontextmanager
   from nemo.lark.meetings import MeetingMessages
 
+  live_card = switch_mention == "live"
+  if live_card:
+    switch_mention = ""
   link = "https://vc-sg.larksuite.com/j/870636296"
   shared = _command_message(link, "om_share")
   invitation = "进来一起聊两句吧"
@@ -867,28 +873,57 @@ def test_natural_invitation_only_connects_voice_when_the_operator_model_selects_
         await asyncio.sleep(0.01)
       return message
 
-  channel = MeetingChannel("oc_test", [shared, msg] if switch_mention else [shared, msg, end])
+  channel = MeetingChannel("oc_test", [shared, msg] if switch_mention or live_card else [shared, msg, end])
   channel.meeting_request = MeetingMessages(mock.Mock(), mock.Mock()).request
   bridge = mock.Mock()
   tool = mock.Mock(instruction="Only the model can select this meeting tool", bridge=None)
-  wake_bridge = mock.Mock()
   mention_changed = asyncio.Event()
-  voice_closed = asyncio.Event()
-
-  async def close_voice():
-    assert not mention_changed.is_set()
-    voice_closed.set()
+  policy_rejected = asyncio.Event()
+  applied_policies = []
 
   async def reconfigure(*, require_wake):
-    assert require_wake is True
-    tool.bridge = wake_bridge
+    if switch_mention != "invite":
+      assert not mention_changed.is_set()
+    if switch_mention == "unavailable":
+      raise RuntimeError("Install captain-nemo[voice-wake] in the Nemo environment.")
+    applied_policies.append(require_wake)
+
+  def save_config(*_):
+    if switch_mention == "save_error":
+      raise RuntimeError("Could not update the config pin")
+    mention_changed.set()
+
+  async def send_response(_channel, _chat_id, text, _db):
+    if "Could not switch the meeting's wake requirement" in text or "Could not save the @mention requirement" in text:
+      policy_rejected.set()
 
   tool.reconfigure_wake = mock.AsyncMock(side_effect=reconfigure)
-  bridge.close = mock.AsyncMock(side_effect=close_voice)
+  bridge.close = mock.AsyncMock()
   prompts = []
   segments = [VoiceTranscriptEvent("user", "试一下转写"),
               VoiceTranscriptEvent("assistant", "听见了")]
   channel.send_meeting_transcript = mock.AsyncMock(return_value="om_transcript")
+  ref = CardRef("om_live", "card_live", msg.message_id)
+  card_open = asyncio.Event()
+  draft_seen = asyncio.Event()
+  failed_live_create = False
+  first_draft = VoiceTranscriptEvent("user", "试一", False, "first")
+  unfinished_draft = VoiceTranscriptEvent("user", "下一句", False, "second")
+  if live_card:
+    segments[0] = replace(segments[0], item_id="first")
+
+  if live_card:
+    async def update_transcript(*args, **kwargs):
+      nonlocal failed_live_create
+      if kwargs["ref"] is None:
+        if not failed_live_create:
+          failed_live_create = True
+          raise RuntimeError("transient live card failure")
+        card_open.set()
+      if args[4] == [first_draft, unfinished_draft]:
+        draft_seen.set()
+      return ref
+    channel.update_meeting_transcript = mock.AsyncMock(side_effect=update_transcript)
 
   @asynccontextmanager
   async def meeting_voice(url, *, require_wake):
@@ -910,14 +945,29 @@ def test_natural_invitation_only_connects_voice_when_the_operator_model_selects_
     return 0.0, {}
 
   async def receive_voice(bridge, on_event):
-    if switch_mention == "connect":
-      channel._messages.append(_command_message("/mention on", "om_change_during_connect"))
+    if switch_mention in {"on", "off", "unavailable", "save_error"}:
+      command = _command_message("/mention off" if switch_mention == "off" else "/mention on",
+                                 "om_change_during_connect")
+      if switch_mention == "off":
+        command.text = f"@_user_1 {command.text}"
+        command.mentions = [{"key": "@_user_1", "id": "ou_bot"}]
+      channel._messages.append(command)
       try:
-        await asyncio.wait_for(voice_closed.wait(), timeout=3)
+        outcome = policy_rejected if switch_mention in {"unavailable", "save_error"} else mention_changed
+        await asyncio.wait_for(outcome.wait(), timeout=3)
       finally:
         channel._messages.append(end)
+    if live_card:
+      on_event(VoiceMediaStartedEvent())
+      await asyncio.wait_for(card_open.wait(), 2)
+      on_event(replace(first_draft, text="试"))
+      on_event(unfinished_draft)
+      on_event(replace(first_draft, text="一"))
+      await asyncio.wait_for(draft_seen.wait(), 2)
     for segment in segments:
       on_event(segment)
+    if live_card:
+      channel._messages.append(end)
     if disconnects:
       raise RuntimeError("media disconnected")
     if switch_mention == "invite":
@@ -935,23 +985,38 @@ def test_natural_invitation_only_connects_voice_when_the_operator_model_selects_
        mock.patch.object(runner, "run_turn", side_effect=run_turn), \
        mock.patch.object(runner, "supports_voice", return_value=True), \
        mock.patch.object(runner, "run_voice", side_effect=receive_voice) as run_voice, \
-       mock.patch("nemo.agent._send_response", new_callable=mock.AsyncMock), \
+       mock.patch("nemo.agent._send_response", side_effect=send_response), \
        mock.patch("nemo.group_config.load_config", return_value={"need_mention": need_mention}), \
-       mock.patch("nemo.group_config.save_config", side_effect=lambda *_: mention_changed.set()), \
+       mock.patch("nemo.group_config.save_config", side_effect=save_config), \
        mock.patch("nemo.guests.get_member_roles", return_value={"ou_guest": "coowner"}), \
        mock.patch("nemo.config.load_relay_config", return_value=("", "")), \
        mock.patch("signal.signal"):
     assert asyncio.run(main_loop("oc_test", str(tmp_path), "claude-opus-4-6")) == 0
 
   assert run_voice.await_count == expected_calls
-  assert channel.send_meeting_transcript.await_count == expected_calls
+  assert channel.send_meeting_transcript.await_count == (0 if live_card else expected_calls)
+  if live_card:
+    failed, first, draft, last = channel.update_meeting_transcript.await_args_list
+    assert failed == first
+    assert first.args[4] == []
+    assert first.kwargs["ref"] is None
+    assert draft.args[4] == [first_draft, unfinished_draft]
+    assert draft.kwargs["ref"] == ref
+    assert last.args[3:5] == (segments, [unfinished_draft])
+    assert last.kwargs == {"ref": ref, "final": True, "incomplete": False}
   assert tool.instruction not in prompts[0]
   assert any(invitation in prompt for prompt in prompts)
   assert any(tool.instruction in prompt for prompt in prompts) == (sender == "ou_user")
-  assert tool.reconfigure_wake.await_count == int(switch_mention == "invite")
-  assert voice_closed.is_set() is (switch_mention == "connect")
+  assert tool.reconfigure_wake.await_count == int(bool(switch_mention)) + int(switch_mention == "save_error")
+  assert applied_policies == {
+    "invite": [True], "on": [True], "off": [False], "save_error": [True, False],
+  }.get(switch_mention, [])
+  assert mention_changed.is_set() is (switch_mention in {"invite", "on", "off"})
+  assert policy_rejected.is_set() is (switch_mention in {"unavailable", "save_error"})
+  bridge.close.assert_not_awaited()
   if expected_calls:
-    assert run_voice.await_args.args[0] is (wake_bridge if switch_mention == "invite" else bridge)
+    assert run_voice.await_args.args[0] is bridge
+  if expected_calls and not live_card:
     source, url, started_at, published = channel.send_meeting_transcript.await_args.args
     assert source == msg and url == link and started_at > 0
     assert published == segments

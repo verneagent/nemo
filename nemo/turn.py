@@ -106,9 +106,16 @@ class AnswerEvent:
 
 @dataclass(frozen=True)
 class VoiceTranscriptEvent:
-  """One completed utterance from the current voice conversation."""
+  """A transcript delta or the authoritative completed utterance."""
   role: Literal["user", "assistant"]
   text: str
+  final: bool = True
+  item_id: str = ""
+
+
+@dataclass(frozen=True)
+class VoiceMediaStartedEvent:
+  """The meeting audio connection is ready."""
 
 
 @dataclass(frozen=True)
@@ -120,7 +127,8 @@ class VoiceTextReplyEvent:
 
 @dataclass(frozen=True)
 class VoiceMediaEndedEvent:
-  """The voice transcript is finalized while a typed turn keeps running."""
+  """The media leg ended independently of any running text turn."""
+  incomplete: bool = False
 
 
 @dataclass
@@ -273,7 +281,7 @@ class BackgroundTurnDoneEvent:
 
 
 TurnEvent = (
-  ProgressEvent | AnswerEvent | VoiceTranscriptEvent | VoiceTextReplyEvent | VoiceMediaEndedEvent |
+  ProgressEvent | AnswerEvent | VoiceTranscriptEvent | VoiceTextReplyEvent | VoiceMediaStartedEvent | VoiceMediaEndedEvent |
   TaskStartedEvent | TaskDoneEvent | DoneEvent | ErrorEvent |
   RateLimitNoticeEvent | CompactStartedEvent | CompactNoticeEvent |
   StaleLeakNoticeEvent | BackgroundTaskDoneEvent | BackgroundTurnDoneEvent

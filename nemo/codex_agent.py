@@ -30,7 +30,7 @@ from .codex_app_server import (
 from .db import Database
 from .turn import (
   AnswerDeltaEvent, AnswerEvent, DoneEvent, ErrorEvent, ProgressEvent, TurnEvent, canonical_usage,
-  VoiceMediaEndedEvent, VoiceTextReplyEvent, VoiceTranscriptEvent,
+  VoiceMediaEndedEvent, VoiceMediaStartedEvent, VoiceTextReplyEvent, VoiceTranscriptEvent,
 )
 from .types import JsonObject, JsonValue
 
@@ -389,6 +389,8 @@ class _VoiceSession:
   unbound_results: dict[str, str] = field(default_factory=dict)
   steers: dict[str, str] = field(default_factory=dict)
   text_turns: dict[str, _VoiceTextTurn] = field(default_factory=dict)
+  transcript_items: dict[str, VoiceTranscriptEvent] = field(default_factory=dict)
+  item_transcripts: bool = False
 
   def bind_text_turn(self, turn_id: str, client_id: str) -> None:
     if client_id in self.starts and turn_id not in self.unbound_results:
@@ -756,7 +758,7 @@ class CodexCodingAgent(CodingAgent):
     })
     async with asyncio.timeout(25):
       while True:
-        method, params = await self._voice_notification(connection, active.thread_id, on_event)
+        method, params = await self._voice_notification(connection, active.thread_id, on_event, voice=active.voice)
         if method in ("thread/realtime/error", "thread/realtime/closed"):
           raise RuntimeError(str(params.get("message") or "Codex voice closed during setup."))
         sdp = params.get("sdp")
@@ -766,23 +768,61 @@ class CodexCodingAgent(CodingAgent):
     await self._emit_event(on_event, ProgressEvent(
       kind="thinking", summary="Voice connected to the current Codex conversation.", first=True,
     ))
+    await self._emit_event(on_event, VoiceMediaStartedEvent())
     await self._wait_for_voice_end(connection, active, bridge, on_event)
 
   async def _voice_notification(
     self, connection: AppServer, thread_id: str, on_event: Callable[[TurnEvent], None],
-    *, bridge: VoiceBridge | None = None,
+    *, bridge: VoiceBridge | None = None, voice: _VoiceSession | None = None, queued_only: bool = False,
   ) -> tuple[str, JsonObject]:
     while True:
+      if queued_only and not connection.has_notifications:
+        return "", {}
       method, params = await connection.notification()
       if params.get("threadId") != thread_id:
         continue
-      if method != "thread/realtime/transcript/done":
+      if method in ("thread/realtime/item/started", "thread/realtime/item/completed"):
+        if voice is None:
+          continue
+        item = json_object(params.get("item"))
+        kind, item_id, role = item.get("type"), item.get("id"), item.get("role")
+        if kind == "realtimeSessionStarted":
+          voice.item_transcripts = True
+        if kind != "transcriptSegment" or not isinstance(item_id, str) or not item_id:
+          continue
+        if role not in ("user", "assistant"):
+          continue
+        voice.item_transcripts = True
+        if method.endswith("/started"):
+          started = VoiceTranscriptEvent(role, "", False, item_id)
+          voice.transcript_items[item_id] = started
+          await self._emit_event(on_event, started)
+        else:
+          voice.transcript_items.pop(item_id, None)
+          text = item.get("text")
+          await self._emit_event(on_event, VoiceTranscriptEvent(
+            role, text.strip() if isinstance(text, str) else "", item_id=item_id))
+      elif method == "thread/realtime/item/transcript/delta":
+        item_id, delta = params.get("itemId"), params.get("delta")
+        if voice is not None and isinstance(item_id, str) and isinstance(delta, str) and delta:
+          item = voice.transcript_items.get(item_id)
+          if item is not None:
+            await self._emit_event(on_event, VoiceTranscriptEvent(item.role, delta, False, item_id))
+      elif method in ("thread/realtime/transcript/done", "thread/realtime/transcript/delta"):
+        final = method.endswith("/done")
+        role, text = params.get("role"), params.get("text" if final else "delta")
+        if final and role == "user" and bridge is not None:
+          await bridge.lock_input()
+        # Codex sends the role-only events alongside canonical items. Keep
+        # the early input gate signal above, but display each utterance once.
+        if voice is not None and voice.item_transcripts:
+          continue
+        if role in ("user", "assistant") and isinstance(text, str) and (final or text):
+          item_id = params.get("itemId")
+          await self._emit_event(on_event, VoiceTranscriptEvent(
+            role, text.strip() if final else text, final, item_id if isinstance(item_id, str) else ""))
+      else:
         return method, params
-      role, text = params.get("role"), params.get("text")
-      if role == "user" and bridge is not None:
-        await bridge.lock_input()
-      if role in ("user", "assistant") and isinstance(text, str) and text.strip():
-        await self._emit_event(on_event, VoiceTranscriptEvent(role, text.strip()))
 
   async def _wait_for_voice_end(
     self, connection: AppServer, active: _AppTurn, bridge: VoiceBridge,
@@ -793,14 +833,21 @@ class CodexCodingAgent(CodingAgent):
     await voice.set_activity("listening")
     voice.ready = not active.interrupted.is_set()
 
-    async def drain_realtime() -> None:
+    async def drain_realtime() -> bool:
       while True:
-        method, params = await self._voice_notification(connection, active.thread_id, on_event, bridge=bridge)
+        method, params = await self._voice_notification(connection, active.thread_id, on_event, bridge=bridge, voice=voice)
         if method == "thread/realtime/error":
           raise RuntimeError(str(params.get("message") or "Codex voice disconnected."))
         if method == "thread/realtime/closed":
-          return
-        await self._voice_turn_event(voice, method, params, on_event)
+          return params.get("reason") == "error"
+        delivery = asyncio.create_task(self._voice_turn_event(voice, method, params, on_event))
+        try:
+          await asyncio.shield(delivery)
+        except asyncio.CancelledError:
+          # The notification was already removed from the queue. Let it
+          # settle before handing notification ownership to the text drain.
+          await asyncio.gather(delivery, return_exceptions=True)
+          raise
 
     async def interrupt_for_wake() -> None:
       turn_id = voice.active_turn_id
@@ -818,26 +865,49 @@ class CodexCodingAgent(CodingAgent):
     try:
       done, _ = await asyncio.wait({media, realtime}, return_when=asyncio.FIRST_COMPLETED)
       voice.ready = False
-      if realtime in done:
-        realtime.result()
-      else:
-        # Drain finalized speech even if the Lark media leg failed.
-        if not active.interrupted.is_set():
-          await connection.request("thread/realtime/stop", {"threadId": active.thread_id})
-        await asyncio.wait_for(realtime, timeout=5)
+      shutdown_error = None
+      deferred_text_events: list[tuple[str, JsonObject]] = []
+      try:
+        if realtime in done:
+          realtime_failed = realtime.result()
+        else:
+          # Drain finalized speech even if the Lark media leg failed.
+          if not active.interrupted.is_set():
+            await connection.request("thread/realtime/stop", {"threadId": active.thread_id})
+          realtime_failed = await asyncio.wait_for(realtime, timeout=5)
+      except (OSError, RuntimeError, ValueError) as exc:
+        shutdown_error = exc
+        realtime_failed = True
+        realtime.cancel()
+        await asyncio.gather(realtime, return_exceptions=True)
+        # The stop RPC can fail before speech completions already received on
+        # stdout are consumed. Settle those before freezing the transcript,
+        # and handle queued text turn events after the media-ended notification.
+        while connection.has_notifications:
+          try:
+            method, params = await self._voice_notification(connection, active.thread_id, on_event,
+                                                           voice=voice, queued_only=True)
+          except AppServerDisconnected:
+            break
+          if method:
+            deferred_text_events.append((method, params))
       media_error = media.exception() if media in done else None
-      if (voice.start_calls or voice.text_turns) and not active.interrupted.is_set():
+      await self._emit_event(on_event, VoiceMediaEndedEvent(incomplete=realtime_failed or media_error is not None))
+      for method, params in deferred_text_events:
+        await self._voice_turn_event(voice, method, params, on_event)
+      if ((voice.start_calls or voice.text_turns) and connection.connected
+          and not active.interrupted.is_set()):
         await bridge.close()
-        if media_error is None:
-          await self._emit_event(on_event, VoiceMediaEndedEvent())
         # JSON-RPC receives remain independent of this notification consumer.
         # An in-flight start has a timeout and can still bind a turn on success.
         await asyncio.gather(*(settled.wait() for settled in voice.start_calls))
         # A regular text turn can outlive the media connection. Keep using this
         # App Server until its reply arrives, without accepting new voice input.
         while voice.text_turns and not active.interrupted.is_set():
-          method, params = await self._voice_notification(connection, active.thread_id, on_event)
+          method, params = await self._voice_notification(connection, active.thread_id, on_event, voice=voice)
           await self._voice_turn_event(voice, method, params, on_event)
+      if shutdown_error is not None:
+        raise shutdown_error
       if media_error is not None:
         media.result()
     finally:

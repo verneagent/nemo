@@ -13,7 +13,7 @@ import pytest
 
 from nemo import config, group_config
 from nemo.channel import IncomingMessage
-from nemo.lark import api, meeting_voice, meetings
+from nemo.lark import api, meeting_voice, meeting_wake, meetings
 from nemo.lark_channel import LarkChannel
 
 
@@ -203,14 +203,22 @@ def _exercise_browser_voice_shutdown(tmp_path, *, leave_control=True):
     pytest.skip("Node.js is required to exercise the guest browser bridge")
   playwright = tmp_path / "node_modules" / "playwright"
   playwright.mkdir(parents=True)
-  browser_script = tmp_path / "meeting_voice.mjs"
-  shutil.copyfile(Path(meeting_voice.__file__).with_suffix(".mjs"), browser_script)
+  source = Path(meeting_voice.__file__).parent
+  browser_script = tmp_path / "nemo" / "lark" / "meeting_voice.mjs"
+  browser_script.parent.mkdir(parents=True)
+  for name in ("meeting_voice.mjs", "meeting_wake.mjs"):
+    shutil.copyfile(source / name, browser_script.with_name(name))
+  assets = browser_script.parents[1] / "assets"
+  assets.mkdir()
+  for name in ("meeting-wake.opus", "meeting-goodbye.opus"):
+    shutil.copyfile(source.parent / "assets" / name, assets / name)
   trace = tmp_path / "guest-actions"
   (playwright / "index.js").write_text("""
     const { appendFileSync } = require('node:fs');
     const record = action => appendFileSync(process.env.NEMO_TEST_GUEST_ACTIONS, action + '\\n');
     let url, browserClosed, waitingForClose, confirmVisible = false, inMeeting = false;
     let waits = 0;
+    const bindings = new Map();
     const action = (role, name, visible, click) => ({role, name, visible, click});
     const actions = [
       action('button', '加入会议', () => !inMeeting, () => { inMeeting = true; }),
@@ -260,14 +268,23 @@ def _exercise_browser_voice_shutdown(tmp_path, *, leave_control=True):
           entry.name !== '挂断' || process.env.NEMO_TEST_LEAVE_CONTROL === '1'
         )));
       },
-      async evaluate(_fn, argument) { if (argument === undefined) return 'v=offer'; },
+      async evaluate(_fn, argument) {
+        if (Number.isInteger(argument?.policyId)) {
+          const frame = { parentFrame: () => null, url: () => url };
+          await bindings.get('nemoWakePolicyApplied')({frame}, argument.policyId, argument.policyId);
+        }
+        if (argument === undefined) return 'v=offer';
+      },
       async waitForFunction() {
         if (++waits === 3) await new Promise((_, reject) => { waitingForClose = reject; });
       },
       isClosed() { return browserClosed; },
     };
     exports.chromium = {launch: async () => ({
-      async newContext() { return {async addInitScript() {}, async newPage() {return page;}}; },
+      async newContext() { return {
+        async exposeBinding(name, binding) { bindings.set(name, binding); },
+        async addInitScript() {}, async newPage() {return page;},
+      }; },
       async close() {
         browserClosed = true;
         record('closed browser');
@@ -286,9 +303,15 @@ def _exercise_browser_voice_shutdown(tmp_path, *, leave_control=True):
     try:
       async with asyncio.timeout(10):
         assert json.loads(await process.stdout.readline()) == {"sdp": "v=offer"}
+        process.stdin.write(b'{"policyId":1,"requireWake":true}\n')
+        await process.stdin.drain()
+        assert json.loads(await process.stdout.readline()) == {"policyId": 1, "generation": 1}
         process.stdin.write(b'{"sdp":"v=answer"}\n')
         await process.stdin.drain()
         assert json.loads(await process.stdout.readline()) == {"status": "connected"}
+        process.stdin.write(b'{"policyId":2,"requireWake":false}\n')
+        await process.stdin.drain()
+        assert json.loads(await process.stdout.readline()) == {"policyId": 2, "generation": 2}
         process.stdin.close()
         assert json.loads(await process.stdout.readline()) == {"status": "closed"}
         assert await process.wait() == 0
@@ -311,6 +334,44 @@ def test_control_stopping_voice_without_a_leave_control_only_closes_the_browser(
   actions, errors = _exercise_browser_voice_shutdown(tmp_path, leave_control=False)
   assert actions == ["closed browser"]
   assert "Could not confirm leaving Lark meeting" in errors
+
+
+def test_local_wake_detector_loads_full_phrases():
+  pytest.importorskip("pocketsphinx")
+  detector = meeting_wake.MeetingWakeDetector()
+
+  phrases = detector._decoder.get_kws()
+  assert phrases is not None
+  assert {phrase.strip() for phrase in phrases.splitlines()} == {
+    "hi nemo", "hey nemo(2)", "ni hao nemo(2)", "nihao nemo(2)", "nihao nemo(3)",
+    "nemo(2) nemo(2)",
+  }
+  assert detector.process(bytes(detector.packet_bytes), awake=False, generation=0) is None
+
+
+@pytest.fixture
+def short_hey_nemo_detector():
+  pytest.importorskip("pocketsphinx")
+  detector = meeting_wake.MeetingWakeDetector()
+  detector._decoder = Mock()
+  detector._decoder.seg.return_value = [Mock(word="hey nemo(2)", start_frame=7, end_frame=43)]
+  return detector
+
+
+def test_short_hey_nemo_match_does_not_wake(short_hey_nemo_detector):
+  detector = short_hey_nemo_detector
+  pcm = bytes(detector.packet_bytes)
+  assert detector.process(pcm, awake=False, generation=0) is None
+  detector._decoder.seg.return_value = [Mock(word="hey nemo(2)", start_frame=9, end_frame=63)]
+  assert detector.process(pcm, awake=False, generation=0) == "wake"
+
+
+def test_control_without_hey_nemo_duration_guard_accepts_a_short_match(
+  short_hey_nemo_detector, monkeypatch,
+):
+  monkeypatch.setattr(meeting_wake, "MIN_HEY_NEMO_FRAMES", 0)
+  detector = short_hey_nemo_detector
+  assert detector.process(bytes(detector.packet_bytes), awake=False, generation=0) == "wake"
 
 
 def test_meeting_wake_gate_never_forwards_audio_before_wake_or_after_relock():
@@ -379,6 +440,120 @@ def test_meeting_wake_gate_never_forwards_audio_before_wake_or_after_relock():
   assert result.returncode == 0, result.stderr
 
 
+def _exercise_live_wake_policy(*, apply_policy):
+  node = shutil.which("node")
+  if node is None:
+    pytest.skip("Node.js is required to exercise the meeting wake gate")
+  script = r"""
+    import { pathToFileURL } from 'node:url';
+    const events = [];
+    let Worklet;
+    globalThis.sampleRate = 48000;
+    globalThis.currentFrame = 0;
+    globalThis.registerProcessor = (_name, processor) => { Worklet = processor; };
+    globalThis.AudioWorkletProcessor = class {
+      constructor() { this.port = { postMessage: event => events.push(event) }; }
+    };
+    await import(pathToFileURL(process.argv[2]));
+    const gate = new Worklet({ processorOptions: { requireWake: false } });
+    function send(data) {
+      if (data.command === 'policy' && process.argv[3] === 'false') return;
+      gate.port.onmessage({data});
+    }
+    function chunk() {
+      const left = new Float32Array(5760).fill(0.25);
+      const right = new Float32Array(5760).fill(0.5);
+      const outputs = [new Float32Array(5760), new Float32Array(5760)];
+      gate.process([[left, right]], [outputs]);
+      globalThis.currentFrame += 5760;
+      return outputs.map(channel => channel[0]);
+    }
+    send({ command: 'start' });
+    const levels = [chunk()];
+    send({ command: 'policy', policyId: 1, requireWake: true });
+    send({ command: 'wake', generation: 0, capturedAt: currentFrame });
+    levels.push(chunk());
+    const currentPacket = events.at(-1);
+    if (currentPacket?.pcm) {
+      send({ command: 'wake', generation: currentPacket.generation, capturedAt: currentPacket.capturedAt });
+    }
+    levels.push(chunk());
+    send({ command: 'policy', policyId: 2, requireWake: false });
+    levels.push(chunk());
+    send({ command: 'policy', policyId: 3, requireWake: true });
+    if (currentPacket?.pcm) {
+      send({ command: 'wake', generation: currentPacket.generation, capturedAt: currentFrame });
+    }
+    levels.push(chunk());
+    console.log(JSON.stringify({levels, ids: events.flatMap(event => event.policyId ?? []),
+      packets: events.filter(event => event.pcm).length}));
+  """
+  worklet = Path(meeting_voice.__file__).with_name("meeting_wake.mjs")
+  result = subprocess.run(
+    [node, "--input-type=module", "-e", script, "live-wake-policy", str(worklet), str(apply_policy).lower()],
+    capture_output=True, text=True, timeout=10, check=True,
+  )
+  return json.loads(result.stdout)
+
+
+def test_live_wake_policy_switches_stereo_audio_without_replacing_the_worklet():
+  result = _exercise_live_wake_policy(apply_policy=True)
+  assert result == {
+    "levels": [[0.25, 0.5], [0, 0], [0.25, 0.5], [0.25, 0.5], [0, 0]],
+    "ids": [1, 2, 3], "packets": 3,
+  }
+
+
+def test_control_without_live_policy_messages_audio_keeps_passing_through():
+  result = _exercise_live_wake_policy(apply_policy=False)
+  assert result == {"levels": [[0.25, 0.5]] * 5, "ids": [], "packets": 0}
+
+
+def test_meeting_wake_policy_acknowledgements_use_the_existing_bridge(monkeypatch):
+  async def run():
+    bridge = meeting_voice.LarkVoiceBridge(LINK)
+    received = asyncio.Queue()
+    written = asyncio.Queue()
+    monkeypatch.setattr(bridge, "_read_process", received.get)
+    monkeypatch.setattr(bridge, "_write", written.put)
+    bridge._wake_detector = Mock(packet_bytes=2, process=Mock(return_value="wake"))
+    reader = asyncio.create_task(bridge._read_output())
+    try:
+      enable = asyncio.create_task(bridge.reconfigure_wake(require_wake=True))
+      assert await written.get() == {"policyId": 1, "requireWake": True}
+      assert not enable.done()
+      received.put_nowait({"policyId": 1, "generation": 3})
+      await enable
+
+      received.put_nowait({"status": "connected"})
+      await bridge.answer("sdp")
+      assert await written.get() == {"sdp": "sdp"}
+      on_wake = AsyncMock()
+      media = asyncio.create_task(bridge.wait_closed(on_wake))
+      frame = {"wakeAudio": base64.b64encode(b"\x00\x00").decode(),
+               "awake": False, "generation": 2, "capturedAt": 42}
+      received.put_nowait(frame)
+      received.put_nowait({**frame, "generation": 3})
+      assert await written.get() == {"gate": "wake", "generation": 3, "capturedAt": 42}
+      received.put_nowait({"wakeOpened": 3})
+
+      disable = asyncio.create_task(bridge.reconfigure_wake(require_wake=False))
+      assert await written.get() == {"policyId": 2, "requireWake": False}
+      received.put_nowait({"policyId": 2, "generation": 5})
+      await disable
+      received.put_nowait({**frame, "generation": 4})
+      received.put_nowait({"status": "closed"})
+      await media
+      on_wake.assert_awaited_once()
+      bridge._wake_detector.process.assert_called_once()
+      assert written.empty()
+    finally:
+      reader.cancel()
+      await asyncio.gather(reader, return_exceptions=True)
+
+  asyncio.run(asyncio.wait_for(run(), timeout=3))
+
+
 def test_meeting_voice_relocks_current_speech_after_an_abandoned_window(monkeypatch):
   async def run():
     bridge = meeting_voice.LarkVoiceBridge(LINK, require_wake=True)
@@ -413,7 +588,7 @@ def test_meeting_voice_relocks_current_speech_after_an_abandoned_window(monkeypa
   asyncio.run(run())
 
 
-def test_chromium_loads_the_bundled_wake_worklet(tmp_path):
+def test_chromium_routes_bundled_wake_cues_to_the_meeting(tmp_path):
   node, cli = shutil.which("node"), shutil.which("playwright-cli")
   if node is None or cli is None:
     pytest.skip("The Playwright Chromium installation is needed for the worklet test")
@@ -423,7 +598,7 @@ def test_chromium_loads_the_bundled_wake_worklet(tmp_path):
     import { createRequire } from 'node:module';
     import { readFile } from 'node:fs/promises';
     import { pathToFileURL } from 'node:url';
-    const [bridge, worklet] = process.argv.slice(2);
+    const [bridge, worklet, wakeAsset, goodbyeAsset] = process.argv.slice(2);
     const { installMeetingMedia } = await import(pathToFileURL(bridge));
     const { chromium } = createRequire(import.meta.url)('playwright');
     const browser = await chromium.launch({headless:true, channel:'chromium',
@@ -435,20 +610,110 @@ def test_chromium_loads_the_bundled_wake_worklet(tmp_path):
     try {
       await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
       const page = await browser.newPage();
-      await page.addInitScript(installMeetingMedia, await readFile(worklet, 'utf8'));
+      await page.addInitScript(installMeetingMedia, {
+        wakeModule: await readFile(worklet, 'utf8'),
+        requireWake: true,
+        wakeCues: {
+          wake: await readFile(wakeAsset, 'base64'), goodbye: await readFile(goodbyeAsset, 'base64'),
+        },
+      });
       await page.goto(`http://127.0.0.1:${server.address().port}`);
-      const sdp = await page.evaluate(() => window.nemoMeetingAudio.offer());
+      const { sdp, stages, cues, policyIds, sameTrack } = await page.evaluate(async () => {
+        const destinations = [];
+        const cues = [];
+        const stages = [];
+        const createDestination = AudioContext.prototype.createMediaStreamDestination;
+        AudioContext.prototype.createMediaStreamDestination = function() {
+          const destination = createDestination.call(this);
+          destinations.push(destination);
+          return destination;
+        };
+        const createSource = AudioContext.prototype.createBufferSource;
+        AudioContext.prototype.createBufferSource = function() {
+          const source = createSource.call(this);
+          const connect = source.connect.bind(source);
+          source.connect = destination => {
+            cues.push({
+              destination: destinations.indexOf(destination),
+              duration: source.buffer.duration,
+              hasSound: source.buffer.getChannelData(0).some(sample => sample !== 0),
+            });
+            return connect(destination);
+          };
+          return source;
+        };
+        let port;
+        window.AudioWorkletNode = class extends AudioWorkletNode {
+          constructor(...args) {
+            super(...args);
+            port = this.port;
+          }
+        };
+        let events;
+        let peer;
+        const createChannel = RTCPeerConnection.prototype.createDataChannel;
+        RTCPeerConnection.prototype.createDataChannel = function(...args) {
+          peer = this;
+          events = createChannel.apply(this, args);
+          return events;
+        };
+        window.nemoWakeFrame = window.nemoWakeOpened = async () => {};
+        const sdp = await window.nemoMeetingAudio.offer();
+        const originalTrack = peer.getSenders()[0].track;
+        const gate = (gateOpen, generation, reason) => port.onmessage({ data: { gateOpen, generation, reason } });
+        const event = (type, fields) => events.dispatchEvent(new MessageEvent('message', {
+          data: JSON.stringify({ type, ...fields }),
+        }));
+        gate(true, 1, 'wake');
+        stages.push(cues.length);
+        event('input_audio_buffer.speech_started', { item_id: 'request' });
+        event('input_audio_buffer.speech_stopped', { item_id: 'request' });
+        gate(false, 2, 'lock');
+        stages.push(cues.length);
+        event('output_audio_buffer.started', { response_id: 'progress' });
+        event('response.done', { response: { id: 'progress', output: [{ type: 'function_call' }] } });
+        event('output_audio_buffer.stopped', { response_id: 'progress' });
+        stages.push(cues.length);
+        event('output_audio_buffer.started', { response_id: 'reply' });
+        event('output_audio_buffer.stopped', { response_id: 'progress' });
+        stages.push(cues.length);
+        event('output_audio_buffer.stopped', { response_id: 'reply' });
+        event('output_audio_buffer.stopped', { response_id: 'reply' });
+        stages.push(cues.length);
+        gate(true, 3, 'wake');
+        gate(false, 4, 'lock');
+        event('output_audio_buffer.started', { response_id: 'interrupted' });
+        gate(true, 5, 'wake');
+        event('output_audio_buffer.cleared', { response_id: 'interrupted' });
+        event('output_audio_buffer.stopped', { response_id: 'interrupted' });
+        stages.push(cues.length);
+        gate(false, 6, 'timeout');
+        stages.push(cues.length);
+        const setPolicy = (id, required) => new Promise(resolve => {
+          window.nemoWakePolicyApplied = async policyId => resolve(policyId);
+          window.nemoMeetingAudio.setWakePolicy(id, required);
+        });
+        const policyIds = [await setPolicy(1, false), await setPolicy(2, true)];
+        return { sdp, stages, cues, policyIds, sameTrack: originalTrack === peer.getSenders()[0].track };
+      });
       assert.match(sdp, /m=audio/);
+      assert.deepEqual(stages, [1, 1, 1, 1, 2, 4, 5]);
+      assert.ok(cues.every(cue => cue.destination === 0 && cue.hasSound));
+      assert.deepEqual(cues.map(cue => Math.round(cue.duration * 1000)), [220, 200, 220, 220, 200]);
+      assert.deepEqual(policyIds, [1, 2]);
+      assert.ok(sameTrack);
     } finally {
       await browser.close();
       await new Promise(resolve => server.close(resolve));
     }
   """
   bridge = Path(meeting_voice.__file__).with_suffix(".mjs")
+  assets = bridge.parents[1] / "assets"
   modules = Path(cli).resolve().parent / "node_modules"
   result = subprocess.run(
     [node, "--input-type=module", "-e", script, "wake-worklet-test",
-     str(bridge), str(bridge.with_name("meeting_wake.mjs"))],
+     str(bridge), str(bridge.with_name("meeting_wake.mjs")),
+     str(assets / "meeting-wake.opus"), str(assets / "meeting-goodbye.opus")],
     env={**os.environ, "NODE_PATH": os.pathsep.join(filter(None, (str(modules), os.environ.get("NODE_PATH"))))},
     cwd=tmp_path, capture_output=True, text=True, timeout=15,
   )

@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Callable
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 log = logging.getLogger(__name__)
 
@@ -73,6 +74,14 @@ def _voice_reply_parts(transcript: str) -> list[str]:
       start = limit
   replies.append(transcript[start:])
   return replies
+
+
+def _voice_transcript_text(segments: list[VoiceTranscriptEvent]) -> str:
+  return "\n\n".join(
+    f"{'Nemo' if segment.role == 'assistant' else '会议方'}　{segment.text}"
+    for segment in segments if segment.text
+  )
+
 
 _CODE_FENCE = re.compile(
   r"^(?P<indent> {0,3})(?P<fence>`{3,}|~{3,})(?![`~])(?P<info>[^\r\n]*)\r?\n"
@@ -649,6 +658,102 @@ class LarkChannel(Channel):
       await asyncio.sleep(_TRANSCRIPT_REPLY_INTERVAL)
       yield self._retry_on_auth_error(lark_api.reply_message, source_message_id, part, threaded), part
 
+  async def update_meeting_transcript(
+    self, source: IncomingMessage, url: str, started_at: float,
+    segments: list[VoiceTranscriptEvent], drafts: list[VoiceTranscriptEvent], *,
+    ref: CardRef | None, final: bool, incomplete: bool,
+  ) -> CardRef | None:
+    if source.chat_id != self.chat_id:
+      raise ValueError("Meeting transcript belongs to a different chat.")
+    number = urlsplit(url).path.strip("/").rsplit("/", 1)[-1]
+    started = datetime.fromtimestamp(started_at).astimezone().strftime("%Y-%m-%d %H:%M %Z")
+    transcript = _voice_transcript_text(segments)
+    draft = _voice_transcript_text(drafts)
+    details = f"会议 {number} · {started}"
+    anchor = ((ref.anchor if ref else "") or source.message_id) if self.supports_threads() else ""
+    parts = _voice_reply_parts(transcript) if final and len(transcript) > _INLINE_TRANSCRIPT_CHARS else []
+    live_text = transcript[-_INLINE_TRANSCRIPT_CHARS:] if not final else ("" if parts else transcript)
+    card = build_meeting_transcript_card(
+      details, live_text, incomplete=incomplete, unfinished=final and bool(drafts), delivering=bool(parts),
+      reply_count=len(parts), live=not final, draft=draft[-_INLINE_TRANSCRIPT_CHARS:] if not final else "",
+    )
+    try:
+      if ref is not None:
+        delivered_ref = await self.update_turn_card(ref, card, force=final)
+      elif anchor:
+        delivered_ref, _ = await self.send_turn_card_in_thread(anchor, card)
+      else:
+        delivered_ref = await self.send_turn_card(source.chat_id, card)
+    except Exception as exc:
+      if not final:
+        raise
+      log.warning("Could not finalize the meeting transcript card, delivering as text: %s", exc)
+      status = "\n语音连接中断。" if incomplete else ""
+      if drafts:
+        status += "\n通话结束时还有未定稿的语音。"
+      heading = f"语音对话记录\n{details}{status}"
+      first, *remaining = _voice_reply_parts(f"{heading}\n\n{transcript}" if transcript else heading)
+      message_id = await self._send_transcript_part(source.chat_id, anchor, first)
+      if ref is not None:
+        await self._retire_stale_card(ref.message_id, "转写已在本会话中以文字发出")
+      for part in remaining:
+        await asyncio.sleep(_TRANSCRIPT_REPLY_INTERVAL)
+        await self._send_transcript_part(source.chat_id, anchor, part)
+      return CardRef(message_id, anchor=anchor)
+
+    if not parts:
+      return delivered_ref
+    reply_to = delivered_ref.message_id if anchor else ""
+    sent = 0
+    for part in parts:
+      await asyncio.sleep(_TRANSCRIPT_REPLY_INTERVAL)
+      message_uuid = uuid4().hex
+      try:
+        try:
+          await self._send_transcript_part(source.chat_id, reply_to, part, message_uuid=message_uuid)
+        except lark_api.MessageSendError as exc:
+          if not anchor or reply_to == anchor or exc.code not in (230011, 230050, 230054, 230071):
+            raise
+          reply_to = anchor
+          await self._send_transcript_part(source.chat_id, reply_to, part, message_uuid=message_uuid)
+      except Exception as exc:
+        log.warning("Meeting transcript delivery stopped at part %d/%d: %s", sent + 1, len(parts), exc)
+        break
+      sent += 1
+    completion = build_meeting_transcript_card(
+      details, "", incomplete=incomplete, unfinished=bool(drafts),
+      reply_count=len(parts), delivered_count=sent,
+    )
+    try:
+      return await self.update_turn_card(delivered_ref, completion, force=True)
+    except Exception as exc:
+      log.warning("Could not update meeting transcript delivery status: %s", exc)
+      status = f"语音转写发送结束，已确认送达 {sent}/{len(parts)} 条。"
+      if incomplete:
+        status += "\n语音连接中断。"
+      if drafts:
+        status += "\n通话结束时还有未定稿的语音。"
+      await self._send_transcript_part(source.chat_id, anchor, status)
+      return delivered_ref
+
+  async def _send_transcript_part(self, chat_id: str, anchor: str, text: str, *, message_uuid: str = "") -> str:
+    message_uuid = message_uuid or uuid4().hex
+    if anchor:
+      args = (lark_api.reply_message, anchor, text, True, message_uuid)
+    else:
+      args = (lark_api.send_text, chat_id, text, message_uuid)
+    for attempt, delay in enumerate((0.25, 0.5, None)):
+      try:
+        return await asyncio.to_thread(self._retry_on_auth_error, *args)
+      except (OSError, RuntimeError) as exc:
+        retryable = _is_transient_cardkit_failure(exc) or (
+          isinstance(exc, lark_api.MessageSendError) and exc.code in (230020, 230049, 99991400))
+        if delay is None or not retryable:
+          raise
+        log.warning("Retrying meeting transcript reply (attempt %d): %s", attempt + 1, exc)
+        await asyncio.sleep(delay)
+    raise RuntimeError("No meeting transcript reply attempt was made.")
+
   async def send_meeting_transcript(
     self, source: IncomingMessage, url: str, started_at: float,
     segments: list[VoiceTranscriptEvent], *, incomplete: bool,
@@ -660,10 +765,7 @@ class LarkChannel(Channel):
     number = urlsplit(url).path.strip("/").rsplit("/", 1)[-1]
     started = datetime.fromtimestamp(started_at).astimezone().strftime("%Y-%m-%d %H:%M %Z")
     details = f"会议 {number} · {started}"
-    transcript = "\n\n".join(
-      f"{'Nemo' if segment.role == 'assistant' else '会议方'}　{segment.text}"
-      for segment in segments
-    )
+    transcript = _voice_transcript_text(segments)
     # The current reply anchor can change while the voice session is open.
     anchor = source.message_id if self._chat_mode == "topic" else ""
     if self._chat_mode == "topic" and not anchor:
@@ -1026,10 +1128,10 @@ class LarkChannel(Channel):
       if entity is None:
         try:
           try:
-            entity = self._retry_on_auth_error(CardEntity.create, card)
+            entity = await asyncio.to_thread(self._retry_on_auth_error, CardEntity.create, card)
           except lark_api.CardKitContentError as e:
             card = _cardkit_media_fallback(card, e)
-            entity = self._retry_on_auth_error(CardEntity.create, card)
+            entity = await asyncio.to_thread(self._retry_on_auth_error, CardEntity.create, card)
         except Exception as e:
           if not _is_transient_cardkit_failure(e):
             raise
@@ -1039,11 +1141,11 @@ class LarkChannel(Channel):
           continue
       try:
         if anchor:
-          message_id, thread_id = self._retry_on_auth_error(
-            lark_api.cardkit_send_entity_in_thread, anchor, entity.card_id)
+          message_id, thread_id = await asyncio.to_thread(
+            self._retry_on_auth_error, lark_api.cardkit_send_entity_in_thread, anchor, entity.card_id)
         else:
-          message_id, thread_id = self._retry_on_auth_error(
-            lark_api.cardkit_send_entity, chat_id, entity.card_id), ""
+          message_id, thread_id = await asyncio.to_thread(
+            self._retry_on_auth_error, lark_api.cardkit_send_entity, chat_id, entity.card_id), ""
         return entity, message_id, thread_id, card
       except Exception as e:
         if not _is_transient_cardkit_failure(e):
@@ -1124,7 +1226,22 @@ class LarkChannel(Channel):
                   "— replacing with a new card", ref.message_id)
       return await self._cardkit_recover(
         card, "ref without a card entity", anchor=ref.anchor)
-    return await self._apply_entity_update(ref, card, force=force)
+    # Let the writer finish updating its local snapshot even if its caller
+    # is cancelled while an HTTP request is in flight.
+    update = asyncio.create_task(self._apply_entity_update(ref, card, force=force))
+    try:
+      return await asyncio.shield(update)
+    except asyncio.CancelledError:
+      while not update.done():
+        try:
+          await asyncio.shield(update)
+        except asyncio.CancelledError:
+          continue
+        except Exception:
+          break
+      if not update.cancelled() and (error := update.exception()) is not None:
+        log.warning("Cancelled CardKit update finished with an error: %s", error)
+      raise
 
   async def _apply_entity_update(
     self, ref: CardRef, card: JsonObject, *, force: bool,
@@ -1623,6 +1740,9 @@ class LarkChannel(Channel):
       entity.refresh_token(self.token)
       self._cardkit_run_ops(entity, plan)
 
+  async def _cardkit_write_in_thread(self, entity: CardEntity, plan: JsonObject) -> None:
+    await asyncio.to_thread(self._cardkit_run_ops_auth, entity, plan)
+
   async def _cardkit_apply(
     self, entity: CardEntity, plan: JsonObject,
   ) -> urllib.error.HTTPError | None:
@@ -1636,7 +1756,7 @@ class LarkChannel(Channel):
     rest surfaces loudly, exactly like the legacy path).
     """
     try:
-      self._cardkit_run_ops_auth(entity, plan)
+      await self._cardkit_write_in_thread(entity, plan)
       return None
     except urllib.error.HTTPError as e:
       if e.code not in (401, 403):
@@ -1647,7 +1767,7 @@ class LarkChannel(Channel):
       for delay in EDGE_403_BACKOFF:
         await asyncio.sleep(delay)
         try:
-          self._cardkit_run_ops_auth(entity, plan)
+          await self._cardkit_write_in_thread(entity, plan)
           return None
         except urllib.error.HTTPError as retry_err:
           if retry_err.code not in (401, 403):
@@ -1721,8 +1841,8 @@ class LarkChannel(Channel):
     card when the PATCH fails, which is the duplicate we are avoiding.
     """
     try:
-      self._retry_on_auth_error(
-        lark_api.update_card, message_id, build_stale_card(reason))
+      await asyncio.to_thread(
+        self._retry_on_auth_error, lark_api.update_card, message_id, build_stale_card(reason))
       log.info("stale turn card %s retired to a pointer note", message_id)
     except Exception as e:
       log.warning("could not retire stale turn card %s: %s", message_id, e)

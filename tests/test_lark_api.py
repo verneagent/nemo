@@ -7,6 +7,8 @@ import urllib.error
 from email.message import Message
 from unittest import mock
 
+import pytest
+
 from nemo.lark import api
 
 
@@ -329,6 +331,22 @@ def test_reply_message_success():
   with mock.patch("urllib.request.urlopen", return_value=_mock_response(data)):
     msg_id = api.reply_message("tok", "om_parent", "reply text")
   assert msg_id == "om_reply1"
+
+
+@pytest.mark.parametrize("status", [429, 502])
+def test_reply_with_uuid_preserves_transient_http_status_even_for_json_errors(status):
+  err = _http_error(status, b'{"code":42,"msg":"gateway overloaded"}')
+  with mock.patch("urllib.request.urlopen", side_effect=err) as http, pytest.raises(api.HTTPErrorWithBody) as result:
+    api.reply_message("tok", "om_parent", "reply text", True, "same-part-uuid")
+  assert result.value.code == status
+  assert json.loads(http.call_args.args[0].data)["uuid"] == "same-part-uuid"
+
+
+def test_control_reply_without_transient_status_keeps_legacy_json_error():
+  err = _http_error(502, b'{"code":42,"msg":"gateway overloaded"}')
+  with mock.patch("urllib.request.urlopen", side_effect=err), pytest.raises(api.MessageSendError) as result:
+    api.reply_message("tok", "om_parent", "reply text", True)
+  assert result.value.code == 42
 
 
 def test_reply_message_failure():

@@ -44,7 +44,7 @@ class HTTPErrorWithBody(urllib.error.HTTPError):
 
 
 def _request(url: str, token: str, payload: JsonObject | None = None,
-             method: str = "GET", timeout: int = 30) -> JsonObject:
+             method: str = "GET", timeout: int = 30, *, preserve_transient_status: bool = False) -> JsonObject:
   """Make an authenticated request to Lark API."""
   headers = {"Authorization": f"Bearer {token}"}
   data = None
@@ -59,6 +59,8 @@ def _request(url: str, token: str, payload: JsonObject | None = None,
       return json.loads(resp.read())
   except urllib.error.HTTPError as e:
     raw = e.read()
+    if preserve_transient_status and (e.code == 429 or e.code >= 500):
+      raise HTTPErrorWithBody(e, raw.decode("utf-8", "replace")) from e
     try:
       return json.loads(raw)
     except Exception:
@@ -120,7 +122,13 @@ def update_card(token: str, message_id: str, card: JsonObject) -> None:
     raise RuntimeError(f"Failed to update card: {data}")
 
 
-def send_text(token: str, chat_id: str, text: str) -> str:
+class MessageSendError(RuntimeError):
+  def __init__(self, operation: str, result: JsonObject):
+    self.code = result.get("code")
+    super().__init__(f"Failed to {operation}: {result}")
+
+
+def send_text(token: str, chat_id: str, text: str, message_uuid: str = "") -> str:
   """Send a plain text message. Returns message_id."""
   url = f"{BASE_URL}/im/v1/messages?receive_id_type=chat_id"
   payload = {
@@ -128,10 +136,14 @@ def send_text(token: str, chat_id: str, text: str) -> str:
     "msg_type": "text",
     "content": json.dumps({"text": text}),
   }
-  data = _request(url, token, payload)
+  if message_uuid:
+    payload["uuid"] = message_uuid
+    data = _request(url, token, payload, preserve_transient_status=True)
+  else:
+    data = _request(url, token, payload)
   if data.get("code") == 0:
     return data["data"]["message_id"]
-  raise RuntimeError(f"Failed to send text: {data}")
+  raise MessageSendError("send text", data)
 
 
 def _markdown_post_content(markdown: str) -> str:
@@ -502,6 +514,7 @@ def send_file(token: str, chat_id: str, file_key: str) -> str:
 def reply_message(
   token: str, message_id: str, text: str,
   reply_in_thread: bool = False,
+  message_uuid: str = "",
 ) -> str:
   """Reply to a specific message. Returns message_id.
 
@@ -516,10 +529,14 @@ def reply_message(
   }
   if reply_in_thread:
     payload["reply_in_thread"] = True
-  data = _request(url, token, payload)
+  if message_uuid:
+    payload["uuid"] = message_uuid
+    data = _request(url, token, payload, preserve_transient_status=True)
+  else:
+    data = _request(url, token, payload)
   if data.get("code") == 0:
     return data["data"]["message_id"]
-  raise RuntimeError(f"Failed to reply message: {data}")
+  raise MessageSendError("reply message", data)
 
 
 def reply_post(token: str, message_id: str, markdown: str) -> str:

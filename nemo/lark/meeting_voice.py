@@ -32,8 +32,19 @@ class LarkVoiceBridge:
     self._wake_detector: MeetingWakeDetector | None = None
     self._spoken_generation: int | None = None
     self._last_spoken_generation = -1
+    self._policy_generation = 0
+    self._policy_id = 0
+    self._policy_reply: asyncio.Future[dict[str, object]] | None = None
     self._process: asyncio.subprocess.Process | None = None
+    self._frames: asyncio.Queue[dict[str, object] | Exception] = asyncio.Queue(maxsize=32)
+    self._reader: asyncio.Task[None] | None = None
     self._offer = ""
+
+  async def _load_detector(self) -> None:
+    if self._wake_detector is None:
+      from .meeting_wake import MeetingWakeDetector
+
+      self._wake_detector = await asyncio.to_thread(MeetingWakeDetector)
 
   async def offer(self) -> str:
     if self._offer:
@@ -42,9 +53,7 @@ class LarkVoiceBridge:
     if not node:
       raise RuntimeError("Node.js is required for Lark meeting voice.")
     if self._require_wake:
-      from .meeting_wake import MeetingWakeDetector
-
-      self._wake_detector = await asyncio.to_thread(MeetingWakeDetector)
+      await self._load_detector()
     env = {key: os.environ[key] for key in (
       "PATH", "HOME", "TMPDIR", "LANG", "NODE_PATH", "PLAYWRIGHT_BROWSERS_PATH",
     ) if key in os.environ}
@@ -59,6 +68,7 @@ class LarkVoiceBridge:
       *args,
       env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
     )
+    self._reader = asyncio.create_task(self._read_output())
     async with asyncio.timeout(60):
       frame = await self._read()
     offer = frame.get("sdp")
@@ -72,6 +82,39 @@ class LarkVoiceBridge:
     if (await self._read()).get("status") != "connected":
       raise RuntimeError("Lark meeting voice did not connect.")
 
+  async def reconfigure_wake(self, *, require_wake: bool) -> None:
+    if require_wake == self._require_wake:
+      return
+    if require_wake:
+      await self._load_detector()
+    previous = self._require_wake
+    try:
+      await self._apply_wake_policy(require_wake)
+    except (OSError, RuntimeError, TimeoutError, ValueError):
+      try:
+        await self._apply_wake_policy(previous)
+      except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
+        log.warning("Could not restore the Lark wake policy: %s", exc)
+        await self.close()
+      raise
+
+  async def _apply_wake_policy(self, require_wake: bool) -> None:
+    self._policy_id += 1
+    reply = asyncio.get_running_loop().create_future()
+    self._policy_reply = reply
+    try:
+      async with asyncio.timeout(3):
+        await self._write({"policyId": self._policy_id, "requireWake": require_wake})
+        response = await reply
+    finally:
+      self._policy_reply = None
+    generation = response.get("generation")
+    if type(generation) is not int or generation <= self._policy_generation:
+      raise RuntimeError(str(response.get("policyError") or "The meeting did not confirm its wake policy."))
+    self._require_wake = require_wake
+    self._policy_generation = generation
+    self._spoken_generation = None
+
   async def set_progress(self, progress: VoiceProgress) -> None:
     try:
       async with asyncio.timeout(1):
@@ -79,7 +122,7 @@ class LarkVoiceBridge:
     except (OSError, RuntimeError, TimeoutError) as exc:
       log.debug("Could not update the Lark meeting status video: %s", exc)
 
-  async def _write(self, frame: dict[str, str | int]) -> None:
+  async def _write(self, frame: dict[str, str | int | bool]) -> None:
     process = self._process
     if process is None or process.stdin is None or process.stdin.is_closing():
       raise RuntimeError("Lark meeting voice process is closed.")
@@ -106,20 +149,26 @@ class LarkVoiceBridge:
         return
       opened = frame.get("wakeOpened")
       if type(opened) is int:
-        if opened == pending_activation:
+        if self._require_wake and opened >= self._policy_generation and opened == pending_activation:
           pending_activation = None
           await on_wake()
         continue
       encoded, awake, generation = frame.get("wakeAudio"), frame.get("awake"), frame.get("generation")
       captured_at = frame.get("capturedAt")
-      detector = self._wake_detector
-      if (detector is None or not isinstance(encoded, str) or not isinstance(awake, bool)
+      if (not isinstance(encoded, str) or not isinstance(awake, bool)
           or type(generation) is not int or generation < 0 or type(captured_at) is not int):
         raise RuntimeError("Lark meeting voice disconnected.")
+      detector = self._wake_detector
+      if not self._require_wake or generation < self._policy_generation:
+        continue
+      if detector is None:
+        raise RuntimeError("The Lark wake detector is unavailable.")
       pcm = base64.b64decode(encoded, validate=True)
       if len(pcm) != detector.packet_bytes:
         raise RuntimeError("Invalid audio block for local Lark wake detection.")
       command = await asyncio.to_thread(detector.process, pcm, awake=awake, generation=generation)
+      if not self._require_wake or generation < self._policy_generation:
+        continue
       if command == "wake":
         if generation <= last_activation:
           continue
@@ -131,7 +180,34 @@ class LarkVoiceBridge:
       if command:
         await self._write({"gate": command, "generation": generation, "capturedAt": captured_at})
 
+  async def _read_output(self) -> None:
+    # Only this task reads stdout. A policy acknowledgement can arrive before
+    # the SDP answer or between audio packets during the connected call.
+    try:
+      while True:
+        frame = await self._read_process()
+        if type(frame.get("policyId")) is int:
+          reply = self._policy_reply
+          if frame["policyId"] == self._policy_id and reply is not None and not reply.done():
+            reply.set_result(frame)
+          continue
+        await self._frames.put(frame)
+        if frame.get("status") == "closed":
+          return
+    except (OSError, RuntimeError, ValueError) as exc:
+      await self._frames.put(exc)
+    finally:
+      reply = self._policy_reply
+      if reply is not None and not reply.done():
+        reply.set_result({"policyError": "The meeting audio connection ended."})
+
   async def _read(self) -> dict[str, object]:
+    frame = await self._frames.get()
+    if isinstance(frame, Exception):
+      raise frame
+    return frame
+
+  async def _read_process(self) -> dict[str, object]:
     assert self._process is not None and self._process.stdout is not None
     line = await self._process.stdout.readline()
     if not line:
@@ -157,6 +233,14 @@ class LarkVoiceBridge:
       except ProcessLookupError:
         pass
       await process.wait()
+    finally:
+      reader, self._reader = self._reader, None
+      if reader is not None and not reader.done():
+        reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
+        if self._frames.full():
+          self._frames.get_nowait()
+        self._frames.put_nowait({"status": "closed"})
 
 
 class _TurnJoinTool:
@@ -201,10 +285,8 @@ class _TurnJoinTool:
       if self._require_wake == require_wake:
         return
       if self.bridge is not None:
-        await self.bridge.close()
-        self.bridge = None
+        await self.bridge.reconfigure_wake(require_wake=require_wake)
       self._require_wake = require_wake
-      await self._open_bridge()
 
   async def _join(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     try:
@@ -219,7 +301,7 @@ class _TurnJoinTool:
           "conversation when the text turn ends."
         )
         if self._require_wake:
-          message += ' Say "Hi Nemo" before each voice request.'
+          message += ' Say "Hi Nemo", "Hey Nemo", "你好 Nemo", or "Nemo Nemo" before each voice request.'
         result = {"message": message}
       except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
         log.info("Lark meeting voice join failed: %s", exc)
