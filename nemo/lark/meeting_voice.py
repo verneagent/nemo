@@ -34,6 +34,7 @@ class LarkVoiceBridge:
     self._wake_detector: MeetingWakeDetector | None = None
     self._spoken_generation: int | None = None
     self._last_spoken_generation = -1
+    self._last_opened_generation = -1
     self._policy_generation = 0
     self._policy_id = 0
     self._policy_reply: asyncio.Future[dict[str, object]] | None = None
@@ -204,7 +205,6 @@ class LarkVoiceBridge:
       log.debug("Could not lock the Lark meeting voice input: %s", exc)
 
   async def wait_closed(self, on_wake: Callable[[], Awaitable[None]]) -> None:
-    last_activation = -1
     pending_activation: int | None = None
     while True:
       frame = await self._read()
@@ -214,7 +214,9 @@ class LarkVoiceBridge:
       if type(opened) is int:
         if (not self._recording and self._require_wake
             and opened >= self._policy_generation and opened == pending_activation):
+          self._last_opened_generation = opened
           pending_activation = None
+          log.debug("Lark meeting wake gate opened (generation=%d)", opened)
           await on_wake()
         continue
       encoded, awake, generation = frame.get("wakeAudio"), frame.get("awake"), frame.get("generation")
@@ -234,9 +236,10 @@ class LarkVoiceBridge:
       if self._recording or not self._require_wake or generation < self._policy_generation:
         continue
       if command == "wake":
-        if generation <= last_activation:
+        if generation <= self._last_opened_generation:
           continue
-        last_activation = generation
+        # The worklet can reject a detection whose audio arrived too late.
+        # Another phrase must be able to open the same closed generation.
         pending_activation = generation
       if awake and command and generation > self._last_spoken_generation:
         self._last_spoken_generation = generation
