@@ -199,7 +199,10 @@ def test_control_browser_launch_without_virtual_output_flag(tmp_path):
   assert "--disable-audio-output" not in options["args"]
 
 
-def _exercise_browser_voice_shutdown(tmp_path, *, leave_control=True, record_only=False, wake_audio=False):
+def _exercise_browser_voice_shutdown(
+  tmp_path, *, leave_control=True, record_only=False, wake_audio=False, muted_microphone=False,
+  legacy_microphone_lookup=False,
+):
   node = shutil.which("node")
   if node is None:
     pytest.skip("Node.js is required to exercise the guest browser bridge")
@@ -220,11 +223,18 @@ def _exercise_browser_voice_shutdown(tmp_path, *, leave_control=True, record_onl
     const record = action => appendFileSync(process.env.NEMO_TEST_GUEST_ACTIONS, action + '\\n');
     let url, browserClosed, waitingForClose, confirmVisible = false, inMeeting = false;
     let waits = 0, recording = false, captureId;
+    let microphoneMuted = process.env.NEMO_TEST_MUTED_MICROPHONE === '1';
     const bindings = new Map();
     const action = (role, name, visible, click) => ({role, name, visible, click});
     const actions = [
       action('button', '加入会议', () => !inMeeting, () => { inMeeting = true; }),
       action('button', '挂断', () => inMeeting && !confirmVisible, () => { confirmVisible = true; }),
+      action('button', '取消静音（Control+Shift+A）', () => false),
+      action('button', '取消静音（Control+Shift+A）', () => inMeeting && microphoneMuted, () => {
+        microphoneMuted = false;
+        record('unmuted guest microphone');
+      }),
+      action('button', '静音（Control+Shift+A）', () => inMeeting && !microphoneMuted),
     ];
     const dialogActions = [
       action('button', '离开会议', () => confirmVisible && inMeeting, () => {
@@ -233,10 +243,18 @@ def _exercise_browser_voice_shutdown(tmp_path, *, leave_control=True, record_onl
       }),
       action('button', '结束会议', () => confirmVisible, () => record('ended meeting for all')),
     ];
-    function locator(find) {
+    function locator(find, microphoneControl = false) {
       return {
         or(other) { return locator(() => [...find(), ...other.find()]); },
-        filter() { return locator(() => find().filter(entry => entry.visible())); },
+        filter() {
+          return locator(() => {
+            const candidates = find();
+            if (microphoneControl && process.env.NEMO_TEST_LEGACY_MICROPHONE === '1' && candidates.length !== 1) {
+              return [];
+            }
+            return candidates.filter(entry => entry.visible());
+          });
+        },
         first() { return locator(() => find().slice(0, 1)); },
         getByRole(role, {name}) { return locator(() => dialogActions.filter(entry => (
           find().length && entry.role === role && name.test(entry.name)
@@ -246,7 +264,9 @@ def _exercise_browser_voice_shutdown(tmp_path, *, leave_control=True, record_onl
         async waitFor({state}) {
           if ((await this.isVisible()) === (state === 'visible')) return;
           await new Promise(resolve => setTimeout(resolve, 10));
-          throw new Error('Control did not change visibility');
+          const error = new Error('Control did not change visibility');
+          error.name = 'TimeoutError';
+          throw error;
         },
         async click() {
           const target = find().find(entry => entry.visible());
@@ -268,10 +288,16 @@ def _exercise_browser_voice_shutdown(tmp_path, *, leave_control=True, record_onl
         if (name === undefined) return locator(() => role === 'dialog' && confirmVisible ? [{}] : []);
         return locator(() => actions.filter(entry => entry.role === role && name.test(entry.name) && (
           entry.name !== '挂断' || process.env.NEMO_TEST_LEAVE_CONTROL === '1'
-        )));
+        )), name.test('取消静音（Control+Shift+A）'));
       },
       async evaluate(fn, argument) {
         const frame = { parentFrame: () => null, url: () => url };
+        if (fn.toString().includes('meetingAudioOutput()')) {
+          if (process.env.NEMO_TEST_WAKE_AUDIO === '1') {
+            return { senders: 1, enabled: Number(!microphoneMuted), packets: 42, energy: 0.025 };
+          }
+          return;
+        }
         if (Number.isInteger(argument?.policyId)) {
           await bindings.get('nemoWakePolicyApplied')({frame}, argument.policyId, argument.policyId);
         }
@@ -292,7 +318,7 @@ def _exercise_browser_voice_shutdown(tmp_path, *, leave_control=True, record_onl
           return fn(argument);
         }
         if (process.env.NEMO_TEST_WAKE_AUDIO === '1') {
-          if (argument === undefined && waits === 2) {
+          if (fn.toString().includes("setWakeGate('start')") && waits === 2) {
             const sample = Buffer.from([0, 64]).toString('base64');
             await bindings.get('nemoWakeFrame')({frame}, sample, false, 0, 4800);
           } else if (argument?.gate === 'wake') {
@@ -326,7 +352,9 @@ def _exercise_browser_voice_shutdown(tmp_path, *, leave_control=True, record_onl
       stderr=asyncio.subprocess.PIPE,
       env={**os.environ, "NEMO_TEST_GUEST_ACTIONS": str(trace),
            "NEMO_TEST_LEAVE_CONTROL": "1" if leave_control else "0",
-           "NEMO_TEST_WAKE_AUDIO": "1" if wake_audio else "0"},
+           "NEMO_TEST_WAKE_AUDIO": "1" if wake_audio else "0",
+           "NEMO_TEST_MUTED_MICROPHONE": "1" if muted_microphone else "0",
+           "NEMO_TEST_LEGACY_MICROPHONE": "1" if legacy_microphone_lookup else "0"},
     )
     try:
       async with asyncio.timeout(10):
@@ -378,6 +406,20 @@ def test_stopping_voice_leaves_the_meeting_before_closing_the_browser(tmp_path):
   assert errors == ""
 
 
+def test_guest_unmutes_the_visible_microphone_with_a_hidden_duplicate(tmp_path):
+  actions, errors = _exercise_browser_voice_shutdown(tmp_path, muted_microphone=True)
+  assert actions == ["unmuted guest microphone", "left meeting", "closed browser"]
+  assert errors == ""
+
+
+def test_control_requiring_a_unique_microphone_match_leaves_the_guest_muted(tmp_path):
+  actions, errors = _exercise_browser_voice_shutdown(
+    tmp_path, muted_microphone=True, legacy_microphone_lookup=True,
+  )
+  assert actions == ["left meeting", "closed browser"]
+  assert "Could not identify the Lark guest microphone control" in errors
+
+
 def test_control_stopping_voice_without_a_leave_control_only_closes_the_browser(tmp_path):
   actions, errors = _exercise_browser_voice_shutdown(tmp_path, leave_control=False)
   assert actions == ["closed browser"]
@@ -392,7 +434,11 @@ def test_browser_flushes_recording_before_leaving_the_meeting(tmp_path):
 
 def test_meeting_reports_wake_audio_and_gate_activity_without_logging_pcm(tmp_path):
   _, errors = _exercise_browser_voice_shutdown(tmp_path, wake_audio=True)
-  assert errors.strip() == "Lark wake audio: packets=1 max_rms_dbfs=-6 detections=1 opened=1"
+  assert set(errors.splitlines()) == {
+    "Lark wake audio: packets=1 max_rms_dbfs=-6 detections=1 opened=1",
+    *(f"Lark audio output ({phase}): senders=1 enabled=1 packets=42 energy=0.025"
+      for phase in ("connected", "wake cue", "leaving")),
+  }
 
 
 def test_local_wake_detector_loads_full_phrases():
@@ -1035,7 +1081,7 @@ def _exercise_chromium_wake_cues(tmp_path, *, restore_legacy_controls=False):
     import { readFile } from 'node:fs/promises';
     import { pathToFileURL } from 'node:url';
     const [bridge, worklet, wakeAsset, goodbyeAsset, legacyControls] = process.argv.slice(2);
-    const { installMeetingMedia } = await import(pathToFileURL(bridge));
+    const { enableGuestMicrophone, installMeetingMedia } = await import(pathToFileURL(bridge));
     const { chromium } = createRequire(import.meta.url)('playwright');
     const browser = await chromium.launch({headless:true, channel:'chromium',
       args:['--disable-audio-output', '--autoplay-policy=no-user-gesture-required']});
@@ -1054,6 +1100,10 @@ def _exercise_chromium_wake_cues(tmp_path, *, restore_legacy_controls=False):
         },
       });
       await page.goto(`http://127.0.0.1:${server.address().port}`);
+      await page.setContent('<button hidden>取消静音（Control+Shift+A）</button>' +
+        '<button onclick="this.textContent = \'静音（Control+Shift+A）\'">取消静音（Control+Shift+A）</button>');
+      await enableGuestMicrophone(page);
+      assert.ok(await page.getByRole('button', {name: '静音（Control+Shift+A）', exact: true}).isVisible());
       const {
         sdp, stages, cues, policyIds, sameTrack, outbound, playback, microphone, quickReplyAudible, openedAfterCue,
       } = await page.evaluate(async legacy => {
