@@ -26,12 +26,9 @@ export function installMeetingMedia({ wakeModule = '', wakeCues = {}, requireWak
   let codexSpeechMeter;
   let wakeInput;
   let wakeOutput;
-  let realtimeEvents;
   let wakeGeneration;
   let wakeSession;
   let playingCue;
-  let speakingBuffered = false;
-  let suppressPlayback = false;
   let nativeSpeechBoundaries = false;
   const voiceItems = new Map();
   const speechSamples = new Float32Array(512);
@@ -328,15 +325,9 @@ export function installMeetingMedia({ wakeModule = '', wakeCues = {}, requireWak
             nativeSpeechBoundaries = false;
             voiceItems.clear();
             playingCue?.stop();
-            suppressPlayback = false;
             wakeOutput.gain.value = 1;
-            if (data.requireWake && realtimeEvents?.readyState === 'open') {
-              try {
-                realtimeEvents.send(JSON.stringify({ type: 'input_audio_buffer.clear' }));
-              } catch (error) {
-                console.warn('Could not clear the previous realtime input buffer:', error.message);
-              }
-            }
+            // The worklet owns the input gate. Changing it leaves Codex's
+            // current reply playing and sends no realtime control events.
             void window.nemoWakePolicyApplied(data.policyId, data.generation).catch(error =>
               console.warn('Could not acknowledge the Lark wake policy:', error.message));
             return;
@@ -346,27 +337,15 @@ export function installMeetingMedia({ wakeModule = '', wakeCues = {}, requireWak
             if (data.gateOpen) {
               wakeSession = { heardSpeech: false, responseId: null, callsTool: false };
               playCue(wakeCue);
-              wakeOutput.gain.value = 0;
-              if (speakingBuffered || audioLevel(codexSpeechMeter) >= 0.008) {
-                suppressPlayback = true;
-                if (realtimeEvents?.readyState === 'open') {
-                  try {
-                    realtimeEvents.send(JSON.stringify({ type: 'response.cancel' }));
-                    realtimeEvents.send(JSON.stringify({ type: 'output_audio_buffer.clear' }));
-                  } catch (error) {
-                    console.warn('Could not cancel realtime playback after wake:', error.message);
-                  }
-                }
-              }
+              // The daemon interrupts any active Codex turn after this acknowledgement.
               void window.nemoWakeOpened(data.activationGeneration).catch(error =>
                 console.warn('Lark wake detector acknowledgement failed:', error.message));
             } else if (data.reason === 'lock') {
-              suppressPlayback = false;
               if (wakeSession) wakeSession.heardSpeech = true;
             } else if (wakeSession && !wakeSession.heardSpeech) {
               finishWakeSession();
             }
-            wakeOutput.gain.value = data.gateOpen || suppressPlayback ? 0 : 1;
+            wakeOutput.gain.value = data.gateOpen ? 0 : 1;
             return;
           }
           const { pcm, awake, generation, capturedAt } = data;
@@ -391,7 +370,7 @@ export function installMeetingMedia({ wakeModule = '', wakeCues = {}, requireWak
         if (realtime.connectionState === 'closed') clearInterval(refresh);
       });
       realtime.addTrack(input.stream.getAudioTracks()[0], input.stream);
-      realtimeEvents = realtime.createDataChannel('oai-events');
+      const realtimeEvents = realtime.createDataChannel('oai-events');
       if (wakeInput) realtimeEvents.addEventListener('message', ({data}) => {
         let event;
         try {
@@ -412,21 +391,15 @@ export function installMeetingMedia({ wakeModule = '', wakeCues = {}, requireWak
           nativeSpeechBoundaries = true;
           wakeInput.port.postMessage({ command: 'lock', generation });
         } else if (type === 'output_audio_buffer.started') {
-          speakingBuffered = true;
-          if (wakeSession?.heardSpeech && !suppressPlayback && typeof event.response_id === 'string') {
+          if (wakeSession?.heardSpeech && typeof event.response_id === 'string') {
             wakeSession.responseId = event.response_id;
             wakeSession.callsTool = false;
           }
         } else if (type === 'response.done' && wakeSession?.responseId && event.response?.id === wakeSession.responseId) {
           wakeSession.callsTool = event.response.output?.some(item => item.type === 'function_call');
-        } else if (type === 'output_audio_buffer.cleared' || type === 'output_audio_buffer.stopped') {
-          speakingBuffered = false;
-          suppressPlayback = false;
-          if (wakeGeneration === undefined) wakeOutput.gain.value = 1;
-          if (type === 'output_audio_buffer.stopped' && wakeGeneration === undefined &&
-              wakeSession?.responseId && !wakeSession.callsTool && event.response_id === wakeSession.responseId) {
-            finishWakeSession();
-          }
+        } else if (type === 'output_audio_buffer.stopped' && wakeGeneration === undefined &&
+            wakeSession?.responseId && !wakeSession.callsTool && event.response_id === wakeSession.responseId) {
+          finishWakeSession();
         }
       });
       realtime.addEventListener('track', ({track}) => {

@@ -588,7 +588,7 @@ def test_meeting_voice_relocks_current_speech_after_an_abandoned_window(monkeypa
   asyncio.run(run())
 
 
-def test_chromium_routes_bundled_wake_cues_to_the_meeting(tmp_path):
+def _exercise_chromium_wake_cues(tmp_path, *, restore_legacy_controls=False):
   node, cli = shutil.which("node"), shutil.which("playwright-cli")
   if node is None or cli is None:
     pytest.skip("The Playwright Chromium installation is needed for the worklet test")
@@ -598,7 +598,7 @@ def test_chromium_routes_bundled_wake_cues_to_the_meeting(tmp_path):
     import { createRequire } from 'node:module';
     import { readFile } from 'node:fs/promises';
     import { pathToFileURL } from 'node:url';
-    const [bridge, worklet, wakeAsset, goodbyeAsset] = process.argv.slice(2);
+    const [bridge, worklet, wakeAsset, goodbyeAsset, legacyControls] = process.argv.slice(2);
     const { installMeetingMedia } = await import(pathToFileURL(bridge));
     const { chromium } = createRequire(import.meta.url)('playwright');
     const browser = await chromium.launch({headless:true, channel:'chromium',
@@ -618,10 +618,15 @@ def test_chromium_routes_bundled_wake_cues_to_the_meeting(tmp_path):
         },
       });
       await page.goto(`http://127.0.0.1:${server.address().port}`);
-      const { sdp, stages, cues, policyIds, sameTrack } = await page.evaluate(async () => {
+      const { sdp, stages, cues, policyIds, sameTrack, outbound, playback } = await page.evaluate(async legacy => {
         const destinations = [];
         const cues = [];
         const stages = [];
+        let outputGain;
+        const createGain = AudioContext.prototype.createGain;
+        AudioContext.prototype.createGain = function() {
+          return outputGain = createGain.call(this);
+        };
         const createDestination = AudioContext.prototype.createMediaStreamDestination;
         AudioContext.prototype.createMediaStreamDestination = function() {
           const destination = createDestination.call(this);
@@ -643,9 +648,11 @@ def test_chromium_routes_bundled_wake_cues_to_the_meeting(tmp_path):
           return source;
         };
         let port;
+        let workletNode;
         window.AudioWorkletNode = class extends AudioWorkletNode {
           constructor(...args) {
             super(...args);
+            workletNode = this;
             port = this.port;
           }
         };
@@ -659,6 +666,18 @@ def test_chromium_routes_bundled_wake_cues_to_the_meeting(tmp_path):
         };
         window.nemoWakeFrame = window.nemoWakeOpened = async () => {};
         const sdp = await window.nemoMeetingAudio.offer();
+        const outbound = [];
+        Object.defineProperty(events, 'readyState', { value: 'open' });
+        events.send = data => outbound.push(JSON.parse(data).type);
+        if (legacy) {
+          const onmessage = port.onmessage;
+          port.onmessage = message => {
+            if (Number.isInteger(message.data.policyId) && message.data.requireWake) {
+              events.send(JSON.stringify({ type: 'input_audio_buffer.clear' }));
+            }
+            onmessage.call(port, message);
+          };
+        }
         const originalTrack = peer.getSenders()[0].track;
         const gate = (gateOpen, generation, reason) => port.onmessage({ data: { gateOpen, generation, reason } });
         const event = (type, fields) => events.dispatchEvent(new MessageEvent('message', {
@@ -693,15 +712,42 @@ def test_chromium_routes_bundled_wake_cues_to_the_meeting(tmp_path):
           window.nemoWakePolicyApplied = async policyId => resolve(policyId);
           window.nemoMeetingAudio.setWakePolicy(id, required);
         });
-        const policyIds = [await setPolicy(1, false), await setPolicy(2, true)];
-        return { sdp, stages, cues, policyIds, sameTrack: originalTrack === peer.getSenders()[0].track };
-      });
+        const policyIds = [await setPolicy(1, false)];
+        event('output_audio_buffer.started', { response_id: 'playing-during-policy-change' });
+        const playback = [outputGain.gain.value];
+        policyIds.push(await setPolicy(2, true));
+        playback.push(outputGain.gain.value);
+        const activation = new Promise(resolve => {
+          window.nemoWakeFrame = async (_pcm, awake, generation, capturedAt) => {
+            if (!awake) window.nemoMeetingAudio.setWakeGate('wake', generation, capturedAt);
+          };
+          window.nemoWakeOpened = async generation => resolve(generation);
+        });
+        const tone = workletNode.context.createOscillator();
+        tone.connect(workletNode);
+        tone.start();
+        window.nemoMeetingAudio.setWakeGate('start');
+        const activatedGeneration = await activation;
+        playback.push(outputGain.gain.value);
+        const locked = new Promise(resolve => {
+          window.nemoWakeFrame = async (_pcm, awake) => {
+            if (!awake) resolve();
+          };
+        });
+        window.nemoMeetingAudio.setWakeGate('lock', activatedGeneration + 1);
+        await locked;
+        playback.push(outputGain.gain.value);
+        tone.stop();
+        return { sdp, stages, cues, policyIds, outbound, playback,
+          sameTrack: originalTrack === peer.getSenders()[0].track };
+      }, legacyControls === 'true');
       assert.match(sdp, /m=audio/);
       assert.deepEqual(stages, [1, 1, 1, 1, 2, 4, 5]);
       assert.ok(cues.every(cue => cue.destination === 0 && cue.hasSound));
-      assert.deepEqual(cues.map(cue => Math.round(cue.duration * 1000)), [220, 200, 220, 220, 200]);
+      assert.deepEqual(cues.map(cue => Math.round(cue.duration * 1000)), [220, 200, 220, 220, 200, 220]);
       assert.deepEqual(policyIds, [1, 2]);
       assert.ok(sameTrack);
+      console.log(JSON.stringify({outbound, playback}));
     } finally {
       await browser.close();
       await new Promise(resolve => server.close(resolve));
@@ -713,13 +759,23 @@ def test_chromium_routes_bundled_wake_cues_to_the_meeting(tmp_path):
   result = subprocess.run(
     [node, "--input-type=module", "-e", script, "wake-worklet-test",
      str(bridge), str(bridge.with_name("meeting_wake.mjs")),
-     str(assets / "meeting-wake.opus"), str(assets / "meeting-goodbye.opus")],
+     str(assets / "meeting-wake.opus"), str(assets / "meeting-goodbye.opus"), str(restore_legacy_controls).lower()],
     env={**os.environ, "NODE_PATH": os.pathsep.join(filter(None, (str(modules), os.environ.get("NODE_PATH"))))},
     cwd=tmp_path, capture_output=True, text=True, timeout=15,
   )
   if "Executable doesn't exist" in result.stderr:
     pytest.skip("Playwright Chromium is not installed")
   assert result.returncode == 0, result.stderr
+  return json.loads(result.stdout)
+
+
+def test_chromium_preserves_playback_on_mention_switch_and_plays_the_next_wake_cue(tmp_path):
+  assert _exercise_chromium_wake_cues(tmp_path) == {"outbound": [], "playback": [1, 1, 0, 1]}
+
+
+def test_control_chromium_legacy_mention_switch_sends_a_control_rejected_by_codex_v3(tmp_path):
+  result = _exercise_chromium_wake_cues(tmp_path, restore_legacy_controls=True)
+  assert result["outbound"] == ["input_audio_buffer.clear"]
 
 
 def _exercise_status_camera(*, use_canvas, detail="验证挂断后还能收到答复", activity="testing"):

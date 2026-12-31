@@ -851,6 +851,22 @@ def test_meeting_requests_queued_during_a_turn_keep_their_own_messages():
 def test_natural_invitation_only_connects_voice_when_the_operator_model_selects_it(
     tmp_path, sender, selects_voice, disconnects, expected_calls, need_mention, switch_mention,
 ):
+  notices = _exercise_operator_meeting_invitation(
+    tmp_path, sender, selects_voice, disconnects, expected_calls, need_mention, switch_mention,
+  )
+  if disconnects:
+    assert notices == ["已加入飞书会议，语音连接随后中断。\n\nmedia disconnected"]
+
+
+def test_control_without_the_media_started_event_reports_a_connection_setup_failure(tmp_path, monkeypatch):
+  monkeypatch.setattr(nemo.agent, "VoiceMediaStartedEvent", type("OtherVoiceEvent", (), {}))
+  notices = _exercise_operator_meeting_invitation(tmp_path, "ou_user", True, True, 1, False, "")
+  assert notices == ["已加入飞书会议，Codex 语音接通失败。\n\nmedia disconnected"]
+
+
+def _exercise_operator_meeting_invitation(
+    tmp_path, sender, selects_voice, disconnects, expected_calls, need_mention, switch_mention,
+):
   from contextlib import asynccontextmanager
   from nemo.lark.meetings import MeetingMessages
 
@@ -880,6 +896,7 @@ def test_natural_invitation_only_connects_voice_when_the_operator_model_selects_
   mention_changed = asyncio.Event()
   policy_rejected = asyncio.Event()
   applied_policies = []
+  notices = []
 
   async def reconfigure(*, require_wake):
     if switch_mention != "invite":
@@ -894,6 +911,7 @@ def test_natural_invitation_only_connects_voice_when_the_operator_model_selects_
     mention_changed.set()
 
   async def send_response(_channel, _chat_id, text, _db):
+    notices.append(text)
     if "Could not switch the meeting's wake requirement" in text or "Could not save the @mention requirement" in text:
       policy_rejected.set()
 
@@ -935,6 +953,8 @@ def test_natural_invitation_only_connects_voice_when_the_operator_model_selects_
     prompts.append(prompt)
     if selects_voice and tool.instruction in prompt:
       tool.bridge = bridge
+      if disconnects:
+        on_event(DoneEvent(0.0, {}))
       if switch_mention == "invite":
         channel._messages.append(_command_message("/mention on", "om_change_mention_policy"))
         try:
@@ -945,6 +965,8 @@ def test_natural_invitation_only_connects_voice_when_the_operator_model_selects_
     return 0.0, {}
 
   async def receive_voice(bridge, on_event):
+    if disconnects:
+      on_event(VoiceMediaStartedEvent())
     if switch_mention in {"on", "off", "unavailable", "save_error"}:
       command = _command_message("/mention off" if switch_mention == "off" else "/mention on",
                                  "om_change_during_connect")
@@ -1022,6 +1044,7 @@ def test_natural_invitation_only_connects_voice_when_the_operator_model_selects_
     assert published == segments
     assert channel.send_meeting_transcript.await_args.kwargs == {"incomplete": disconnects}
   assert all(segment.text not in prompt for segment in segments for prompt in prompts)
+  return notices
 
 
 def _voice_followup_after_meeting_link(

@@ -4902,6 +4902,7 @@ async def main_loop(
       meeting_tool = channel.meeting_voice(voice_url, require_wake=prepared_require_wake) if voice_url else None
       voice_transcript: list[VoiceTranscriptEvent] = []
       voice_started_at = 0.0
+      voice_connected = False
       voice_failed = False
       voice_running = False
       active_voice_tool: MeetingVoiceTool | None = None
@@ -4966,9 +4967,11 @@ async def main_loop(
           voice_refresh = asyncio.create_task(_refresh_voice_card())
 
       def _capture_voice(event: TurnEvent) -> None:
+        nonlocal voice_connected
         if isinstance(event, VoiceTranscriptEvent):
           main_loop_ref.call_soon_threadsafe(_queue_voice_card, event)
         elif isinstance(event, VoiceMediaStartedEvent):
+          voice_connected = True
           main_loop_ref.call_soon_threadsafe(_queue_voice_card)
         elif isinstance(event, VoiceTextReplyEvent):
           _await_channel(_deliver_voice_text_reply(event))
@@ -5043,12 +5046,15 @@ async def main_loop(
             if signal_detected:
               return result
             voice_failed = True
-            log.warning("Could not connect Codex meeting voice: %s", exc)
-            return await coding_agent.run_turn(
-              "Nemo tried to attach this conversation to the requested Lark meeting, "
-              f"but the voice connection failed. Report this result to the user. Error: {exc}",
-              _capture_done,
-            )
+            if voice_connected:
+              log.warning("Codex meeting voice disconnected: %s", exc)
+              notice = "已加入飞书会议，语音连接随后中断。"
+            else:
+              log.warning("Could not attach Codex voice after joining the Lark meeting: %s", exc)
+              notice = "已加入飞书会议，Codex 语音接通失败。"
+            detail = str(exc).strip()
+            await asyncio.to_thread(_capture_done, AnswerEvent(f"{notice}\n\n{detail}" if detail else notice))
+            return result
 
       sdk_task = asyncio.create_task(_run_turn())
       elapsed_task = asyncio.create_task(_run_elapsed_clock(
