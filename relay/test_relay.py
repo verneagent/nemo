@@ -841,6 +841,24 @@ class RelayTestCase(unittest.TestCase):
     self.assertEqual(reply["text"], action)
     self.assertEqual(reply["message_id"], "om_codex_upgrade")
 
+  def test_meeting_controls_keep_the_working_card_for_the_daemon(self):
+    for control in ("mute", "unmute", "leave"):
+      with self.subTest(control=control):
+        chat = f"oc_meeting_{control}"
+        action = f"meeting_voice:active_session:{control}"
+        result = self._webhook({
+          "header": {"token": "tok1", "event_type": "card.action.trigger"},
+          "event": {
+            "action": {"value": {"action": action, "chat_id": chat}},
+            "operator": {"open_id": "ou_owner"},
+            "context": {"open_message_id": "om_meeting"},
+          },
+        })
+        self.assertNotIn("card", result)
+        reply = self._get(f"/replies/chat:{chat}?since=")["replies"][0]
+        self.assertEqual((reply["text"], reply["sender_id"], reply["message_id"]),
+                         (action, "ou_owner", "om_meeting"))
+
   def test_card_approve_response(self):
     """Worker: approve → green card, success toast."""
     result = self._webhook({

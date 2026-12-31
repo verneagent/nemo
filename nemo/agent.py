@@ -2422,6 +2422,22 @@ def _cancellation_is_ours() -> bool:
   return current is not None and current.cancelling()
 
 
+def _meeting_transcript_segments(
+  history: list[VoiceTranscriptEvent | list[VoiceTranscriptEvent]],
+) -> list[VoiceTranscriptEvent]:
+  return [event for slot in history for event in (slot if isinstance(slot, list) else (slot,))]
+
+
+async def _settle_meeting_publication(
+  ready: asyncio.Task[CardRef | None], publication: asyncio.Task[None], *, recording: bool,
+) -> None:
+  # The live card writer still references the current turn. Offline
+  # finalization uses snapshots and can continue after the turn releases it.
+  await ready
+  if not recording:
+    await publication
+
+
 async def _interrupt_and_drain(
   coding_agent: CodingAgent,
   sdk_task: "asyncio.Task[object]",
@@ -2876,6 +2892,7 @@ async def main_loop(
   # fork (which starts a separate SDK subprocess) never blocks the main loop
   # or the in-turn signal watcher. Daemon-scoped so they survive turn ends.
   _fork_tasks: set[asyncio.Task[None]] = set()
+  _meeting_transcript_tasks: set[asyncio.Task[None]] = set()
   _pending_shell_contexts: list[str] = []
 
   def _meeting_prompt(
@@ -4280,6 +4297,7 @@ async def main_loop(
       # would reappear a second after an answer event removed it.
       _turn_status_tool = ""
       _turn_interrupt_phase: str | None = None
+      _meeting_controls: cards.MeetingControls | None = None
       # Latest rendered rate-limit notice for this turn. Persists on the
       # working card and is appended to the timeout error if the turn dies.
       _turn_rate_limit_notice = ""
@@ -4378,6 +4396,7 @@ async def main_loop(
           has_tool_calls=_turn_saw_tool,
           answered_questions=list(channel.turn_ctx.answered_questions),
           pending_question=channel.turn_ctx.pending_question,
+          meeting=_meeting_controls,
           summary=_turn_live.summary or _turn_prompt_summary,
         )
         try:
@@ -4393,7 +4412,7 @@ async def main_loop(
         except Exception as e:
           log.error("Working card error: %s", e)
 
-      def _update_working(force: bool = True, **kwargs):
+      def _update_working(force: bool = True, *, persist: bool = False, **kwargs):
         """Update the working card with current state.
 
         ``force=False`` marks a refresh driven by a progress event (a tool or
@@ -4432,6 +4451,7 @@ async def main_loop(
         ctx_kwargs = {
           "answered_questions": list(channel.turn_ctx.answered_questions),
           "pending_question": channel.turn_ctx.pending_question,
+          "meeting": _meeting_controls,
         }
         ctx_kwargs.update(kwargs)
         active_steps = _turn_steps[_turn_active_start:]
@@ -4507,11 +4527,10 @@ async def main_loop(
 
           prev_id = _turn_card_id
           # A WORKING card, never a final one: every refresh here may be
-          # dropped during a transient edge block, which is fine — the next
-          # event (or the Done card) renders the same newer state. ``force``
-          # on this function is only the local throttle override.
+          # dropped during a transient edge block. Structural changes to
+          # meeting controls also need to land while the model is idle.
           _adopt_turn_card(_await_channel(
-            channel.update_turn_card(_turn_card_ref, card, force=False)))
+            channel.update_turn_card(_turn_card_ref, card, force=persist)))
           if _turn_card_id != prev_id:
             _register_msg(_turn_card_id, chat_id)
             channel.turn_ctx.turn_card_id = _turn_card_id
@@ -4619,6 +4638,7 @@ async def main_loop(
           # card and must not be skipped.
           _update_working(
             force=event.first,
+            persist=event.first and _meeting_controls is not None,
             current_tool=_turn_status_tool or None)
 
         elif isinstance(event, TaskStartedEvent):
@@ -4900,14 +4920,19 @@ async def main_loop(
       voice_url = meeting.voice_url if meeting else ""
       prepared_require_wake = need_mention
       meeting_tool = channel.meeting_voice(voice_url, require_wake=prepared_require_wake) if voice_url else None
-      voice_transcript: list[VoiceTranscriptEvent] = []
+      # Each muted interval reserves a slot before Whisper returns any text.
+      voice_transcript: list[VoiceTranscriptEvent | list[VoiceTranscriptEvent]] = []
       voice_started_at = 0.0
       voice_connected = False
       voice_failed = False
       voice_running = False
       active_voice_tool: MeetingVoiceTool | None = None
+      recording_tool: MeetingVoiceTool | None = None
+      voice_recording = False
       voice_policy_settled: asyncio.Event | None = None
       voice_publish: asyncio.Task[None] | None = None
+      voice_card_ready: asyncio.Task[CardRef | None] | None = None
+      voice_publication_started = asyncio.Event()
       voice_drafts: dict[tuple[str, str], VoiceTranscriptEvent] = {}
       voice_card: CardRef | None = None
       voice_refresh: asyncio.Task[None] | None = None
@@ -4930,7 +4955,8 @@ async def main_loop(
           try:
             previous = voice_card
             voice_card = await channel.update_meeting_transcript(
-              reply, voice_url, voice_started_at, list(voice_transcript), list(voice_drafts.values()),
+              reply, voice_url, voice_started_at, _meeting_transcript_segments(voice_transcript),
+              list(voice_drafts.values()),
               ref=voice_card, final=False, incomplete=False,
             )
             if voice_card and (previous is None or voice_card.message_id != previous.message_id):
@@ -4969,10 +4995,11 @@ async def main_loop(
       def _capture_voice(event: TurnEvent) -> None:
         nonlocal voice_connected
         if isinstance(event, VoiceTranscriptEvent):
-          main_loop_ref.call_soon_threadsafe(_queue_voice_card, event)
+          if event.role == "user" or not voice_recording:
+            main_loop_ref.call_soon_threadsafe(_queue_voice_card, event)
         elif isinstance(event, VoiceMediaStartedEvent):
           voice_connected = True
-          main_loop_ref.call_soon_threadsafe(_queue_voice_card)
+          main_loop_ref.call_soon_threadsafe(_open_voice_controls)
         elif isinstance(event, VoiceTextReplyEvent):
           _await_channel(_deliver_voice_text_reply(event))
         elif isinstance(event, VoiceMediaEndedEvent):
@@ -4980,31 +5007,91 @@ async def main_loop(
         else:
           _capture_done(event)
 
+      def _open_voice_controls() -> None:
+        nonlocal _meeting_controls
+        if not signal_detected:
+          _meeting_controls = cards.MeetingControls(uuid.uuid4().hex)
+        _queue_voice_card()
+
+      def _reserve_recording() -> Callable[[str], None]:
+        segment: list[VoiceTranscriptEvent] = []
+        voice_transcript.append(segment)
+        publication_started = voice_publication_started
+        refresh = _queue_voice_card
+
+        def on_text(text: str) -> None:
+          segment.append(VoiceTranscriptEvent("user", text))
+          if not publication_started.is_set():
+            refresh()
+
+        return on_text
+
       def _start_voice_publication(incomplete: bool) -> asyncio.Task[None]:
-        nonlocal voice_publish
+        nonlocal voice_publish, voice_card_ready, _meeting_controls
         if voice_publish is None:
-          voice_publish = asyncio.create_task(_deliver_voice_transcript(incomplete))
+          _meeting_controls = None
+          voice_publication_started.set()
+          voice_card_ready = asyncio.create_task(_finish_live_voice_card())
+          voice_publish = asyncio.create_task(_deliver_voice_transcript(
+            reply, voice_url, voice_started_at, voice_transcript, list(voice_drafts.values()),
+            voice_card_ready, recording_tool, incomplete,
+          ))
+          _meeting_transcript_tasks.add(voice_publish)
+          voice_publish.add_done_callback(_meeting_transcript_tasks.discard)
         return voice_publish
 
       async def _publish_voice_transcript() -> None:
-        await _start_voice_publication(voice_failed)
+        if voice_publish is None and not voice_started_at:
+          return
+        publication = _start_voice_publication(voice_failed)
+        if voice_card_ready is not None:
+          await _settle_meeting_publication(
+            voice_card_ready, publication, recording=recording_tool is not None)
 
-      async def _deliver_voice_transcript(incomplete: bool) -> None:
+      async def _finish_live_voice_card() -> CardRef | None:
+        if _turn_card_ref is not None and voice_running and not signal_detected:
+          await asyncio.to_thread(_update_working, persist=True)
         if voice_refresh is not None:
           await voice_refresh
-        if voice_card is None and not (voice_transcript or voice_drafts):
+        return voice_card
+
+      async def _deliver_voice_transcript(
+        source: IncomingMessage, url: str, started_at: float,
+        history: list[VoiceTranscriptEvent | list[VoiceTranscriptEvent]],
+        drafts: list[VoiceTranscriptEvent], ready: asyncio.Task[CardRef | None],
+        recorder: MeetingVoiceTool | None, incomplete: bool,
+      ) -> None:
+        ref = await ready
+        recording_incomplete = False
+        if recorder is not None:
+          try:
+            recording_incomplete = await recorder.finish_recording()
+          except asyncio.CancelledError:
+            # Shutdown gives the worker a bounded grace period. Publish what
+            # it has completed before the channel is closed.
+            recording_incomplete = True
+          except (OSError, RuntimeError, ValueError) as exc:
+            log.warning("Could not finish local Lark meeting transcription: %s", exc)
+            recording_incomplete = True
+        segments = _meeting_transcript_segments(history)
+        if recording_incomplete:
+          try:
+            await _send_response(channel, chat_id, "部分会议音频未能完成本地转写。", db)
+          except Exception as exc:
+            log.warning("Could not send the incomplete meeting transcription notice: %s", exc)
+        if ref is None and not (segments or drafts):
           return
         try:
           final_card = await channel.update_meeting_transcript(
-            reply, voice_url, voice_started_at, list(voice_transcript), list(voice_drafts.values()),
-            ref=voice_card, final=True, incomplete=incomplete,
+            source, url, started_at, segments, drafts,
+            ref=ref, final=True, incomplete=incomplete,
           )
           if final_card:
-            if voice_card is None or final_card.message_id != voice_card.message_id:
+            if ref is None or final_card.message_id != ref.message_id:
               _register_msg(final_card.message_id, chat_id)
-          elif voice_transcript:
+          elif segments:
             message_id = await channel.send_meeting_transcript(
-              reply, voice_url, voice_started_at, voice_transcript, incomplete=incomplete)
+              source, url, started_at, segments, incomplete=incomplete)
             if message_id:
               _register_msg(message_id, chat_id)
         except Exception as exc:
@@ -5397,7 +5484,7 @@ async def main_loop(
         _pending_msgs.sort(key=lambda msg: _arrival_order.get(msg.message_id, len(_arrival_order)))
 
       async def _watch_signals():
-        nonlocal signal_detected
+        nonlocal signal_detected, _meeting_controls, recording_tool, voice_recording
         while not sdk_task.done():
           # Fold any boundary-deferred follow-ups now that the turn has reached
           # a tool-call boundary — the SDK is in an agentic loop, so a steer is
@@ -5446,6 +5533,40 @@ async def main_loop(
           # Handle Stop button card action (check authorization)
           if msg.event_type == "card.action.trigger":
             action = str(msg.action_value.get("action", ""))
+            if action.startswith(cards.MEETING_VOICE_ACTION):
+              control_id, _, selection = action.removeprefix(cards.MEETING_VOICE_ACTION).partition(":")
+              tool = active_voice_tool
+              if (tool is None or _meeting_controls is None or control_id != _meeting_controls.token
+                  or not monitor.is_privileged(msg.operator_id, operator_open_id, _member_roles)):
+                continue
+              if selection == "leave":
+                await channel.stop_turn_answer_stream(_turn_card_ref)
+                signal_detected = "stop"
+                return
+              command, _, revision = selection.partition(":")
+              if (command not in ("mute", "unmute") or revision != str(_meeting_controls.revision)
+                  or (command == "mute") == voice_recording):
+                continue
+              recording_tool = tool
+              try:
+                mute = command == "mute"
+                await tool.set_recording_only(mute, _reserve_recording() if mute else None)
+              except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
+                log.warning("Could not change Lark meeting recording mode: %s", exc)
+                await _send_response(channel, chat_id, f"无法切换会议静音。{exc}", db)
+              else:
+                voice_recording = command == "mute"
+                if voice_recording:
+                  for key in list(voice_drafts):
+                    if key[0] == "assistant":
+                      del voice_drafts[key]
+                  _queue_voice_card()
+                if _meeting_controls is not None:
+                  _meeting_controls = dataclasses.replace(
+                    _meeting_controls, recording_only=voice_recording, revision=_meeting_controls.revision + 1,
+                  )
+                  await _run_followup(asyncio.to_thread(_update_working, persist=True))
+              continue
             if action.startswith(ACTION_PREFIX):
               # Preserve the action as a separate event. Its confirmation may
               # queue an upgrade or a new turn, neither of which may steer.
@@ -5812,6 +5933,11 @@ async def main_loop(
   await asyncio.gather(
     codex_upgrade_task, *diagnostic_tasks, return_exceptions=True,
   )
+  if _meeting_transcript_tasks:
+    _, pending_transcripts = await asyncio.wait(_meeting_transcript_tasks, timeout=5)
+    for task in pending_transcripts:
+      task.cancel()
+    await asyncio.gather(*pending_transcripts, return_exceptions=True)
   # Cleanup — all threads are daemon, so fire-and-forget is safe.
   if _heartbeat_task:
     _heartbeat_task.cancel()

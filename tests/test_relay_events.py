@@ -178,6 +178,17 @@ def test_convert_codex_upgrade_button_keeps_operator_and_card_id():
     assert ev.message_id == "om_upgrade"
 
 
+def test_convert_meeting_voice_button_keeps_the_session_action_and_operator():
+    action = "meeting_voice:active_session:mute"
+    ev = _relay_msg_to_event({
+        "text": action, "msg_type": "button_action",
+        "sender_id": "ou_owner", "message_id": "om_meeting",
+    }, "oc_chat1")
+    assert ev.event_type == "card.action.trigger"
+    assert ev.action_value == {"action": action}
+    assert ev.operator_id == "ou_owner"
+
+
 def test_convert_fork_branch_button_keeps_token_and_card_id():
     """A closed fork's Merge/Discard click must survive the converter whole:
     the daemon decodes the branch out of the action text and PATCHes the
