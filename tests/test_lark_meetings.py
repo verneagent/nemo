@@ -1224,7 +1224,7 @@ def test_explicit_target_and_quoted_target_stay_in_their_context():
   assert router.request(no_target, "加入", addressed=True) is None
   assert "Ask for one" in _prepare(router.request(no_target, "加入会议", addressed=True))
   explicit = _text("om_explicit", thread_id="omt_two")
-  requested = _prepare(router.request(explicit, f"/meeting join {LINK}", addressed=True))
+  requested = _prepare(router.request(explicit, f"/meeting join {LINK}", addressed=False))
   assert _tool_args(requested)[-2:] == ["join-number", NUMBER]
   join.assert_not_called()
 

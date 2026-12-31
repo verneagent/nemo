@@ -1514,7 +1514,7 @@ def _text(text: str, n: int):
   )
 
 
-def _run_loop(channel, agent, project_dir):
+def _run_loop(channel, agent, project_dir, *, need_mention=False):
   """Drive one main_loop with the standard stubs; returns (result, send)."""
   send_response = mock.AsyncMock()
   with mock.patch("nemo.agent.load_credentials", return_value={
@@ -1526,7 +1526,7 @@ def _run_loop(channel, agent, project_dir):
        mock.patch("nemo.agent.LarkChannel", return_value=channel), \
        mock.patch("nemo.agent.build_coding_agent", return_value=agent), \
        mock.patch("nemo.agent._send_response", new=send_response), \
-       mock.patch("nemo.group_config.load_config", return_value={}), \
+       mock.patch("nemo.group_config.load_config", return_value={"need_mention": need_mention}), \
        mock.patch("nemo.config.load_relay_config", return_value=("", "")), \
        mock.patch("signal.signal"):
     result = asyncio.run(
@@ -1595,6 +1595,50 @@ class _CancelOnInterruptAgent(_FakeAgent):
     )
     await self._interrupted.wait()
     raise asyncio.CancelledError("SDK turn cancelled")
+
+
+def _run_slash_commands_in_mention_mode(tmp_path, *, active):
+  bot_mention = [{"key": "@_user_1", "id": "ou_bot", "name": "Nemo"}]
+  command = _command_message("/PING", "om_bare")
+  messages = [
+    _command_message("hello teammate", "om_chatter"),
+    _command_message("/unrecognized", "om_unknown"),
+    _command_message("/model/config.json", "om_path"),
+    replace(command, msg_type="interactive", message_id="om_forwarded_card"),
+    replace(command, sender_id="ou_uninvited", message_id="om_unauthorized"),
+    replace(command, parent_id="om_teammate", thread_id="omt_topic",
+            text="/PING\n\n(The user is replying to this earlier message: hello)"),
+    replace(command, text="@_user_1 /ping", mentions=bot_mention, message_id="om_prefix"),
+    replace(command, text="/ping @_user_1", mentions=bot_mention, message_id="om_suffix"),
+    replace(command, text="@_user_1 /exit", mentions=bot_mention, message_id="om_exit"),
+  ]
+  if active:
+    messages.insert(0, replace(command, text="@_user_1 work", mentions=bot_mention,
+                               message_id="om_work"))
+  channel = _SignallingChannel(messages)
+  agent = _CancelOnInterruptAgent()
+  with mock.patch.object(channel, "add_reaction", wraps=channel.add_reaction) as add_reaction:
+    result, send = _run_loop(channel, agent, tmp_path, need_mention=True)
+  assert result == 0
+  assert agent.turns == int(active)
+  assert "Nemo — Stopped" in channel.titles()
+  for call in send.await_args_list:
+    assert "🏓 Pong!" in call.args[2]
+  reacted_ids = {call.args[0] for call in add_reaction.await_args_list}
+  return send.await_count, reacted_ids - {"om_work", "om_exit"}
+
+
+@pytest.mark.parametrize("active", [False, True], ids=["idle", "running"])
+def test_slash_commands_work_with_or_without_bot_mention(tmp_path, active):
+  assert _run_slash_commands_in_mention_mode(tmp_path, active=active) == (
+    3, {"om_bare", "om_prefix", "om_suffix"})
+
+
+@pytest.mark.parametrize("active", [False, True], ids=["idle", "running"])
+def test_control_the_mention_gate_ignores_bare_slash_commands(tmp_path, active):
+  with mock.patch.object(nemo.agent, "_accepts_without_mention", return_value=False):
+    assert _run_slash_commands_in_mention_mode(tmp_path, active=active) == (
+      2, {"om_prefix", "om_suffix"})
 
 
 def test_dissolve_during_a_running_turn_still_dissolves_the_group(tmp_path):
@@ -3143,12 +3187,15 @@ def test_control_only_the_last_answer_reaches_the_done_body(tmp_path):
     "control: without the snapshot the first answer is missing from the body"
 
 
-def test_queue_command_during_turn_bypasses_steering(tmp_path):
-  """`/queue <message>` must wait for the current turn even when the agent can
-  steer plain follow-ups into the active turn."""
+@pytest.mark.parametrize("command, need_mention", [
+  ("/queue", False), ("/queue", True), ("/esc", True),
+])
+def test_explicit_follow_up_during_turn_bypasses_steering(tmp_path, command, need_mention):
+  """An explicit follow-up runs in its own turn, including in mention mode."""
   prompts: list[str] = []
   steered: list[str] = []
-  queue_ack_seen = asyncio.Event()
+  interrupted: list[str] = []
+  finish_first_turn = asyncio.Event()
   turn2_done = asyncio.Event()
 
   class _SteeringAgent(_FakeAgent):
@@ -3159,12 +3206,16 @@ def test_queue_command_during_turn_bypasses_steering(tmp_path):
       steered.append(text)
       return True
 
+    async def interrupt(self):
+      interrupted.append(prompts[-1])
+      finish_first_turn.set()
+
     async def run_turn(self, prompt, on_event):
       prompts.append(prompt)
       if len(prompts) == 1:
         await asyncio.to_thread(lambda: on_event(
           ProgressEvent(kind="tool", summary="Read", first=True)))
-        await queue_ack_seen.wait()
+        await finish_first_turn.wait()
       else:
         await asyncio.to_thread(lambda: on_event(AnswerEvent("queued done")))
         turn2_done.set()
@@ -3174,17 +3225,18 @@ def test_queue_command_during_turn_bypasses_steering(tmp_path):
 
   class _QueueChannel(_QueuedChannel):
     def __init__(self):
+      work = _command_message("work on it", "om_work")
+      if need_mention:
+        work.text = "@_user_1 work on it"
+        work.mentions = [{"key": "@_user_1", "id": "ou_bot"}]
+      follow_up = _command_message(
+        f"{command} handle this later\n\n(The user is replying to this earlier message: hello)",
+        "om_follow_up",
+      )
       super().__init__("oc_test", [
-        IncomingMessage(event_type="im.message.receive_v1", chat_id="oc_test",
-                        sender_id="ou_user", message_id="om_work",
-                        msg_type="text", text="work on it", create_time="1"),
-        IncomingMessage(event_type="im.message.receive_v1", chat_id="oc_test",
-                        sender_id="ou_user", message_id="om_queue",
-                        msg_type="text", text="/queue handle this later",
-                        create_time="2"),
-        IncomingMessage(event_type="im.message.receive_v1", chat_id="oc_test",
-                        sender_id="ou_user", message_id="om_exit",
-                        msg_type="text", text="/exit", create_time="3"),
+        work,
+        follow_up,
+        _command_message("/exit", "om_exit"),
       ])
 
     def push_back(self, message):
@@ -3192,15 +3244,15 @@ def test_queue_command_during_turn_bypasses_steering(tmp_path):
 
     async def receive(self, timeout=300):
       nxt = self._messages[0] if self._messages else None
-      if nxt is not None and nxt.text == "/queue handle this later":
+      if nxt is not None and nxt.message_id == "om_follow_up" and not nxt.is_command_follow_up:
         await asyncio.sleep(0.05)
       if nxt is not None and nxt.text == "/exit":
         await turn2_done.wait()
       return await super().receive(timeout)
 
     async def add_reaction(self, message_id, emoji_type):
-      if message_id == "om_queue" and emoji_type == "OneSecond":
-        queue_ack_seen.set()
+      if command == "/queue" and message_id == "om_follow_up" and emoji_type == "OneSecond":
+        finish_first_turn.set()
       return "r_" + emoji_type.lower()
 
     async def send_card(self, _chat_id, _card):
@@ -3218,14 +3270,16 @@ def test_queue_command_during_turn_bypasses_steering(tmp_path):
        mock.patch("nemo.agent.Database", _FakeDB), \
        mock.patch("nemo.agent.LarkChannel", return_value=channel), \
        mock.patch("nemo.agent.build_coding_agent", return_value=_SteeringAgent()), \
-       mock.patch("nemo.group_config.load_config", return_value={}), \
+       mock.patch("nemo.group_config.load_config", return_value={"need_mention": need_mention}), \
        mock.patch("nemo.config.load_relay_config", return_value=("", "")), \
        mock.patch("signal.signal"):
-    result = asyncio.run(main_loop("oc_test", str(tmp_path), "claude-opus-4-6"))
+    result = asyncio.run(asyncio.wait_for(
+      main_loop("oc_test", str(tmp_path), "claude-opus-4-6"), timeout=5))
 
   assert result == 0
   assert steered == []
-  assert prompts[:2] == ["work on it", "handle this later"]
+  assert ("work on it" in interrupted) == (command == "/esc")
+  assert prompts == ["work on it", "handle this later"]
 
 
 def test_stranded_steer_is_requeued(tmp_path):

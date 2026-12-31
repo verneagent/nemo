@@ -79,6 +79,7 @@ class LarkEvent:
   # message that /session recall pushes back). Bypasses auth/mention
   # filters when reconstituted into an IncomingMessage.
   is_internal: bool = False
+  is_command_follow_up: bool = False
 
 
 def _parse_message_event(payload: JsonObject) -> LarkEvent:

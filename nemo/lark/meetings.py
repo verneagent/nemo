@@ -149,7 +149,9 @@ class MeetingMessages:
     match = _JOIN.fullmatch(text)
     direct = _candidates(text)
     self._remember_targets(message, direct)
-    if not addressed or (explicit_only and not _live_join_requested(text, match)):
+    if not addressed and not (match and match["command"]):
+      return None
+    if explicit_only and not _live_join_requested(text, match):
       return None
     if match and match["target"]:
       candidates = _candidates(match["target"])

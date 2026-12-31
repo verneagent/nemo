@@ -748,6 +748,26 @@ def test_push_back_round_trip_preserves_is_internal():
   assert received.message_id == "recall_abc"
 
 
+def test_push_back_preserves_command_follow_up_and_sender():
+  ch = LarkChannel.__new__(LarkChannel)
+  ch.chat_id = "oc_group"
+  ch.parent_lookup = None
+  ch._chat_mode = ""
+  ch._events = LarkEventStream("cli_x", "s")
+  message = IncomingMessage(
+    event_type="im.message.receive_v1", chat_id="oc_group", sender_id="ou_user",
+    message_id="om_queue", msg_type="text", text="follow-up", is_command_follow_up=True,
+  )
+  ch.push_back(message)
+  with mock.patch.object(LarkChannel, "token", "t-fake"):
+    received = asyncio.run(ch.receive(timeout=1))
+  assert received is not None
+  assert received.is_command_follow_up
+  assert not received.is_internal
+  assert received.sender_id == "ou_user"
+  assert received.text == "follow-up"
+
+
 def test_receive_skips_helper_probe_on_plain_text():
   """receive() only reads the vision-helper config when media is attached — a
   plain text message must not trigger the config read (the standing note lives

@@ -307,9 +307,8 @@ def _merge_pending(
   text_msgs: list[IncomingMessage] = []
   other_msgs: list[IncomingMessage] = []
   for msg in pending:
-    if _is_user_message_event(msg) and msg.text.strip() and (
-      separate is None or msg.message_id not in separate
-    ):
+    if (_is_user_message_event(msg) and msg.text.strip() and not msg.is_command_follow_up
+        and (separate is None or msg.message_id not in separate)):
       text_msgs.append(msg)
     else:
       other_msgs.append(msg)
@@ -370,6 +369,18 @@ def _in_turn_filtered_out(
   kept = messages.filter_bot_interactions(
     [msg], bot_open_id, is_own_message=is_own_message)
   return not kept
+
+
+def _accepts_without_mention(
+  msg: IncomingMessage, handled: bool, native_prompt: str | None,
+) -> bool:
+  """Accept recognized text commands and the prompts they explicitly enqueue."""
+  return msg.msg_type in ("text", "post") and (
+    handled or native_prompt is not None or msg.is_command_follow_up)
+
+
+def _command_follow_up(msg: IncomingMessage, text: str) -> IncomingMessage:
+  return dataclasses.replace(msg, text=text, display_text=text, is_command_follow_up=True)
 
 
 def _recorded_parent_text(row: JsonObject | None) -> str | None:
@@ -3457,16 +3468,19 @@ async def main_loop(
       if not reply.is_internal and _route_fork_message(reply):
         continue
 
-      # need_mention mode: only respond to @mentions and interactions
-      # directed at nemo's own messages (text reply or emoji reaction).
-      # Slash commands must also be @-directed. Replying to *other*
-      # people's messages (quoting a teammate's card while @-ing
-      # another teammate) is not considered bot-directed.
+      # Ordinary prompts require an @mention or a reply to Nemo in this mode.
       addressed = not (need_mention and bot_open_id and not reply.is_internal
                        and not messages.filter_bot_interactions(
                          [reply], bot_open_id, is_own_message=_is_own_message))
+      text = reply.text.strip()
+      user_message = messages.strip_mentions(text, [reply], bot_open_id=bot_open_id)
+      # Topic replies carry an enriched quote after the user's own text.
+      command_text = messages.strip_parent_quote(user_message)
+      handled, response = commands.try_dispatch(command_text, ctx, internal=reply.is_internal)
+      _native_prompt = commands.native_prompt_command(command_text, agent)
       meeting_request = _meeting_prompt(reply, addressed=addressed)
-      if not addressed and meeting_request is None:
+      if (not addressed and meeting_request is None
+          and not _accepts_without_mention(reply, handled, _native_prompt)):
         log.info("Skipping: need_mention on, not bot-directed "
                  "(event=%s parent=%s mentions=%s)",
                  reply.event_type,
@@ -3474,7 +3488,6 @@ async def main_loop(
                  [m.get("id", "")[:10] for m in reply.mentions])
         continue
 
-      text = reply.text.strip()
       if not text and meeting_request is None:
         log.debug("Skipping: empty text")
         continue
@@ -3482,7 +3495,6 @@ async def main_loop(
       meeting = await meeting_request() if meeting_request is not None else None
       if meeting_request is not None and meeting is None:
         continue  # repeated meeting event
-      user_message = messages.strip_mentions(text, [reply], bot_open_id=bot_open_id)
       if meeting is not None and not user_message:
         user_message = meeting.text
       if not user_message:
@@ -3513,13 +3525,6 @@ async def main_loop(
           await channel.remove_reaction(ack_msg_id, ack_reaction_id)
           ack_reaction_id = ""
 
-      # Command dispatch — strip the parent-quote tail first, otherwise
-      # slash commands in topic chats (where every message carries a
-      # root_id) never match because the enriched text looks like
-      # "/mention\n\n(The user is replying…)".
-      handled, response = commands.try_dispatch(
-        messages.strip_parent_quote(user_message), ctx,
-        internal=reply.is_internal)
       if handled:
         if response == "__clear__":
           # Snapshot the active session id BEFORE clearing so /undo-clear
@@ -3570,16 +3575,14 @@ async def main_loop(
           # fresh message so the loop picks it up on the next iteration.
           if response.startswith("__esc__:"):
             follow_up = response.split(":", 1)[1]
-            follow_msg = dataclasses.replace(reply, text=follow_up)
-            channel.push_back(follow_msg)
+            channel.push_back(_command_follow_up(reply, follow_up))
         elif response and response.startswith("__queue__:"):
           # Between turns, /queue is just a clean way to strip the command
           # prefix before the next normal turn. During turns it is handled in
           # the signal watcher and deliberately bypasses steering.
           follow_up = response.split(":", 1)[1]
           if follow_up:
-            follow_msg = dataclasses.replace(reply, text=follow_up)
-            channel.push_back(follow_msg)
+            channel.push_back(_command_follow_up(reply, follow_up))
         elif response and response.startswith("__model_picker__"):
           # `/model [filter]` — send the interactive picker card, with the
           # dropdown narrowed to models matching the filter when one was
@@ -4217,8 +4220,6 @@ async def main_loop(
       # tail, shell context, pacing hint or restart notice prepended (any
       # prefix would make the CLI treat it as prose instead of a local
       # command).
-      _native_prompt = commands.native_prompt_command(
-        messages.strip_parent_quote(user_message), agent)
       if _native_prompt is not None:
         user_message = _native_prompt
 
@@ -5062,7 +5063,7 @@ async def main_loop(
 
       # Concurrent signal watcher: read events during SDK execution
       _pending_msgs: list[IncomingMessage] = []
-      _pending_meeting_ids: set[str] = set()
+      _pending_separate_ids: set[str] = set()
       _arrival_order: dict[str, int] = {}
       _inflight_followup: asyncio.Task[None] | None = None
       # Follow-ups folded into THIS turn via steering, tracked so we can
@@ -5572,29 +5573,33 @@ async def main_loop(
             # Keep the original invitation or explicit request intact until
             # it can start its own model turn with the meeting context.
             _pending_msgs.append(msg)
-            _pending_meeting_ids.add(msg.message_id)
+            _pending_separate_ids.add(msg.message_id)
             continue
-          if not addressed:
+          msg_text = msg.text
+          command_text = messages.strip_parent_quote(
+            messages.strip_mentions(msg_text, [msg], bot_open_id=bot_open_id))
+          handled, response = commands.try_dispatch(command_text, ctx, internal=msg.is_internal)
+          native_prompt = commands.native_prompt_command(command_text, agent)
+          if not addressed and not _accepts_without_mention(msg, handled, native_prompt):
             log.info("Skipping during turn: not bot-directed (event=%s)",
                      msg.event_type)
             continue
-          msg_text = msg.text
+          signal_text = messages.strip_parent_quote(msg_text)
           mentions = msg.mentions
-          esc_follow_up = monitor.parse_esc(msg_text, mentions)
+          esc_follow_up = monitor.parse_esc(signal_text, mentions)
           if esc_follow_up is not None:
             if esc_follow_up:
               # `/esc <text>`: queue `<text>` as the next turn's input so
               # the requeue at the end of the esc handler picks it up.
-              follow_msg = dataclasses.replace(msg, text=esc_follow_up)
+              follow_msg = _command_follow_up(msg, esc_follow_up)
               _pending_msgs.append(follow_msg)
               await _ack_pending(follow_msg)
             signal_detected = "esc"
             return
-          if monitor.is_dissolve(msg_text, mentions) or monitor.is_exit(
-              msg_text, mentions):
+          dissolve = monitor.is_dissolve(signal_text, mentions)
+          if dissolve or monitor.is_exit(signal_text, mentions):
             # A stop mid-turn ends the daemon and every branch with it.
-            name = ("/dissolve" if monitor.is_dissolve(msg_text, mentions)
-                    else "/exit")
+            name = "/dissolve" if dissolve else "/exit"
             live = fork_mgr.branch_labels()
             if live:
               await _send_response(
@@ -5602,37 +5607,26 @@ async def main_loop(
               continue
             signal_detected = "dissolve" if name == "/dissolve" else "exit"
             return
-          # Inline-safe commands: execute during turn without waiting
-          stripped = messages.strip_mentions(msg_text, [msg], bot_open_id=bot_open_id)
-          if stripped:
-            handled, response = commands.try_dispatch(
-              messages.strip_parent_quote(stripped), ctx,
-              internal=msg.is_internal)
-            if handled and response and response.startswith("__queue__:"):
-              queued_text = response.split(":", 1)[1]
-              if queued_text:
-                queued_msg = dataclasses.replace(msg, text=queued_text)
-                _pending_msgs.append(queued_msg)
-                await _ack_pending(queued_msg)
-              continue
-            if handled and commands.is_inline_safe(response):
-              await _dispatch_inline(response, msg)
-              continue
-            elif handled:
-              # Needs SDK restart — re-queue for after turn
-              _pending_msgs.append(msg)
-              await _ack_pending(msg)
-              if autoesc:
-                signal_detected = "autoesc"
-                return
-              continue
-            if commands.native_prompt_command(
-                messages.strip_parent_quote(stripped), agent) is not None:
-              # Native slash commands (claude /compact) must run as their own
-              # prompt turn — never be steered into the in-flight turn.
-              _pending_msgs.append(msg)
-              await _ack_pending(msg)
-              continue
+          if handled and response and response.startswith("__queue__:"):
+            queued_text = response.split(":", 1)[1]
+            if queued_text:
+              queued_msg = _command_follow_up(msg, queued_text)
+              _pending_msgs.append(queued_msg)
+              await _ack_pending(queued_msg)
+            continue
+          if handled and commands.is_inline_safe(response):
+            await _dispatch_inline(response, msg)
+            continue
+          if handled or native_prompt is not None:
+            # Deferred host and native commands need their original text.
+            _pending_msgs.append(msg)
+            _pending_separate_ids.add(msg.message_id)
+            await _ack_pending(msg)
+            if handled and autoesc:
+              signal_detected = "autoesc"
+              return
+            continue
+          if command_text:
             shell_shortcut = shell_command.parse_shell_shortcut(
               messages.strip_parent_quote(
                 messages.strip_mentions_preserve_newlines(
@@ -5748,7 +5742,7 @@ async def main_loop(
           await _clear_ack()
           _drain_deferred_to_pending()
           await _clear_pending_ack()
-          _requeue_pending(_pending_msgs, channel, separate=_pending_meeting_ids)
+          _requeue_pending(_pending_msgs, channel, separate=_pending_separate_ids)
           continue
         except asyncio.CancelledError:
           # A turn can cancel ITSELF: SDKThread's retry loop raises a
@@ -5763,7 +5757,7 @@ async def main_loop(
           await _clear_ack()
           _drain_deferred_to_pending()
           await _clear_pending_ack()
-          _requeue_pending(_pending_msgs, channel, separate=_pending_meeting_ids)
+          _requeue_pending(_pending_msgs, channel, separate=_pending_separate_ids)
           continue
         except Exception as exc:
           try:
@@ -5778,13 +5772,13 @@ async def main_loop(
           await _clear_ack()
           _drain_deferred_to_pending()
           await _clear_pending_ack()
-          _requeue_pending(_pending_msgs, channel, separate=_pending_meeting_ids)
+          _requeue_pending(_pending_msgs, channel, separate=_pending_separate_ids)
           continue
 
       # Re-queue any messages consumed during the turn
       _drain_deferred_to_pending()
       await _clear_pending_ack()
-      _requeue_pending(_pending_msgs, channel, separate=_pending_meeting_ids)
+      _requeue_pending(_pending_msgs, channel, separate=_pending_separate_ids)
 
     except KeyboardInterrupt:
       _elapsed_clock.finish(elapsed_task)

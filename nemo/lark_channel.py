@@ -417,6 +417,7 @@ def _to_incoming(
     raw=dict(event.raw),
     is_internal=event.is_internal,
     display_text=event.text,
+    is_command_follow_up=event.is_command_follow_up,
   )
 
 
@@ -887,6 +888,7 @@ class LarkChannel(Channel):
       operator_id=message.operator_id,
       raw=dict(message.raw),
       is_internal=message.is_internal,
+      is_command_follow_up=message.is_command_follow_up,
     )
     self._events.push_back(event)
 
