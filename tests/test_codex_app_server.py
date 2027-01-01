@@ -18,6 +18,7 @@ from nemo import cards, codex_agent, codex_app_server
 from nemo.codex_agent import CodexCodingAgent
 from nemo.coding_agent import VoiceProgress
 from nemo.lark import livecodes
+from nemo.lark.meeting_voice import LarkVoiceBridge
 from nemo.lark_channel import LarkChannel
 from nemo.turn import (
   AnswerEvent, DoneEvent, ErrorEvent, ProgressEvent, VoiceMediaEndedEvent, VoiceTextReplyEvent, VoiceTranscriptEvent,
@@ -309,7 +310,7 @@ class _VoiceBridge:
   async def lock_input(self):
     self.input_locks += 1
 
-  async def wait_closed(self, on_wake):
+  async def wait_closed(self):
     assert self.sdp
 
   async def close(self):
@@ -418,7 +419,7 @@ class _OpenVoiceBridge(_VoiceBridge):
     if progress.activity == "listening":
       self.listening.set()
 
-  async def wait_closed(self, on_wake):
+  async def wait_closed(self):
     await self.hangup.wait()
 
 
@@ -430,8 +431,8 @@ class _OpenVoiceBridge(_VoiceBridge):
 def test_voice_reports_failed_media_end_before_delivering_the_pending_text_reply(tmp_path, app_server, case, failure):
   async def run():
     class FailedMediaBridge(_OpenVoiceBridge):
-      async def wait_closed(self, on_wake):
-        await super().wait_closed(on_wake)
+      async def wait_closed(self):
+        await super().wait_closed()
         if case == "voice_text_after_hangup":
           raise RuntimeError("media leg failed")
 
@@ -456,34 +457,71 @@ def test_voice_reports_failed_media_end_before_delivering_the_pending_text_reply
   asyncio.run(run())
 
 
-def test_new_wake_interrupts_the_current_codex_turn_without_hanging_up(tmp_path, app_server):
-  async def run():
-    class WakeBridge(_OpenVoiceBridge):
-      async def wait_closed(self, on_wake):
-        wake.set_result(on_wake)
-        await super().wait_closed(on_wake)
+async def _wake_during_active_voice_task(tmp_path, app_server, monkeypatch, *, interrupt_on_wake=False):
+  agent = app_server("voice_text_after_hangup")
+  await agent.start(str(tmp_path), "default", resume="fixture-thread")
+  bridge = LarkVoiceBridge("https://vc.feishu.cn/j/123456789", require_wake=True)
+  bridge._wake_detector = mock.Mock(packet_bytes=2, process=mock.Mock(return_value="wake"))
+  frames = asyncio.Queue()
+  listening = asyncio.Event()
+  wake_opened = asyncio.Event()
 
-    agent = app_server("voice_text")
-    await agent.start(str(tmp_path), "default", resume="fixture-thread")
-    wake = asyncio.get_running_loop().create_future()
-    bridge = WakeBridge()
-    call = asyncio.create_task(agent.run_voice(bridge, lambda _: None))
-    try:
-      on_wake = await asyncio.wait_for(wake, timeout=3)
-      receipt = await agent.submit_steer("run tests", "om_typed")
-      assert receipt is not None and receipt.disposition == "consumed"
-      await on_wake()
-      assert bridge.input_locks == 0
-      calls = _requests(tmp_path)
-      [interrupt] = [request["params"] for request in calls if request["method"] == "turn/interrupt"]
-      assert interrupt == {"threadId": "fixture-thread", "turnId": "fixture-turn"}
-      assert not call.done() and not bridge.closed
-      assert not any(request["method"] == "thread/realtime/stop" for request in calls)
-    finally:
-      bridge.hangup.set()
-      await asyncio.wait_for(call, timeout=3)
+  async def write(frame):
+    if frame.get("activity") == "listening":
+      listening.set()
+    elif frame.get("gate") == "wake":
+      frames.put_nowait({"wakeOpened": frame["generation"]})
 
-  asyncio.run(run())
+  async def read():
+    if bridge._last_opened_generation == 2 and not wake_opened.is_set():
+      wake_opened.set()
+    return await frames.get()
+
+  monkeypatch.setattr(bridge, "offer", mock.AsyncMock(return_value="v=offer"))
+  monkeypatch.setattr(bridge, "answer", mock.AsyncMock())
+  monkeypatch.setattr(bridge, "_write", write)
+  monkeypatch.setattr(bridge, "_read", read)
+  if interrupt_on_wake:
+    async def read_with_old_wake_interrupt():
+      if bridge._last_opened_generation == 2 and not wake_opened.is_set():
+        active = agent._active
+        assert active is not None and active.connection is not None and active.voice is not None
+        await active.connection.request("turn/interrupt", {
+          "threadId": active.thread_id, "turnId": active.voice.active_turn_id,
+        })
+      return await read()
+
+    monkeypatch.setattr(bridge, "_read", read_with_old_wake_interrupt)
+
+  events = []
+  call = asyncio.create_task(agent.run_voice(bridge, events.append))
+  try:
+    await asyncio.wait_for(listening.wait(), timeout=3)
+    receipt = await agent.submit_steer("run tests", "om_typed")
+    assert receipt is not None and receipt.disposition == "consumed"
+    frames.put_nowait({"wakeAudio": "AAA=", "awake": False, "generation": 2, "capturedAt": 144000})
+    await asyncio.wait_for(wake_opened.wait(), timeout=3)
+    requests = _requests(tmp_path)
+    assert not call.done()
+    assert not any(entry["method"] == "thread/realtime/stop" for entry in requests)
+  finally:
+    frames.put_nowait({"status": "closed"})
+    await asyncio.wait_for(call, timeout=3)
+  interrupts = [entry["params"] for entry in requests if entry["method"] == "turn/interrupt"]
+  return interrupts, [event for event in events if isinstance(event, VoiceTextReplyEvent)]
+
+
+def test_wake_during_a_codex_task_keeps_it_running(tmp_path, app_server, monkeypatch):
+  assert asyncio.run(_wake_during_active_voice_task(tmp_path, app_server, monkeypatch)) == (
+    [], [VoiceTextReplyEvent("om_typed", "finished after hangup")],
+  )
+
+
+def test_control_wake_linked_to_turn_interrupt_cancels_the_task(tmp_path, app_server, monkeypatch):
+  assert asyncio.run(_wake_during_active_voice_task(tmp_path, app_server, monkeypatch, interrupt_on_wake=True)) == (
+    [{"threadId": "fixture-thread", "turnId": "fixture-turn"}],
+    [VoiceTextReplyEvent("om_typed", "这条文字请求已中断。")],
+  )
 
 
 @pytest.mark.parametrize("hangup_first", [False, True])

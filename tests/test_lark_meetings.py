@@ -857,9 +857,10 @@ Path(args[args.index('-of') + 1] + '.txt').write_text('仅在本地转写')
     monkeypatch.setattr(bridge, "_read_process", received.get)
     monkeypatch.setattr(bridge, "_write", written.put)
     texts = []
+    interval_complete = asyncio.Event()
     reader = asyncio.create_task(bridge._read_output())
     try:
-      mute = asyncio.create_task(bridge.set_recording_only(True, texts.append))
+      mute = asyncio.create_task(bridge.set_recording_only(True, texts.append, on_complete=interval_complete.set))
       assert await written.get() == {"recordingId": 1, "recording": True}
       assert not mute.done()
       received.put_nowait({"recordingId": 1, "recording": True, "generation": 1})
@@ -867,6 +868,8 @@ Path(args[args.index('-of') + 1] + '.txt').write_text('仅在本地转写')
       received.put_nowait({
         "recordingAudio": base64.b64encode(b"\x01\x00" * 10).decode(), "captureId": 1, "final": True,
       })
+      await interval_complete.wait()
+      assert texts == ["仅在本地转写"]
       received.put_nowait({"recordingId": 0, "recording": False, "generation": 2})
       received.put_nowait({"status": "closed"})
       assert not await bridge.finish_recording()
@@ -1019,8 +1022,7 @@ def test_meeting_wake_policy_acknowledgements_use_the_existing_bridge(monkeypatc
       received.put_nowait({"status": "connected"})
       await bridge.answer("sdp")
       assert await written.get() == {"sdp": "sdp"}
-      on_wake = AsyncMock()
-      media = asyncio.create_task(bridge.wait_closed(on_wake))
+      media = asyncio.create_task(bridge.wait_closed())
       frame = {"wakeAudio": base64.b64encode(b"\x00\x00").decode(),
                "awake": False, "generation": 2, "capturedAt": 42}
       received.put_nowait(frame)
@@ -1035,7 +1037,7 @@ def test_meeting_wake_policy_acknowledgements_use_the_existing_bridge(monkeypatc
       received.put_nowait({**frame, "generation": 4})
       received.put_nowait({"status": "closed"})
       await media
-      on_wake.assert_awaited_once()
+      assert bridge._last_opened_generation == 3
       bridge._wake_detector.process.assert_called_once()
       assert written.empty()
     finally:
@@ -1063,9 +1065,8 @@ def test_meeting_voice_relocks_current_speech_after_an_abandoned_window(monkeypa
     monkeypatch.setattr(bridge, "_write", writes)
     await bridge.lock_input()
     writes.assert_not_awaited()
-    on_wake = AsyncMock()
-    await bridge.wait_closed(on_wake)
-    assert on_wake.await_count == 2
+    await bridge.wait_closed()
+    assert bridge._last_opened_generation == 2
     await bridge.lock_input()
     await bridge.lock_input()
     assert [call.args[0] for call in writes.await_args_list] == [
@@ -1104,20 +1105,19 @@ async def _wake_attempts_after_stale_audio(monkeypatch, *, mark_open_before_ack=
 
   monkeypatch.setattr(bridge, "_read", received.get)
   monkeypatch.setattr(bridge, "_write", write)
-  on_wake = AsyncMock()
-  await bridge.wait_closed(on_wake)
-  return [command["capturedAt"] for command in writes], on_wake.await_count
+  await bridge.wait_closed()
+  return [command["capturedAt"] for command in writes]
 
 
 def test_meeting_can_wake_again_after_a_detection_on_stale_audio(monkeypatch):
-  assert asyncio.run(_wake_attempts_after_stale_audio(monkeypatch)) == ([4800, 144000], 1)
+  assert asyncio.run(_wake_attempts_after_stale_audio(monkeypatch)) == [4800, 144000]
 
 
 def test_control_counting_unacknowledged_wake_as_open_blocks_a_retry(monkeypatch):
-  assert asyncio.run(_wake_attempts_after_stale_audio(monkeypatch, mark_open_before_ack=True)) == ([4800], 0)
+  assert asyncio.run(_wake_attempts_after_stale_audio(monkeypatch, mark_open_before_ack=True)) == [4800]
 
 
-def _exercise_chromium_wake(tmp_path, *, restore_legacy_controls=False):
+def _exercise_chromium_wake(tmp_path, *, control="", protocol="realtime"):
   node, cli = shutil.which("node"), shutil.which("playwright-cli")
   if node is None or cli is None:
     pytest.skip("The Playwright Chromium installation is needed for the worklet test")
@@ -1127,7 +1127,7 @@ def _exercise_chromium_wake(tmp_path, *, restore_legacy_controls=False):
     import { createRequire } from 'node:module';
     import { readFile } from 'node:fs/promises';
     import { pathToFileURL } from 'node:url';
-    const [bridge, worklet, legacyControls] = process.argv.slice(2);
+    const [bridge, worklet, control, protocol] = process.argv.slice(2);
     const { enableGuestMicrophone, installMeetingMedia } = await import(pathToFileURL(bridge));
     const { chromium } = createRequire(import.meta.url)('playwright');
     const browser = await chromium.launch({headless:true, channel:'chromium',
@@ -1150,14 +1150,20 @@ def _exercise_chromium_wake(tmp_path, *, restore_legacy_controls=False):
       await enableGuestMicrophone(page);
       assert.ok(await page.getByRole('button', {name: '静音（Control+Shift+A）', exact: true}).isVisible());
       const {
-        sdp, eyes, syntheticOutput, policyIds, sameTrack, outbound, playback, microphone, quickReplyAudible,
-      } = await page.evaluate(async legacy => {
+        sdp, eyes, syntheticOutput, policyIds, sameTrack, outbound, playback, microphone, quickReplyAudible, bargeIn,
+      } = await page.evaluate(async ({control, protocol}) => {
         let syntheticOutput = 0;
         let eyeHeight;
         const roundRect = CanvasRenderingContext2D.prototype.roundRect;
         CanvasRenderingContext2D.prototype.roundRect = function(x, y, width, height, radius) {
           eyeHeight = height;
           return roundRect.call(this, x, y, width, height, radius);
+        };
+        let caption;
+        const fillText = CanvasRenderingContext2D.prototype.fillText;
+        CanvasRenderingContext2D.prototype.fillText = function(text, x, y, ...args) {
+          if (y === 56) caption = text;
+          return fillText.call(this, text, x, y, ...args);
         };
         let outputGain;
         let microphoneGain;
@@ -1197,56 +1203,105 @@ def _exercise_chromium_wake(tmp_path, *, restore_legacy_controls=False):
         const outbound = [];
         Object.defineProperty(events, 'readyState', { value: 'open' });
         events.send = data => outbound.push(JSON.parse(data).type);
-        if (legacy) {
+        if (control === 'legacy-controls' || control === 'unmute-on-close') {
           const onmessage = port.onmessage;
           port.onmessage = message => {
-            if (Number.isInteger(message.data.policyId) && message.data.requireWake) {
+            if (control === 'legacy-controls' && Number.isInteger(message.data.policyId) && message.data.requireWake) {
               events.send(JSON.stringify({ type: 'input_audio_buffer.clear' }));
             }
             onmessage.call(port, message);
+            if (control === 'unmute-on-close' && message.data.gateOpen === false) outputGain.gain.value = 1;
           };
         }
         const originalTrack = peer.getSenders()[0].track;
         const event = (type, fields) => events.dispatchEvent(new MessageEvent('message', {
           data: JSON.stringify({ type, ...fields }),
         }));
+        const v3 = protocol === 'v3';
+        const speech = (id, start, start_ms) => v3
+          ? event(start ? 'turn.created' : 'turn.done', { turn: { id, role: 'user', start_ms } })
+          : event(start ? 'input_audio_buffer.speech_started' : 'input_audio_buffer.speech_stopped', { item_id: id });
+        const reply = (id, start, start_ms) => v3
+          ? event(start ? 'turn.created' : 'turn.done', { turn: { id, role: 'assistant', start_ms } })
+          : event(start ? 'output_audio_buffer.started' : 'output_audio_buffer.stopped', { response_id: id });
         const setPolicy = (id, required) => new Promise(resolve => {
           window.nemoWakePolicyApplied = async policyId => resolve(policyId);
           window.nemoMeetingAudio.setWakePolicy(id, required);
         });
         const policyIds = [await setPolicy(1, false)];
-        event('output_audio_buffer.started', { response_id: 'playing-during-policy-change' });
+        reply('playing-during-policy-change', true, 10);
         const playback = [outputGain.gain.value];
         policyIds.push(await setPolicy(2, true));
         playback.push(outputGain.gain.value);
-        const activation = new Promise(resolve => {
+        const activate = () => new Promise(resolve => {
           window.nemoWakeFrame = async (_pcm, awake, generation, capturedAt) => {
             if (!awake) window.nemoMeetingAudio.setWakeGate('wake', generation, capturedAt);
           };
-          window.nemoWakeOpened = async generation => resolve(generation);
+          window.nemoWakeOpened = async generation => {
+            window.nemoWakeFrame = async () => {};
+            resolve(generation);
+          };
         });
         const tone = workletNode.context.createOscillator();
         tone.connect(workletNode);
         tone.start();
         window.nemoMeetingAudio.setWakeGate('start');
-        const activatedGeneration = await activation;
+        await activate();
         eyes.push(eyeHeight);
         playback.push(outputGain.gain.value);
-        const locked = new Promise(resolve => {
+        const waitForLock = () => new Promise(resolve => {
           const onmessage = port.onmessage;
           port.onmessage = message => {
             onmessage.call(port, message);
-            if (message.data.gateOpen === false) resolve();
+            if (message.data.gateOpen === false) {
+              port.onmessage = onmessage;
+              resolve();
+            }
           };
         });
-        event('input_audio_buffer.speech_started', { item_id: 'short-request' });
-        event('input_audio_buffer.speech_stopped', { item_id: 'short-request' });
-        event('output_audio_buffer.started', { response_id: 'short-reply' });
+        const locked = waitForLock();
+        speech('short-request', true, 100);
+        if (v3) reply('short-reply', true, 250);
+        speech('short-request', false, 100);
+        if (!v3) reply('short-reply', true, 250);
         const quickReplyAudible = outputGain.gain.value === 1;
-        window.nemoWakeFrame = async () => {};
+        if (control === 'forget-playing-response') {
+          reply('short-reply', false, 250);
+        }
         await locked;
         eyes.push(eyeHeight);
         playback.push(outputGain.gain.value);
+
+        window.nemoMeetingAudio.setActivity('testing');
+        const activatedGeneration = await activate();
+        if (caption !== '正在跑测试') throw new Error('Wake cleared the running task activity.');
+        window.nemoMeetingAudio.setActivity('listening');
+        const bargeIn = [outputGain.gain.value];
+        const lockedAgain = waitForLock();
+        speech('replacement-request', true, 600);
+        if (!v3) event('response.created', { response: { id: 'late-old-response' } });
+        speech('replacement-request', false, 600);
+        await lockedAgain;
+        eyes.push(eyeHeight);
+        bargeIn.push(outputGain.gain.value);
+        reply('short-reply', true, 250);
+        bargeIn.push(outputGain.gain.value);
+        reply('late-old-response', true, 450);
+        bargeIn.push(outputGain.gain.value);
+        if (!v3) event('response.created', { response: { id: 'replacement-reply' } });
+        reply('replacement-reply', true, 750);
+        bargeIn.push(outputGain.gain.value);
+        reply('short-reply', false, 250);
+        eyes.push(eyeHeight);
+        reply('replacement-reply', false, 750);
+        if (v3) {
+          if (eyeHeight === 16) throw new Error('Eyes closed at the end of the transcript while audio could still be playing.');
+          await new Promise(resolve => setTimeout(resolve, 1350));
+        }
+        window.nemoMeetingAudio.setActivity('testing');
+        eyes.push(eyeHeight);
+        window.nemoMeetingAudio.setActivity('listening');
+        eyes.push(eyeHeight);
         tone.stop();
         let releaseFrame;
         const frameBlocked = new Promise(resolve => { releaseFrame = resolve; });
@@ -1286,19 +1341,18 @@ def _exercise_chromium_wake(tmp_path, *, restore_legacy_controls=False):
         await window.nemoMeetingAudio.setRecording(2, false);
         microphone.push(microphoneGain.gain.value);
         camera.getTracks().forEach(track => track.stop());
-        return { sdp, eyes, syntheticOutput, policyIds, outbound, playback, quickReplyAudible,
+        return { sdp, eyes, syntheticOutput, policyIds, outbound, playback, quickReplyAudible, bargeIn,
           microphone, sameTrack: originalTrack === peer.getSenders()[0].track };
-      }, legacyControls === 'true');
+      }, {control, protocol});
       assert.match(sdp, /m=audio/);
       assert.equal(syntheticOutput, 0);
       assert.equal(eyes[0], 16);
       assert.ok(eyes[1] > 60);
-      assert.equal(eyes[2], 16);
       assert.deepEqual(policyIds, [1, 2]);
       assert.ok(sameTrack);
       assert.deepEqual(microphone, [1, 0, 0, 0, 1]);
       assert.ok(quickReplyAudible);
-      console.log(JSON.stringify({outbound, playback}));
+      console.log(JSON.stringify({outbound, playback, bargeIn, sleepingEyes: eyes.map(height => height === 16)}));
     } finally {
       await browser.close();
       await new Promise(resolve => server.close(resolve));
@@ -1308,7 +1362,7 @@ def _exercise_chromium_wake(tmp_path, *, restore_legacy_controls=False):
   modules = Path(cli).resolve().parent / "node_modules"
   result = subprocess.run(
     [node, "--input-type=module", "-e", script, "wake-worklet-test",
-     str(bridge), str(bridge.with_name("meeting_wake.mjs")), str(restore_legacy_controls).lower()],
+     str(bridge), str(bridge.with_name("meeting_wake.mjs")), control, protocol],
     env={**os.environ, "NODE_PATH": os.pathsep.join(filter(None, (str(modules), os.environ.get("NODE_PATH"))))},
     cwd=tmp_path, capture_output=True, text=True, timeout=15,
   )
@@ -1318,13 +1372,25 @@ def _exercise_chromium_wake(tmp_path, *, restore_legacy_controls=False):
   return json.loads(result.stdout)
 
 
-def test_chromium_shows_wake_with_the_eyes_and_preserves_reply_playback(tmp_path):
-  assert _exercise_chromium_wake(tmp_path) == {"outbound": [], "playback": [1, 1, 0, 1]}
+@pytest.mark.parametrize("protocol", ["realtime", "v3"])
+def test_chromium_shows_wake_with_the_eyes_and_preserves_reply_playback(tmp_path, protocol):
+  assert _exercise_chromium_wake(tmp_path, protocol=protocol) == {
+    "outbound": [], "playback": [1, 1, 0, 1], "bargeIn": [0, 0, 0, 0, 1],
+    "sleepingEyes": [True, False, False, False, False, False, True],
+  }
 
 
 def test_control_chromium_legacy_mention_switch_sends_a_control_rejected_by_codex_v3(tmp_path):
-  result = _exercise_chromium_wake(tmp_path, restore_legacy_controls=True)
+  result = _exercise_chromium_wake(tmp_path, control="legacy-controls")
   assert result["outbound"] == ["input_audio_buffer.clear"]
+
+
+def test_control_chromium_unmuting_when_input_closes_lets_interrupted_audio_play(tmp_path):
+  assert _exercise_chromium_wake(tmp_path, control="unmute-on-close")["bargeIn"] == [0, 1, 0, 0, 1]
+
+
+def test_control_chromium_eyes_sleep_during_a_reply_without_its_playback_lifetime(tmp_path):
+  assert _exercise_chromium_wake(tmp_path, control="forget-playing-response")["sleepingEyes"][2] is True
 
 
 def _exercise_status_camera(*, use_canvas, detail="验证挂断后还能收到答复", activity="testing", require_wake=False):

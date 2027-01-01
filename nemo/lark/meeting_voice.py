@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 import json
 import logging
@@ -42,7 +42,7 @@ class LarkVoiceBridge:
     self._recording_id = 0
     self._recording_reply: asyncio.Future[dict[str, object]] | None = None
     self._recording_preparing = False
-    self._recording_callbacks: dict[int, Callable[[str], None]] = {}
+    self._recording_callbacks: dict[int, tuple[Callable[[str], None], Callable[[], None] | None]] = {}
     self._transcript: LocalMeetingTranscript | None = None
     self._capture_ended = asyncio.Event()
     self._process: asyncio.subprocess.Process | None = None
@@ -133,7 +133,8 @@ class LarkVoiceBridge:
       log.debug("Could not update the Lark meeting status video: %s", exc)
 
   async def set_recording_only(
-    self, enabled: bool, on_text: Callable[[str], None] | None = None,
+    self, enabled: bool, on_text: Callable[[str], None] | None = None, *,
+    on_complete: Callable[[], None] | None = None,
   ) -> None:
     if enabled == self._recording:
       return
@@ -144,8 +145,14 @@ class LarkVoiceBridge:
       if self._transcript is None:
         from .meeting_transcription import LocalMeetingTranscript
 
-        self._transcript = LocalMeetingTranscript()
-      self._recording_callbacks[self._recording_id] = on_text
+        try:
+          self._transcript = LocalMeetingTranscript()
+        except (OSError, RuntimeError, ValueError):
+          # No PCM was accepted for this interval, and the call stays open.
+          if on_complete is not None:
+            on_complete()
+          raise
+      self._recording_callbacks[self._recording_id] = (on_text, on_complete)
     else:
       # A lost barrier response leaves the browser recording and isolated.
       try:
@@ -204,7 +211,7 @@ class LarkVoiceBridge:
     except (OSError, RuntimeError, TimeoutError) as exc:
       log.debug("Could not lock the Lark meeting voice input: %s", exc)
 
-  async def wait_closed(self, on_wake: Callable[[], Awaitable[None]]) -> None:
+  async def wait_closed(self) -> None:
     pending_activation: int | None = None
     while True:
       frame = await self._read()
@@ -217,7 +224,6 @@ class LarkVoiceBridge:
           self._last_opened_generation = opened
           pending_activation = None
           log.debug("Lark meeting wake gate opened (generation=%d)", opened)
-          await on_wake()
         continue
       encoded, awake, generation = frame.get("wakeAudio"), frame.get("awake"), frame.get("generation")
       captured_at = frame.get("capturedAt")
@@ -256,11 +262,12 @@ class LarkVoiceBridge:
         if isinstance(recorded := frame.get("recordingAudio"), str):
           capture_id = frame.get("captureId")
           if type(capture_id) is int and self._transcript is not None:
-            on_text = self._recording_callbacks.get(capture_id)
-            if on_text is not None:
+            callbacks = self._recording_callbacks.get(capture_id)
+            if callbacks is not None:
+              on_text, on_complete = callbacks
               self._transcript.add(base64.b64decode(recorded, validate=True), on_text)
               if frame.get("final") is True:
-                self._transcript.flush()
+                self._transcript.finish_interval(on_complete)
                 self._recording_callbacks.pop(capture_id, None)
           continue
         if type(frame.get("recordingId")) is int:
@@ -379,12 +386,13 @@ class _TurnJoinTool:
       self._require_wake = require_wake
 
   async def set_recording_only(
-    self, enabled: bool, on_text: Callable[[str], None] | None = None,
+    self, enabled: bool, on_text: Callable[[str], None] | None = None, *,
+    on_complete: Callable[[], None] | None = None,
   ) -> None:
     async with self._bridge_lock:
       if self.bridge is None:
         raise RuntimeError("The meeting audio connection ended.")
-      await self.bridge.set_recording_only(enabled, on_text)
+      await self.bridge.set_recording_only(enabled, on_text, on_complete=on_complete)
 
   async def finish_recording(self) -> bool:
     return await self.bridge.finish_recording() if self.bridge is not None else False

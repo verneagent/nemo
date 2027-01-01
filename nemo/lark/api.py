@@ -272,7 +272,9 @@ def get_message(token: str, message_id: str, *,
 def delete_message(token: str, message_id: str) -> None:
   """Delete a message."""
   url = f"{BASE_URL}/im/v1/messages/{message_id}"
-  _request(url, token, method="DELETE")
+  data = _request(url, token, method="DELETE")
+  if data.get("code") not in (0, 230011):
+    raise MessageSendError("delete message", data)
 
 
 def create_pin(token: str, message_id: str) -> None:

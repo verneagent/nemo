@@ -13,7 +13,7 @@ import pytest
 
 from nemo.agent_factory import MediaVision
 from nemo import cards
-from nemo.channel import CardRef, IncomingMessage
+from nemo.channel import CardRef, IncomingMessage, MeetingTranscriptDelivery
 from nemo.lark import api as lark_api
 from nemo.lark import card_doc
 from nemo.lark.events import LarkEvent, LarkEventStream
@@ -1498,93 +1498,60 @@ def test_oversized_voice_text_reply_is_split_under_its_source_message():
   ]
 
 
-def _send_short_meeting_transcript():
+def _send_final_meeting_transcript(length):
   ch = _entity_channel(chat_mode="topic")
   ch._reply_anchor = "om_later_topic"
   source = IncomingMessage(chat_id=ch.chat_id, message_id="om_meeting_invite")
-  segments = [VoiceTranscriptEvent("user", "**你好**"),
+  utterance = "**你好**<at id=all></at>" + "甲" * length
+  segments = [VoiceTranscriptEvent("user", utterance),
               VoiceTranscriptEvent("assistant", "听见了")]
-  with mock.patch.object(ch, "_send_entity_card", return_value=(None, "om_record", "", {})) as send, \
-       mock.patch.object(ch, "send_text_in_thread") as reply:
-    assert asyncio.run(ch.send_meeting_transcript(
+  delivery = MeetingTranscriptDelivery()
+  entity = mock.Mock(card_id="card_record")
+  with mock.patch("nemo.lark_channel.lark_auth.get_token", return_value=TOKEN), \
+       mock.patch("nemo.lark_channel.CardEntity.create", return_value=entity) as create, \
+       mock.patch.object(lark_api, "cardkit_send_entity_in_thread", return_value=("om_record", "omt_record")) as send, \
+       mock.patch.object(lark_api, "reply_message") as reply:
+    asyncio.run(ch.update_meeting_transcript(
       source, "https://vc.larksuite.com/j/870636296", 1767153600, segments,
-      incomplete=True,
-    )) == "om_record"
+      [], delivery=delivery, final=True, incomplete=True,
+    ))
 
-  assert send.await_args.kwargs == {"anchor": source.message_id, "chat_id": ch.chat_id}
-  reply.assert_not_awaited()
-  return send.await_args.args[0]
+  send.assert_called_once_with(TOKEN, source.message_id, "card_record")
+  reply.assert_not_called()
+  assert delivery.new_messages == ["om_record"]
+  return create.call_args.args[1], utterance
 
 
-def test_short_meeting_transcript_is_visible_as_literal_text_in_its_original_topic():
-  card = _send_short_meeting_transcript()
+@pytest.mark.parametrize("length", [10, 3000])
+def test_meeting_transcript_renders_unfolded_in_one_cardkit_reply(length):
+  card, utterance = _send_final_meeting_transcript(length)
   assert card["header"]["title"]["content"] == "语音对话记录"
-  details, status, transcript = card["body"]["elements"]
+  details, status, user, body, nemo, answer = card["body"]["elements"]
   assert "870636296" in details["text"]["content"]
   assert "中断" in status["content"]
-  assert transcript == {
-    "tag": "div",
-    "text": {"tag": "plain_text", "content": "会议方　**你好**\n\nNemo　听见了"},
-  }
+  assert user["content"] == "<font color='grey'>**会议方**</font>"
+  assert nemo["content"] == "<font color='blue'>**Nemo**</font>"
+  assert body == {"tag": "div", "text": {"tag": "plain_text", "content": utterance}}
+  assert answer == {"tag": "div", "text": {"tag": "plain_text", "content": "听见了"}}
 
 
 def test_control_folded_meeting_transcript_hides_the_reply_text(monkeypatch):
   def build_folded_card(*args, **kwargs):
     card = cards.build_meeting_transcript_card(*args, **kwargs)
     elements = card["body"]["elements"]
-    elements[-1] = {
+    elements[2:] = [{
       "tag": "collapsible_panel",
       "expanded": False,
       "header": {"title": {"tag": "plain_text", "content": "展开转写"}},
-      "elements": [elements[-1]],
-    }
+      "elements": elements[2:],
+    }]
     return card
 
   monkeypatch.setattr("nemo.lark_channel.build_meeting_transcript_card", build_folded_card)
-  *_, transcript = _send_short_meeting_transcript()["body"]["elements"]
-  assert "text" not in transcript
-  assert transcript["expanded"] is False
-  assert transcript["elements"][0]["text"]["content"] == "会议方　**你好**\n\nNemo　听见了"
-
-
-def test_long_meeting_transcript_sends_ordered_replies_under_one_group_card():
-  ch = _entity_channel()
-  source = IncomingMessage(chat_id=ch.chat_id, message_id="om_meeting_invite")
-  segments = [VoiceTranscriptEvent("user", "甲" * 3000),
-              VoiceTranscriptEvent("assistant", "乙" * 3000)]
-  entity = mock.Mock(card_id="card_transcript")
-  with mock.patch("nemo.lark_channel.lark_auth.get_token", return_value=TOKEN), \
-       mock.patch("nemo.lark_channel.CardEntity.create", return_value=entity) as create, \
-       mock.patch.object(lark_api, "cardkit_send_entity", return_value="om_record") as send, \
-       mock.patch.object(lark_api, "reply_message", return_value="om_chunk") as reply:
-    assert asyncio.run(ch.send_meeting_transcript(
-      source, "https://vc.larksuite.com/j/870636296", 1767153600, segments,
-      incomplete=False,
-    )) == "om_record"
-
-  send.assert_called_once_with(TOKEN, ch.chat_id, "card_transcript")
-  card = create.call_args.args[1]
-  assert len(json.dumps(card)) < 1800
-  assert "完整记录共 2 条" in card["body"]["elements"][-1]["content"]
-  assert reply.call_args_list == [
-    mock.call(TOKEN, "om_record", "会议方　" + "甲" * 3000, True),
-    mock.call(TOKEN, "om_record", "Nemo　" + "乙" * 3000, True),
-  ]
-
-
-def test_meeting_transcript_falls_back_to_text_in_the_original_topic():
-  ch = _entity_channel(chat_mode="topic")
-  ch._reply_anchor = "om_later_topic"
-  source = IncomingMessage(chat_id=ch.chat_id, message_id="om_meeting_invite")
-  with mock.patch.object(ch, "_send_entity_card", side_effect=RuntimeError("unavailable")), \
-       mock.patch.object(ch, "send_text_in_thread", return_value="om_fallback") as reply:
-    assert asyncio.run(ch.send_meeting_transcript(
-      source, "https://vc.larksuite.com/j/870636296", 1767153600,
-      [VoiceTranscriptEvent("user", "试一下")], incomplete=False,
-    )) == "om_fallback"
-  reply.assert_awaited_once()
-  anchor, text = reply.await_args.args
-  assert anchor == source.message_id and text.endswith("会议方　试一下")
+  card, utterance = _send_final_meeting_transcript(10)
+  *_, panel = card["body"]["elements"]
+  assert "text" not in panel and panel["expanded"] is False
+  assert panel["elements"][1]["text"]["content"] == utterance
 
 
 def _work_card(
@@ -3290,30 +3257,35 @@ def test_live_meeting_transcript_updates_the_same_card_with_literal_text():
   source = IncomingMessage(chat_id=ch.chat_id, message_id="om_invite")
   ref = CardRef("om_live", "card_live", source.message_id)
   url = "https://vc.larksuite.com/j/870636296"
+  delivery = MeetingTranscriptDelivery()
 
   async def run():
     with mock.patch.object(ch, "send_turn_card_in_thread", return_value=(ref, "thread")) as send, \
          mock.patch.object(ch, "update_turn_card", return_value=ref) as update:
-      assert await ch.update_meeting_transcript(
+      await ch.update_meeting_transcript(
         source, url, 1767153600, [], [VoiceTranscriptEvent("user", "**半句", False)],
-        ref=None, final=False, incomplete=False,
-      ) == ref
-      assert await ch.update_meeting_transcript(
+        delivery=delivery, final=False, incomplete=False,
+      )
+      assert delivery.active_card == ref
+      await ch.update_meeting_transcript(
         source, url, 1767153600, [VoiceTranscriptEvent("user", "**整句**")],
         [VoiceTranscriptEvent("assistant", "还没定稿", False)],
-        ref=ref, final=True, incomplete=False,
-      ) == ref
+        delivery=delivery, final=True, incomplete=False,
+      )
+      assert delivery.active_card is None
+      assert delivery.new_messages == [ref.message_id]
       send.assert_awaited_once()
       update.assert_awaited_once()
       assert send.call_args.args[0] == source.message_id
       live_body = send.call_args.args[1]["body"]["elements"]
-      assert live_body[1]["text"] == {"tag": "plain_text", "content": "会议方　**半句"}
-      assert update.call_args.args[0] == ref
+      assert "转写中" in live_body[1]["content"]
+      assert live_body[2]["text"] == {"tag": "plain_text", "content": "**半句"}
+      assert update.call_args.args[0] == ref and update.call_args.kwargs == {"force": True}
       final_elements = update.call_args.args[1]["body"]["elements"]
       assert "未定稿" in final_elements[1]["content"]
       assert "还没定稿" not in json.dumps(final_elements, ensure_ascii=False)
-      assert final_elements[2] == {
-        "tag": "div", "text": {"tag": "plain_text", "content": "会议方　**整句**"},
+      assert final_elements[3] == {
+        "tag": "div", "text": {"tag": "plain_text", "content": "**整句**"},
       }
 
   asyncio.run(run())
@@ -3389,96 +3361,155 @@ def test_control_without_shielded_transaction_repeats_an_already_applied_cardkit
   assert _cancel_cardkit_mid_write(monkeypatch, shield_transaction=False) == 2
 
 
-def _finish_long_live_transcript(monkeypatch, *, retry):
-  ch = _entity_channel(chat_mode="group")
-  source = IncomingMessage(chat_id=ch.chat_id, message_id="om_invite")
-  ref = CardRef("om_live", "card_live", source.message_id)
-  chunks = [VoiceTranscriptEvent("user", "甲" * 3000), VoiceTranscriptEvent("assistant", "乙" * 3000)]
+def _start_empty_meeting_transcript():
+  channel = _entity_channel()
+  source = IncomingMessage(chat_id=channel.chat_id, message_id="om_invite")
+  with mock.patch.object(channel, "send_turn_card_in_thread", return_value=(
+      CardRef("om_empty", "card_empty", source.message_id), "omt_invite")) as send:
+    asyncio.run(channel.update_meeting_transcript(
+      source, "https://vc.larksuite.com/j/870636296", 1767153600,
+      [], [VoiceTranscriptEvent("user", "", False, "pending")],
+      delivery=MeetingTranscriptDelivery(), final=False, incomplete=False,
+    ))
+  return send
+
+
+def test_meeting_transcript_waits_for_text_before_posting():
+  _start_empty_meeting_transcript().assert_not_awaited()
+
+
+def test_control_rendering_an_empty_page_posts_a_placeholder(monkeypatch):
+  monkeypatch.setattr("nemo.lark_channel._transcript_pages", lambda _details, _fragments: [[]])
+  _start_empty_meeting_transcript().assert_awaited_once()
+
+
+def test_meeting_transcript_discards_a_draft_only_card_when_the_call_ends():
+  channel = _entity_channel()
+  source = IncomingMessage(chat_id=channel.chat_id, message_id="om_invite")
+  ref = CardRef("om_draft", "card_draft", source.message_id)
+  delivery = MeetingTranscriptDelivery(active_card=ref)
+  with mock.patch("nemo.lark_channel.lark_auth.get_token", return_value=TOKEN), \
+       mock.patch.object(lark_api, "delete_message") as delete, \
+       mock.patch.object(channel, "update_turn_card") as update:
+    asyncio.run(channel.update_meeting_transcript(
+      source, "https://vc.larksuite.com/j/870636296", 1767153600,
+      [], [VoiceTranscriptEvent("user", "半句", False)], delivery=delivery, final=True, incomplete=False,
+    ))
+  delete.assert_called_once_with(TOKEN, ref.message_id)
+  update.assert_not_awaited()
+  assert delivery.active_card is None and not delivery.new_messages
+
+
+def test_meeting_transcript_rolls_over_directly_at_the_invitation_and_seals_in_place(monkeypatch):
+  channel = _entity_channel()
+  source = IncomingMessage(chat_id=channel.chat_id, message_id="om_invite")
+  first, second, third = [CardRef(f"om_{i}", f"card_{i}", source.message_id) for i in range(3)]
+  delivery = MeetingTranscriptDelivery()
+  # A single oversized utterance must be split without losing any characters.
+  utterance = "🎧" * 10490 + "最后一句"
+  segments = [VoiceTranscriptEvent("user", utterance)]
   monkeypatch.setattr("nemo.lark_channel._TRANSCRIPT_REPLY_INTERVAL", 0)
+
+  async def render():
+    with mock.patch.object(channel, "send_turn_card_in_thread", side_effect=[
+        (first, "omt_invite"), (second, "omt_invite"), (third, "omt_invite"),
+    ]) as send, mock.patch.object(channel, "update_turn_card", return_value=third) as update, \
+         mock.patch.object(channel, "_send_transcript_part") as send_text:
+      for final in (False, True):
+        await channel.update_meeting_transcript(
+          source, "https://vc.larksuite.com/j/870636296", 1767153600, segments,
+          [VoiceTranscriptEvent("assistant", "未定稿", False)],
+          delivery=delivery, final=final, incomplete=False,
+        )
+      return send, update, send_text
+
+  send, update, send_text = asyncio.run(render())
+  assert [call.args[0] for call in send.await_args_list] == [source.message_id] * 3
+  first_card, second_card, live_card = [call.args[1] for call in send.await_args_list]
+  assert live_card["header"]["title"]["content"] == "通话转写 · 进行中"
+  assert "未定稿" in live_card["body"]["elements"][-1]["text"]["content"]
+  update.assert_awaited_once()
+  assert update.await_args.args[0] == third and update.await_args.kwargs == {"force": True}
+  final_card = update.await_args.args[1]
+  assert all(not cards.is_card_oversized(card) for card in (first_card, second_card, live_card, final_card))
+  assert "".join(card["body"]["elements"][-1]["text"]["content"]
+                 for card in (first_card, second_card, final_card)) == utterance
+  assert delivery.new_messages == [first.message_id, second.message_id, third.message_id]
+  send_text.assert_not_awaited()
+
+
+def test_meeting_transcript_resumes_after_rollover_send_failure(monkeypatch):
+  channel = _entity_channel()
+  source = IncomingMessage(chat_id=channel.chat_id, message_id="om_invite")
+  first = CardRef("om_first", "card_first", source.message_id)
+  second = CardRef("om_second", "card_second", source.message_id)
+  delivery = MeetingTranscriptDelivery(active_card=first)
+  segments = [VoiceTranscriptEvent("user", "🎧" * 3500), VoiceTranscriptEvent("assistant", "🔊" * 3500)]
+  monkeypatch.setattr("nemo.lark_channel._TRANSCRIPT_REPLY_INTERVAL", 0)
+
+  async def render():
+    with mock.patch.object(channel, "update_turn_card", return_value=first) as update, \
+         mock.patch.object(channel, "send_turn_card_in_thread",
+                           side_effect=[RuntimeError("rejected"), (second, "omt_invite")]) as send:
+      async def refresh():
+        await channel.update_meeting_transcript(
+          source, "https://vc.larksuite.com/j/870636296", 1767153600,
+          segments, [], delivery=delivery, final=False, incomplete=False,
+        )
+      with pytest.raises(RuntimeError, match="rejected"):
+        await refresh()
+      assert delivery.active_card is None and delivery.sealed_fragments == 1
+      await refresh()
+      return update, send
+
+  update, send = asyncio.run(render())
+  update.assert_awaited_once()
+  assert update.await_args.args[0] == first and update.await_args.kwargs == {"force": True}
+  assert send.await_args_list[0] == send.await_args_list[1]
+  assert delivery.active_card == second and delivery.new_messages == [second.message_id]
+
+
+def test_meeting_transcript_reserves_components_for_live_drafts(monkeypatch):
+  channel = _entity_channel()
+  source = IncomingMessage(chat_id=channel.chat_id, message_id="om_invite")
+  segments = [VoiceTranscriptEvent("user", str(i)) for i in range(97)]
+  drafts = [VoiceTranscriptEvent("assistant", "还在说", False)]
+  monkeypatch.setattr("nemo.lark_channel._TRANSCRIPT_REPLY_INTERVAL", 0)
+  with mock.patch.object(channel, "send_turn_card_in_thread", side_effect=[
+      (CardRef("om_1", "card_1", source.message_id), "omt_invite"),
+      (CardRef("om_2", "card_2", source.message_id), "omt_invite"),
+  ]) as send:
+    asyncio.run(channel.update_meeting_transcript(
+      source, "https://vc.larksuite.com/j/870636296", 1767153600,
+      segments, drafts, delivery=MeetingTranscriptDelivery(), final=False, incomplete=False,
+    ))
+  first, second = [call.args[1] for call in send.await_args_list]
+  assert all(not cards.is_card_oversized(card) for card in (first, second))
+  assert first["body"]["elements"][-1]["text"]["content"] == "95"
+  assert second["body"]["elements"][-1]["text"]["content"] == "还在说"
+
+
+def test_final_transcript_fallback_sends_only_the_unsealed_text_to_the_invitation(monkeypatch):
+  channel = _entity_channel()
+  source = IncomingMessage(chat_id=channel.chat_id, message_id="om_invite")
+  ref = CardRef("om_live", "card_live", source.message_id)
+  delivery = MeetingTranscriptDelivery(active_card=ref, sealed_fragments=1)
+  segments = [VoiceTranscriptEvent("user", "已经定稿的卡"), VoiceTranscriptEvent("assistant", "待写入的正文")]
   monkeypatch.setattr("nemo.lark_channel.lark_auth.get_token", lambda *_: TOKEN)
-  reply = mock.Mock(side_effect=["om_first", TimeoutError("second reply timed out"), "om_second"])
-  monkeypatch.setattr(lark_api, "reply_message", reply)
-  render = mock.AsyncMock(return_value=ref)
-  monkeypatch.setattr(ch, "update_turn_card", render)
-  if not retry:
-    async def send_once(_chat, anchor, text, **_kwargs):
-      return reply(TOKEN, anchor, text, True, "one-attempt")
-    monkeypatch.setattr(ch, "_send_transcript_part", send_once)
-  result = asyncio.run(ch.update_meeting_transcript(
-    source, "https://vc.larksuite.com/j/870636296", 1767153600, chunks, [],
-    ref=ref, final=True, incomplete=False))
-  assert result == ref
-  note = render.await_args.args[1]["body"]["elements"][-1]["content"]
-  return reply.call_args_list, note
-
-
-def test_long_live_transcript_retries_only_the_failed_part_with_the_same_uuid(monkeypatch):
-  calls, note = _finish_long_live_transcript(monkeypatch, retry=True)
-  first, failed, retried = calls
-  assert first.args[1] == failed.args[1] == "om_live"
-  assert first.args[2].startswith("会议方") and failed.args[2].startswith("Nemo")
-  assert first.args[4] != failed.args[4]
+  monkeypatch.setattr("nemo.lark_channel._TRANSCRIPT_REPLY_INTERVAL", 0)
+  with mock.patch.object(channel, "update_turn_card", side_effect=RuntimeError("unavailable")), \
+       mock.patch.object(channel, "_retire_stale_card") as retire, \
+       mock.patch.object(lark_api, "reply_message", side_effect=[TimeoutError("response lost"), "om_text"]) as send:
+    asyncio.run(channel.update_meeting_transcript(
+      source, "https://vc.larksuite.com/j/870636296", 1767153600,
+      segments, [VoiceTranscriptEvent("assistant", "", False, "pending")],
+      delivery=delivery, final=True, incomplete=True,
+    ))
+  failed, retried = send.call_args_list
   assert failed == retried
-  assert "完整记录共 2 条" in note
-
-
-def test_control_without_retry_only_the_first_transcript_part_is_confirmed(monkeypatch):
-  calls, note = _finish_long_live_transcript(monkeypatch, retry=False)
-  assert len(calls) == 2
-  assert "只确认送达 1/2 条" in note
-
-
-def test_recalled_live_transcript_card_recovers_only_remaining_parts_at_the_invitation(monkeypatch):
-  ch = _entity_channel(chat_mode="group")
-  source = IncomingMessage(chat_id=ch.chat_id, message_id="om_invite")
-  ref = CardRef("om_live", "card_live", source.message_id)
-  chunks = [VoiceTranscriptEvent("user", "甲" * 3000), VoiceTranscriptEvent("assistant", "乙" * 3000),
-            VoiceTranscriptEvent("user", "丙" * 3000)]
-  monkeypatch.setattr("nemo.lark_channel._TRANSCRIPT_REPLY_INTERVAL", 0)
-  monkeypatch.setattr("nemo.lark_channel.lark_auth.get_token", lambda *_: TOKEN)
-  reply = mock.Mock(side_effect=["om_first", lark_api.MessageSendError("reply message", {"code": 230011}),
-                                 "om_second", "om_third"])
-  monkeypatch.setattr(lark_api, "reply_message", reply)
-  render = mock.AsyncMock(return_value=ref)
-  monkeypatch.setattr(ch, "update_turn_card", render)
-  assert asyncio.run(ch.update_meeting_transcript(
-    source, "https://vc.larksuite.com/j/870636296", 1767153600, chunks, [],
-    ref=ref, final=True, incomplete=False)) == ref
-  first, failed, recovered, last = reply.call_args_list
-  assert [call.args[1] for call in reply.call_args_list] == ["om_live", "om_live", "om_invite", "om_invite"]
-  assert failed.args[2:] == recovered.args[2:]
-  assert first.args[2] != recovered.args[2] != last.args[2]
-  assert "完整记录共 3 条" in render.await_args.args[1]["body"]["elements"][-1]["content"]
-
-
-def test_live_transcript_card_failure_falls_back_to_the_invitation_thread():
-  ch = _entity_channel(chat_mode="group")
-  source = IncomingMessage(chat_id=ch.chat_id, message_id="om_invite")
-  ref = CardRef("om_live", "card_live", source.message_id)
-  with mock.patch.object(ch, "update_turn_card", side_effect=RuntimeError("unavailable")), \
-       mock.patch.object(ch, "_send_transcript_part", return_value="om_fallback") as send, \
-       mock.patch.object(ch, "_retire_stale_card") as retire:
-    result = asyncio.run(ch.update_meeting_transcript(
-      source, "https://vc.larksuite.com/j/870636296", 1767153600,
-      [VoiceTranscriptEvent("user", "完成的转写")], [], ref=ref, final=True, incomplete=True))
-  assert result == CardRef("om_fallback", anchor=source.message_id)
-  assert send.await_args.args[1] == source.message_id
-  assert "语音连接中断" in send.await_args.args[2]
+  assert failed.args[1] == source.message_id
+  assert "待写入的正文" in failed.args[2] and "已经定稿的卡" not in failed.args[2]
+  assert "未定稿" in failed.args[2] and "中断" in failed.args[2]
+  retire.assert_awaited_once()
   assert retire.await_args.args[0] == ref.message_id
-
-
-def test_long_transcript_status_fallback_marks_pending_speech_even_without_a_delta(monkeypatch):
-  ch = _entity_channel(chat_mode="group")
-  source = IncomingMessage(chat_id=ch.chat_id, message_id="om_invite")
-  ref = CardRef("om_live", "card_live", source.message_id)
-  monkeypatch.setattr("nemo.lark_channel._TRANSCRIPT_REPLY_INTERVAL", 0)
-  with mock.patch.object(ch, "update_turn_card", side_effect=[ref, RuntimeError("cannot write final card")]), \
-       mock.patch.object(ch, "_send_transcript_part", return_value="om_part") as send:
-    assert asyncio.run(ch.update_meeting_transcript(
-      source, "https://vc.larksuite.com/j/870636296", 1767153600,
-      [VoiceTranscriptEvent("user", "甲" * 3000)], [VoiceTranscriptEvent("assistant", "", False, "pending")],
-      ref=ref, final=True, incomplete=True)) == ref
-  assert send.await_count == 2
-  assert send.await_args.args[1] == source.message_id
-  assert "未定稿" in send.await_args.args[2]
-  assert "中断" in send.await_args.args[2]
+  assert delivery.new_messages == ["om_text"] and delivery.sealed_fragments == 2

@@ -33,6 +33,8 @@ export function installMeetingMedia({ wakeModule = '', requireWake = false } = {
   let latestResponseId;
   let latestAudioResponseId;
   let audibleResponseId;
+  let finishReplyTimer;
+  let latestUserStart;
   const mutedResponses = new Set();
   let recording = false;
   let recordingChange;
@@ -297,7 +299,9 @@ export function installMeetingMedia({ wakeModule = '', requireWake = false } = {
   }
 
   function requestWakeLock(generation) {
-    if (wakeGeneration !== undefined && generation === wakeGeneration) awaitingWakeReply = true;
+    if (wakeGeneration !== undefined && generation === wakeGeneration && audibleResponseId === undefined) {
+      awaitingWakeReply = true;
+    }
     wakeInput?.port.postMessage({ command: 'lock', generation });
   }
 
@@ -305,6 +309,53 @@ export function installMeetingMedia({ wakeModule = '', requireWake = false } = {
     if (typeof id !== 'string') return;
     mutedResponses.add(id);
     if (mutedResponses.size > 16) mutedResponses.delete(mutedResponses.values().next().value);
+  }
+
+  function startRemoteSpeech(id) {
+    if (typeof id !== 'string' || wakeGeneration === undefined) return false;
+    nativeSpeechBoundaries = true;
+    if (voiceItems.size >= 8) voiceItems.delete(voiceItems.keys().next().value);
+    voiceItems.set(id, wakeGeneration);
+    awaitingWakeReply = false;
+    wakeOutput.gain.value = 0;
+    return true;
+  }
+
+  function endRemoteSpeech(id) {
+    if (!voiceItems.has(id)) return;
+    const generation = voiceItems.get(id);
+    voiceItems.delete(id);
+    if (audibleResponseId === undefined) awaitingWakeReply = true;
+    requestWakeLock(generation);
+  }
+
+  function startReply(id, matchesNewInput) {
+    if (typeof id !== 'string') return;
+    latestAudioResponseId = id;
+    if (!wakeRequired || recording || recordingChange) return;
+    if (mutedResponses.has(id)) {
+      wakeOutput.gain.value = 0;
+    } else if (matchesNewInput || wakeOutput.gain.value !== 0) {
+      clearTimeout(finishReplyTimer);
+      awaitingWakeReply = false;
+      audibleResponseId = id;
+      wakeOutput.gain.value = 1;
+    } else {
+      discardResponse(id);
+    }
+    camera?.draw();
+  }
+
+  function endReply(id, drainDelay = 0) {
+    if (typeof id !== 'string' || id !== audibleResponseId) return;
+    clearTimeout(finishReplyTimer);
+    const drained = () => {
+      if (id !== audibleResponseId) return;
+      audibleResponseId = undefined;
+      camera?.draw();
+    };
+    if (drainDelay) finishReplyTimer = setTimeout(drained, drainDelay);
+    else drained();
   }
 
   window.nemoMeetingAudio = {
@@ -391,6 +442,7 @@ export function installMeetingMedia({ wakeModule = '', requireWake = false } = {
             wakeGeneration = undefined;
             awaitingWakeReply = false;
             audibleResponseId = undefined;
+            latestUserStart = undefined;
             nativeSpeechBoundaries = false;
             voiceItems.clear();
             mutedResponses.clear();
@@ -406,6 +458,7 @@ export function installMeetingMedia({ wakeModule = '', requireWake = false } = {
             wakeGeneration = undefined;
             awaitingWakeReply = false;
             audibleResponseId = undefined;
+            latestUserStart = undefined;
             nativeSpeechBoundaries = false;
             voiceItems.clear();
             mutedResponses.clear();
@@ -422,11 +475,12 @@ export function installMeetingMedia({ wakeModule = '', requireWake = false } = {
             wakeGeneration = undefined;
             awaitingWakeReply = false;
             audibleResponseId = undefined;
+            latestUserStart = undefined;
             voiceItems.clear();
             discardResponse(latestResponseId);
             discardResponse(latestAudioResponseId);
             wakeOutput.gain.value = 0;
-            window.nemoMeetingAudio.setActivity('listening');
+            camera?.draw();
             return;
           }
           if (typeof data.gateOpen === 'boolean') {
@@ -434,7 +488,6 @@ export function installMeetingMedia({ wakeModule = '', requireWake = false } = {
             wakeGeneration = data.gateOpen ? data.generation : undefined;
             if (data.gateOpen) {
               wakeOutput.gain.value = 0;
-              // The daemon interrupts any active Codex turn after this acknowledgement.
               void window.nemoWakeOpened(data.activationGeneration).catch(error =>
                 console.warn('Lark wake detector acknowledgement failed:', error.message));
             }
@@ -473,18 +526,27 @@ export function installMeetingMedia({ wakeModule = '', requireWake = false } = {
           return;
         }
         const type = event?.type;
-        const itemId = event?.item_id;
-        if (type === 'input_audio_buffer.speech_started' && typeof itemId === 'string' && wakeGeneration !== undefined) {
-          nativeSpeechBoundaries = true;
-          if (voiceItems.size >= 8) voiceItems.delete(voiceItems.keys().next().value);
-          voiceItems.set(itemId, wakeGeneration);
-          awaitingWakeReply = false;
-          wakeOutput.gain.value = 0;
-        } else if (type === 'input_audio_buffer.speech_stopped' && voiceItems.has(itemId)) {
-          const generation = voiceItems.get(itemId);
-          voiceItems.delete(itemId);
-          awaitingWakeReply = true;
-          requestWakeLock(generation);
+        if (type === 'turn.created' || type === 'turn.done') {
+          // Codex v3 exposes transcript turns on the event channel.
+          const {id, role, start_ms: startedAt} = event.turn ?? {};
+          if (type === 'turn.created') {
+            if (role === 'user' && startRemoteSpeech(id)) latestUserStart = startedAt;
+            if (role === 'assistant') {
+              // The assistant can start before the final user transcript.
+              const newerThanUser = latestUserStart === undefined || startedAt >= latestUserStart;
+              if (!newerThanUser) discardResponse(id);
+              startReply(id, newerThanUser && (awaitingWakeReply || voiceItems.size > 0));
+            }
+          } else if (role === 'user') {
+            endRemoteSpeech(id);
+          } else if (role === 'assistant') {
+            // The final transcript can arrive before the media track drains.
+            endReply(id, 1200);
+          }
+        } else if (type === 'input_audio_buffer.speech_started') {
+          startRemoteSpeech(event.item_id);
+        } else if (type === 'input_audio_buffer.speech_stopped') {
+          endRemoteSpeech(event.item_id);
         } else if (type === 'response.created') {
           latestResponseId = event.response?.id;
           if (wakeOutput.gain.value === 0 && !awaitingWakeReply
@@ -492,22 +554,9 @@ export function installMeetingMedia({ wakeModule = '', requireWake = false } = {
             discardResponse(latestResponseId);
           }
         } else if (type === 'output_audio_buffer.started') {
-          latestAudioResponseId = event.response_id;
-          if (!wakeRequired || recording || recordingChange) return;
-          if (mutedResponses.has(latestAudioResponseId)) {
-            wakeOutput.gain.value = 0;
-          } else if (awaitingWakeReply || wakeOutput.gain.value !== 0) {
-            awaitingWakeReply = false;
-            audibleResponseId = latestAudioResponseId;
-            wakeOutput.gain.value = 1;
-          } else if (wakeOutput.gain.value === 0) {
-            discardResponse(latestAudioResponseId);
-          }
-          camera?.draw();
-        } else if ((type === 'output_audio_buffer.stopped' || type === 'output_audio_buffer.cleared')
-                   && event.response_id === audibleResponseId) {
-          audibleResponseId = undefined;
-          camera?.draw();
+          startReply(event.response_id, awaitingWakeReply);
+        } else if (type === 'output_audio_buffer.stopped' || type === 'output_audio_buffer.cleared') {
+          endReply(event.response_id);
         }
       });
       realtime.addEventListener('track', ({track}) => {
