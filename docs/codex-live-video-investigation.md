@@ -12,7 +12,7 @@
 
 | 链路 | 视频怎么走 | Codex 或后台模型收到什么 |
 | --- | --- | --- |
-| Nemo 当前的 Lark 会议功能 | Lark → Chromium。遇到画面问题后从可见的远端视频抓一张 JPEG | Nemo 使用同一个 Codex 线程，Codex 通过会议 socket 请求当下的 JPEG。优先选择屏幕共享或最大的可见远端视频，挂断后清理临时文件 |
+| Nemo 工作区里的 Lark 抓帧实现 | Lark → Chromium。遇到画面问题后从可见的远端视频抓一张 JPEG | Nemo 使用同一个 Codex 线程，Codex 通过会议 socket 请求当下的 JPEG。优先选择屏幕共享或最大的可见远端视频，挂断后清理临时文件 |
 | 订阅直连 | Chromium → ChatGPT Backend API 协商的 H.264 WebRTC 轨。Hermes 直连可绕过 App Server | 客户端委派观察到文本。强制使用服务端托管的 Responses 委派后，Astra 也报告无画面 |
 | 公开 GPT-Live API | Chromium → `POST /v1/live/sessions` 协商的 H.264 WebRTC 轨，项目使用 Platform API Key | `gpt-live-1.2` 能读当前画面。托管的 Responses 委派可获得每次最多 8 张自动采样帧。公开的客户端委派不会自动交付相机帧 |
 
@@ -27,10 +27,10 @@ OpenAI 发布说明确认 ChatGPT 手机端在用户开启摄像头或共享时�
 - 在 Codex CLI 0.180.0 的 App Server 上用本地模拟 HTTP 接收器截取实际建连参数。请求是 `POST /backend-api/codex/realtime/calls?intent=quicksilver&architecture=avas`，包含 `openai-alpha: quicksilver=v2`、`originator`、`session-id`、`thread-id` 和 `x-session-id`。请求体是 `{sdp, session}`，其中捕获的默认模型为 `gpt-live-1.1-codex`，委派模式是 `client`。Hermes 的订阅直连走同一个 Backend API 入口。
 - CLIProxyAPI #32 给漏传的代理请求补上 `quicksilver=v2`。PR 实测到 HTTP 201、H.264 被接受和成功的语音回答。测试里的 `v3` 值用于确认代理尊重调用方覆盖值。#33 进一步记录 SDP、转发包数和关键帧反馈。
 - 订阅入口接受建连前挂视频轨、建连后挂轨、建连时带 `initial_items`、显式 `client`、省略 `delegation` 和 `responses` 托管委派。省略委派后仍出现 `delegation.created`，仅含 `input_text`。直接指定 `gpt-live-1.1-codex`、`gpt-live-1.2-codex` 或 `gpt-live-1.2` 的已完成视觉测试都未读对画面。订阅的 `session.started` 未回显最终生效的模型 ID。
-- 公开 API 接受报告共享状态的 `session.thinking.append`。订阅入口上的同一事件在实验中被拒绝。订阅的 `session.context.append` 接受文本上下文并回执，仍未使测试模型看到视频。
-- Codex `main` 还存在用于本地 CLI 的 `voice/connections` 入口。分支选择依赖服务端灰度，客户端先建连，再让 App Server 用 `existingCall` 和 `useVoiceBackendObserver` 附加观察通道。源码固定请求 `gpt-live-1.1-codex`。这条新链路未做线上视觉测试。App Server 的观察通道连接既有会话，和上传媒体轨是两个步骤。
+- 公开 API 接受报告共享状态的 `session.thinking.append`。订阅入口上的同一事件在实验中被拒绝。进一步使用公开文档的 `session.instructions.append`（`delegation_id: null`）也得到 `invalid_value`，语音和托管委派仍工作，Astra 回报 `NO_FRAMES`。订阅的 `session.context.append` 接受文本上下文并回执，仍未使测试模型看到视频。
+- Codex `main` 还存在用于本地 CLI 的 `POST /realtime/v1/voice/connections` 入口。它提交 `app` 和 `transport`，模型放在 `app.model`。分支选择依赖服务端灰度，客户端先建连，再让 App Server 用 `existingCall` 和 `useVoiceBackendObserver` 附加 `/backend-api/codex-voice/live` 观察通道。源码固定请求 `gpt-live-1.1-codex`。这条新链路未做线上视觉测试。App Server 的观察通道连接既有会话，和上传媒体轨是两个步骤。
 
-[Hermes 建连源码](https://github.com/NousResearch/hermes-agent/blob/main/speech/voice/live.py) · [Header PR #32](https://github.com/BierDav/CLIProxyAPI/pull/32) · [诊断 PR #33](https://github.com/BierDav/CLIProxyAPI/pull/33) · [Codex 文本委派解析](https://github.com/openai/codex/blob/main/codex-rs/codex-api/src/endpoint/realtime_websocket/protocol_frameless_bidi.rs#L71-L93) · [Codex 新建连路径](https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/tui/src/realtime_call.rs#L160-L182) · [新路径模型配置](https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/tui/src/live_call.rs)
+[Hermes 建连源码](https://github.com/NousResearch/hermes-agent/blob/main/speech/voice/live.py) · [Header PR #32](https://github.com/BierDav/CLIProxyAPI/pull/32) · [诊断 PR #33](https://github.com/BierDav/CLIProxyAPI/pull/33) · [Codex 文本委派解析](https://github.com/openai/codex/blob/main/codex-rs/codex-api/src/endpoint/realtime_websocket/protocol_frameless_bidi.rs#L71-L93) · [新入口地址](https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/app-server/src/voice_backend.rs#L73-L103) · [建连请求体](https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/codex-api/src/endpoint/realtime_call.rs#L139-L171) · [新入口的模型配置](https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/tui/src/live_call.rs)
 
 ## 实测记录
 
@@ -45,10 +45,13 @@ OpenAI 发布说明确认 ChatGPT 手机端在用户开启摄像头或共享时�
 | 浏览器默认媒体配置，同一轨切两张 720p 卡 | 依次读对 `54647`、`88529` | 画面是 `43818`、`63089`，发送 1,427 包、793 帧，对端报告零丢包，两次 `NO_FRAMES` |
 | 说完开场白，安静等待画面变化 | 数字卡出现后主动委派，Astra 读对 `53601` | 初始语音引发了文本委派。此后显示 `30813`，无新委派。发送 1,717 包，对端报告零丢包 |
 | 同一视频轨反复补发独立可解码的关键帧 | 发送端编码 17 个 SPS/PPS/IDR 关键帧和 1,773 个 RTP 包。Astra 读对 `50165` 和 `92544` | 发送端编码 13 个 SPS/PPS/IDR 关键帧和 1,198 个 RTP 包，对端报告零丢包。目标是 `49245` 和 `63791`，Astra 两次回报 `NO_FRAMES` |
+| 公开 API 的旧模型对照和订阅共享状态事件 | 明确请求 `gpt-live-1.1`，`session.started` 回显该版本。H.264 获得 `recvonly`，发出 524 包、143 帧，对端报告零丢包，Astra 回报 `NO_FRAMES` | 请求 `gpt-live-1.2`，订阅端不回显实际语音模型。发送 `session.instructions.append` 后收到 `invalid_value`，发出 603 包、169 帧，对端报告零丢包，Astra 回报 `NO_FRAMES` |
 
 四组开关对照在关闭视频时仍协商出 H.264，但实际发送 0 帧。正负对照下相同的 SDP 接收方向说明，`recvonly` 本身不能证明模型视觉可用。WebRTC 的 `remote-inbound-rtp` 接收报告支持传输层到达，无从证明服务端解码成功。Responses 用量中的输入 token 是合计值，也无法单独证明图像输入。判断视觉是否打通以读对只出现在视频里的随机目标为准。
 
-[WebRTC 远端接收统计](https://www.w3.org/TR/webrtc-stats/#remoteinboundrtpstats-dict)
+公开 API 的 `gpt-live-1.1` 复现了订阅端「H.264 协商成功且有包，但模型没有画面」的现象。官方将原生视频列在 `gpt-live-1.2` 的升级项中。订阅返回没有模型回显，因此这组对照无法区分订阅端实际路由到了旧模型，还是路由到了新模型但会话没有视觉输入。
+
+[WebRTC 远端接收统计](https://www.w3.org/TR/webrtc-stats/#remoteinboundrtpstats-dict) · [从 GPT-Live-1.1 升级](https://developers.openai.com/api/docs/guides/live-migration#upgrade-from-gpt-live-11)
 
 ### 关键帧对照的复现条件
 
