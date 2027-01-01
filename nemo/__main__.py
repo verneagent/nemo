@@ -112,6 +112,12 @@ def _ensure_agent_runtime(agent: str) -> None:
   if agent == "antigravity":
     _ensure_antigravity_cli()
     return
+  if agent == "doubao":
+    from .doubao_agent import INSTALL_HINT, doubao_executable
+    if doubao_executable():
+      return
+    print(f"Error: Doubao CLI not found. {INSTALL_HINT}", file=sys.stderr)
+    sys.exit(1)
   print(f"Error: unsupported agent '{agent}'", file=sys.stderr)
   sys.exit(1)
 
@@ -398,7 +404,7 @@ def main():
   parser.add_argument("--project-dir", default=".", help="Project directory (default: cwd)")
   parser.add_argument("--agent", default="claude",
                       choices=["claude", "codex", "opencode", "claude-cli",
-                               "antigravity"],
+                               "antigravity", "doubao"],
                       help="Coding agent runtime (default: claude)")
   parser.add_argument("--model", default="", help="Model to use (agent default if omitted)")
   parser.add_argument("--effort", default="",
@@ -563,7 +569,7 @@ def main():
   endpoint = EndpointConfig()
   endpoint_key = ""
   startup_notice = ""
-  preset = resolve_preset(model) if model != "default" else None
+  preset = resolve_preset(model) if model != "default" and args.agent != "doubao" else None
   if preset is None:
     # Not a preset — validate the raw slug against the agent's catalog so
     # a model that was retired upstream degrades to the agent default

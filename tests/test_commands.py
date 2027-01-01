@@ -1,6 +1,9 @@
 """Tests for nemo.commands — built-in agent commands."""
 
+import asyncio
 import os
+import threading
+from types import SimpleNamespace
 from unittest.mock import patch
 import unittest.mock
 
@@ -11,6 +14,34 @@ from nemo.commands import (
 
 def _ctx():
   return AgentContext(model="opus", project_dir="/tmp/test", start_time=0)
+
+
+def _dispatch_with_uncached_doubao_catalog(monkeypatch):
+  ctx = _ctx()
+  ctx.agent = "doubao"
+  caller = threading.get_ident()
+  calls = []
+
+  def model_list(_project_dir):
+    calls.append(threading.get_ident() == caller)
+    return ()
+
+  monkeypatch.setattr("nemo.agent_factory.doubao_models", model_list)
+  result = asyncio.run(commands.dispatch_message("/model seed", ctx, internal=True))
+  assert result == (True, "__model__:seed")
+  return calls
+
+
+def test_internal_doubao_model_validation_runs_off_loop(monkeypatch):
+  assert _dispatch_with_uncached_doubao_catalog(monkeypatch) == [False]
+
+
+def test_control_synchronous_model_dispatch_blocks_the_loop(monkeypatch):
+  async def inline(fn, *args, **kwargs):
+    return fn(*args, **kwargs)
+
+  monkeypatch.setattr(commands, "asyncio", SimpleNamespace(to_thread=inline))
+  assert _dispatch_with_uncached_doubao_catalog(monkeypatch) == [True]
 
 
 def test_clear_commands():

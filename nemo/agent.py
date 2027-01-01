@@ -45,7 +45,7 @@ from .types import JsonObject
 from .turn import (
   AnswerDeltaEvent, AnswerEvent, BackgroundTaskDoneEvent,
   BackgroundTurnDoneEvent, CompactNoticeEvent, CompactStartedEvent, DoneEvent,
-  ProgressEvent, RateLimitNoticeEvent, StaleLeakNoticeEvent, TaskDoneEvent,
+  ProgressEvent, RateLimitNoticeEvent, SessionAllocatedEvent, StaleLeakNoticeEvent, TaskDoneEvent,
   TaskStartedEvent, TurnEvent, VoiceMediaEndedEvent, VoiceMediaStartedEvent, VoiceTextReplyEvent, VoiceTranscriptEvent,
 )
 from .watches import Watch, WatchManager, watch_done_prompt
@@ -2099,7 +2099,7 @@ async def _send_model_picker(
   If there are no options, send a short explanation without a dropdown.
   """
   filter_text = filter_text.strip()
-  catalog = model_catalog_for_agent(ctx.agent, project_dir)
+  catalog = await asyncio.to_thread(model_catalog_for_agent, ctx.agent, project_dir)
   options = _model_picker_options(catalog, filter_text)
   if not options and filter_text:
     await _send_response(
@@ -2177,7 +2177,7 @@ async def _lock_model_picker(
 def _agent_picker_options() -> list[tuple[str, str]]:
   """List agents in stable order; their model defaults resolve on Submit."""
   agents: tuple[AgentKind, ...] = (
-    "claude", "claude-cli", "codex", "opencode", "antigravity")
+    "claude", "claude-cli", "codex", "opencode", "antigravity", "doubao")
   return [(name, name) for name in agents]
 
 
@@ -2485,16 +2485,31 @@ async def _interrupt_and_drain(
     return "forced"
 
 
+async def _start_replacement_agent(
+  current: CodingAgent, replacement: CodingAgent, project_dir: str, model: str, resume: str,
+) -> None:
+  try:
+    await replacement.start(project_dir, model, resume=resume)
+  except (Exception, asyncio.CancelledError):
+    try:
+      await replacement.stop()
+    except Exception:
+      log.exception("Failed to clean up the replacement agent")
+    raise
+  try:
+    await current.stop()
+  except Exception:
+    log.exception("Failed to stop the previous agent")
+
+
 def _persist_cleared_session(
   db: Database, chat_id: str, agent: str, endpoint_key: str,
 ) -> None:
   """Write a ``/clear`` through to the DB immediately.
 
-  The resume id is normally persisted only when a turn completes
-  (``DoneEvent.session_id``). ``/clear`` replaces the client but leaves the
-  old id in the DB until then, so anything that restarts the daemon in
-  between (``/restart``, a crash, the supervisor) resumes the very session
-  the user just cleared and appends the new conversation to its transcript
+  The next resume id is recorded when the backend emits a session event or
+  completes a turn. Clear the stored id immediately so a restart before that
+  event cannot resume the conversation the user just cleared
   (2026-12-07, group oc_623b670a…: ``/clear`` and ``/restart`` four seconds
   apart put the reimbursement work into the pre-clear session, so recalling
   it showed the session's *first* prompt — an unrelated Google-account
@@ -2679,30 +2694,34 @@ async def main_loop(
       return f"Catalog {backend_effort.default}"
     return ""
 
-  async def _restore_effort(requested: str = "") -> str:
-    nonlocal backend_effort
-    backend_effort = await asyncio.to_thread(coding_agent.effort_options, project_dir, resolved_model)
-    scope = _effort_scope()
+  async def _configure_effort(
+    runtime: CodingAgent, scope: tuple[str, str, str], selected_model: str, requested: str = "",
+  ) -> tuple[str, EffortOptions]:
+    options = await asyncio.to_thread(runtime.effort_options, project_dir, scope[2])
     level = requested or db.get_model_effort(chat_id, *scope)
     if requested == "default":
       level = ""
     if level:
-      options = backend_effort
       if level not in (options.levels or ()):
         effective = dict(options.aliases).get(level)
         if effective and effective in (options.levels or ()):
           await _send_response(
-            channel, chat_id, f"Effort for `{model}`: `{level}` → `{effective}`.", db,
+            channel, chat_id, f"Effort for `{selected_model}`: `{level}` → `{effective}`.", db,
           )
           level = effective
       if level not in (options.levels or ()):
         available = ", ".join(options.levels or ()) or "unavailable"
-        detail = f"Effort `{level}` is unavailable for `{model}`. Native levels: {available}."
+        detail = f"Effort `{level}` is unavailable for `{selected_model}`. Native levels: {available}."
         if requested:
           raise ValueError(detail)
         await _send_response(channel, chat_id, detail + " Using backend settings.", db)
         level = ""
-    coding_agent.set_effort(level)
+    runtime.set_effort(level)
+    return level, options
+
+  async def _restore_effort(requested: str = "") -> str:
+    nonlocal backend_effort
+    level, backend_effort = await _configure_effort(coding_agent, _effort_scope(), model, requested)
     return level
 
   try:
@@ -3301,7 +3320,7 @@ async def main_loop(
           # its model list is stale. Reject up front and lock the card to
           # an error state so the now-incompatible model never reaches
           # the switch logic — and the stale dropdown can't be retried.
-          if not is_model_compatible(agent, model_name):
+          if not await asyncio.to_thread(is_model_compatible, agent, model_name, project_dir):
             await _lock_model_picker(
               channel, reply.message_id, agent=agent, model=ctx.model,
               ok=False, attempted=model_name,
@@ -3493,7 +3512,7 @@ async def main_loop(
       user_message = messages.strip_mentions(text, [reply], bot_open_id=bot_open_id)
       # Topic replies carry an enriched quote after the user's own text.
       command_text = messages.strip_parent_quote(user_message)
-      handled, response = commands.try_dispatch(command_text, ctx, internal=reply.is_internal)
+      handled, response = await commands.dispatch_message(command_text, ctx, internal=reply.is_internal)
       _native_prompt = commands.native_prompt_command(command_text, agent)
       meeting_request = _meeting_prompt(reply, addressed=addressed)
       if (not addressed and meeting_request is None
@@ -3629,7 +3648,7 @@ async def main_loop(
           # Anthropic) and deepseek-v4-pro (DeepSeek's Anthropic
           # endpoint) on the same chat without restart.
           from .presets import resolve_preset
-          preset = resolve_preset(new_model)
+          preset = resolve_preset(new_model) if agent != "doubao" else None
           if preset is not None:
             if not preset.supports(agent):
               await _send_response(
@@ -3696,7 +3715,7 @@ async def main_loop(
               agent=agent, model=ctx.model)
             _pending_picker_msg_id = ""
             continue
-          if not is_model_compatible(agent, new_model):
+          if not await asyncio.to_thread(is_model_compatible, agent, new_model, project_dir):
             await _send_response(
               channel,
               chat_id,
@@ -3717,6 +3736,8 @@ async def main_loop(
           # of replaying the preset endpoint's transcript whose
           # ``thinking`` blocks would 400 against real Anthropic.
           old_endpoint_key = _endpoint_key
+          old_model, old_resolved_model, old_effort = model, resolved_model, ctx.effort
+          old_scope, old_options = _active_effort_scope, backend_effort
           coding_agent.set_endpoint(EndpointConfig())
           _endpoint_key = ""
           _sdk_session_id = db.get_sdk_session_id(
@@ -3725,7 +3746,28 @@ async def main_loop(
           await _refresh_resolved_model()
           log.info("Model switch to %s (endpoint=default resume=%s)",
                    model, _sdk_session_id[:8] if _sdk_session_id else "none")
-          await _restart_client(resume=_sdk_session_id)
+          try:
+            await _restart_client(resume=_sdk_session_id)
+          except Exception as exc:
+            if agent != "doubao":
+              raise
+            log.exception("Could not switch Doubao to model %s", new_model)
+            model, resolved_model, ctx.effort = old_model, old_resolved_model, old_effort
+            _active_effort_scope, backend_effort = old_scope, old_options
+            ctx.model = _display_model(resolved_model, _endpoint_key, agent)
+            coding_agent.set_effort(old_effort)
+            try:
+              await coding_agent.reset(project_dir, model, resume=_sdk_session_id)
+            except Exception:
+              log.exception("Could not restore the previous Doubao model")
+            await _send_response(channel, chat_id, f"Model switch to **{new_model}** failed. {exc}", db)
+            await _lock_model_picker(
+              channel, _pending_picker_msg_id, agent=agent, model=ctx.model, ok=False,
+              attempted=new_model, reason=str(exc),
+            )
+            _pending_picker_msg_id = ""
+            await _clear_ack()
+            continue
           await channel.update_status(
             ctx.model, "idle", agent, effort=_effort_tab_value(ctx.effort))
           note = _endpoint_change_note(
@@ -3741,57 +3783,27 @@ async def main_loop(
         elif response and response.startswith("__agent__:"):
           # Format: "__agent__:<name>:<default_model>"
           _, new_agent, default_model = response.split(":", 2)
-          # Stop the old adapter cleanly so its subprocesses / threads
-          # release before we build the replacement.
           try:
-            await coding_agent.stop()
+            new_resume = db.get_sdk_session_id(chat_id, new_agent, "")
+            new_endpoint = EndpointConfig()
+            replacement = build_coding_agent(
+              new_agent, credentials, chat_id, db, channel,  # type: ignore[arg-type]
+              permission_mode=permission_mode, system_prompt=system_prompt, endpoint=new_endpoint,
+            )
+            new_model = await asyncio.to_thread(replacement.resolve_model, project_dir, default_model)
+            new_scope = (new_agent, replacement.effort_endpoint(), new_model)
+            new_effort, new_backend_effort = await _configure_effort(replacement, new_scope, default_model)
+            replacement.set_idle_notifier(
+              _idle_notifier_for(
+                channel, chat_id, _idle_budget, _idle_send_tasks, main_loop_ref,
+                _monitor_cards, db.clear_monitor, _announce_started_on_loop))
+            replacement.set_watch_armer(_arm_watch, main_loop_ref)
+            await _start_replacement_agent(coding_agent, replacement, project_dir, default_model, new_resume)
           except Exception as exc:
-            log.warning("Stopping %s agent on /agent switch: %s",
-                        agent, exc)
-          # Reset state to the new agent's defaults. Endpoint goes
-          # back to empty (no preset assumed) and model is the new
-          # agent's default — the user can /model afterwards if they
-          # want a non-default. Each agent's resume id lives in its
-          # own DB column (per-agent session storage), so switching
-          # back later resumes that agent's last thread.
-          agent = new_agent  # type: ignore[assignment]
-          model = default_model
-          endpoint = EndpointConfig()
-          _endpoint_key = ""
-          ctx.agent = agent
-          _sdk_session_id = db.get_sdk_session_id(chat_id, agent, _endpoint_key)
-          coding_agent = build_coding_agent(
-            agent, credentials, chat_id, db, channel,
-            permission_mode=permission_mode,
-            system_prompt=system_prompt,
-            endpoint=endpoint,
-          )
-          _effort_picker = None
-          await _refresh_resolved_model()
-          ctx.effort = await _restore_effort()
-          _active_effort_scope = _effort_scope()
-          # The adapter was rebuilt — re-register the idle notifier so
-          # between-turn background notifications keep flowing (the new
-          # adapter's SDKThread starts its own drainer on start()).
-          coding_agent.set_idle_notifier(
-            _idle_notifier_for(
-              channel, chat_id, _idle_budget, _idle_send_tasks, main_loop_ref,
-              _monitor_cards, db.clear_monitor, _announce_started_on_loop))
-          # The rebuilt adapter needs the watch armer too, or its Monitor
-          # calls would fall through to the CLI again.
-          coding_agent.set_watch_armer(_arm_watch, main_loop_ref)
-          log.info("Agent switch to %s (model=%s, resume=%s)",
-                   agent, model,
-                   _sdk_session_id[:8] if _sdk_session_id else "none")
-          try:
-            await coding_agent.start(project_dir, model, resume=_sdk_session_id)
-          except Exception as exc:
-            log.error("Failed to start %s agent: %s", agent, exc, exc_info=True)
+            log.exception("Failed to start %s agent", new_agent)
             await _send_response(
-              channel, chat_id,
-              f"Agent switch to **{agent}** failed.\n\n{exc}\n\n"
-              "Restart Nemo after resolving the error.",
-              db,
+              channel, chat_id, f"Agent switch to **{new_agent}** failed.\n\n{exc}\n\n"
+              f"Current agent: **{agent}**.", db,
             )
             await _lock_agent_picker(
               channel, _pending_agent_picker_msg_id,
@@ -3800,6 +3812,16 @@ async def main_loop(
             _pending_agent_picker_msg_id = ""
             await _clear_ack()
             continue
+          coding_agent = replacement
+          agent = new_agent  # type: ignore[assignment]
+          model, resolved_model = default_model, new_model
+          endpoint, _endpoint_key = new_endpoint, ""
+          _sdk_session_id = new_resume
+          ctx.agent = agent
+          ctx.model = _display_model(resolved_model, _endpoint_key, agent)
+          ctx.effort, backend_effort = new_effort, new_backend_effort
+          _effort_picker, _active_effort_scope = None, new_scope
+          log.info("Switched to %s (model=%s, resume=%s)", agent, model, _sdk_session_id[:8] or "none")
           await channel.update_status(
             ctx.model, "idle", agent, effort=_effort_tab_value(ctx.effort))
           codex_upgrade.wake()
@@ -4298,6 +4320,7 @@ async def main_loop(
       # would reappear a second after an answer event removed it.
       _turn_status_tool = ""
       _turn_interrupt_phase: str | None = None
+      _working_card_in_flight = False
       _meeting_controls: cards.MeetingControls | None = None
       # Latest rendered rate-limit notice for this turn. Persists on the
       # working card and is appended to the timeout error if the turn dies.
@@ -4322,6 +4345,10 @@ async def main_loop(
       async def _update_interrupt_card(phase: str) -> None:
         nonlocal _turn_card_id, _turn_card_ref, _turn_interrupt_phase
         _turn_interrupt_phase = phase
+        if phase == "stopping" and not _turn_card_ref and _working_card_in_flight:
+          # A working card may still be in flight. Finalize it after the
+          # adapter drains callbacks, or create the stopped card then.
+          return
         try:
           card = cards.build_turn_card(
             phase,
@@ -4335,14 +4362,13 @@ async def main_loop(
           if not _turn_card_ref:
             # esc landed before the first assistant token, so no working
             # card exists yet. Create one so an early interrupt still
-            # surfaces a "stopped" card instead of a silent no-op.
+            # surfaces a card instead of a silent no-op.
             _adopt_turn_card(
               await channel.send_turn_card(chat_id, card))
             _turn_card_segments.append(_TurnCardSegment(
               message_id=_turn_card_id, start_index=_turn_active_start))
-            db.set_working(
-              session_id, _turn_card_id,
-              card_id=_turn_card_ref.card_id)
+            if phase == "stopping":
+              db.set_working(session_id, _turn_card_id, card_id=_turn_card_ref.card_id)
             _register_msg(_turn_card_id, chat_id)
             channel.turn_ctx.turn_card_id = _turn_card_id
             return
@@ -4356,6 +4382,13 @@ async def main_loop(
               _turn_card_segments[-1].message_id = _turn_card_id
         except Exception as e:
           log.warning("Failed to update interrupt card: %s", e)
+        finally:
+          if phase == "stopped":
+            db.clear_working(session_id)
+
+      async def _show_stopping() -> None:
+        await _clear_ack()
+        await _update_interrupt_card("stopping")
 
       def _await_channel(coro):
         return asyncio.run_coroutine_threadsafe(coro, main_loop_ref).result()
@@ -4383,24 +4416,27 @@ async def main_loop(
         sequence flashes an empty grey "Working..." card for one frame
         before the question elements land.
         """
-        nonlocal _turn_card_id, _turn_card_ref, _turn_active_start
+        nonlocal _turn_card_id, _turn_card_ref, _turn_active_start, _working_card_in_flight
         if _turn_card_ref:
           return
-        _await_channel(_clear_ack())
-        if not _turn_card_segments:
-          _turn_active_start = 0
-        card = _build_working_card(
-          channel,
-          chat_id,
-          steps=_turn_steps[_turn_active_start:],
-          elapsed=int(time.time() - _turn_start),
-          has_tool_calls=_turn_saw_tool,
-          answered_questions=list(channel.turn_ctx.answered_questions),
-          pending_question=channel.turn_ctx.pending_question,
-          meeting=_meeting_controls,
-          summary=_turn_live.summary or _turn_prompt_summary,
-        )
+        _working_card_in_flight = True
         try:
+          if _turn_interrupt_phase:
+            return
+          _await_channel(_clear_ack())
+          if not _turn_card_segments:
+            _turn_active_start = 0
+          card = _build_working_card(
+            channel,
+            chat_id,
+            steps=_turn_steps[_turn_active_start:],
+            elapsed=int(time.time() - _turn_start),
+            has_tool_calls=_turn_saw_tool,
+            answered_questions=list(channel.turn_ctx.answered_questions),
+            pending_question=channel.turn_ctx.pending_question,
+            meeting=_meeting_controls,
+            summary=_turn_live.summary or _turn_prompt_summary,
+          )
           _adopt_turn_card(
             _await_channel(channel.send_turn_card(chat_id, card)))
           _turn_card_segments.append(_TurnCardSegment(
@@ -4412,6 +4448,8 @@ async def main_loop(
           channel.turn_ctx.turn_card_id = _turn_card_id
         except Exception as e:
           log.error("Working card error: %s", e)
+        finally:
+          _working_card_in_flight = False
 
       def _update_working(force: bool = True, *, persist: bool = False, **kwargs):
         """Update the working card with current state.
@@ -4733,12 +4771,16 @@ async def main_loop(
           _ensure_card()
           _update_working()
 
+        elif isinstance(event, SessionAllocatedEvent):
+          db.set_sdk_session_id(chat_id, event.session_id, agent, _endpoint_key)
+          _sdk_session_id = event.session_id
+
         elif isinstance(event, DoneEvent):
           _await_channel(_clear_ack())
           if event.session_id:
-            _sdk_session_id = event.session_id
             db.set_sdk_session_id(
-              chat_id, _sdk_session_id, agent, _endpoint_key)
+              chat_id, event.session_id, agent, _endpoint_key)
+            _sdk_session_id = event.session_id
           if _turn_interrupt_phase:
             if _turn_card_id:
               db.clear_working(session_id)
@@ -5699,7 +5741,7 @@ async def main_loop(
           msg_text = msg.text
           command_text = messages.strip_parent_quote(
             messages.strip_mentions(msg_text, [msg], bot_open_id=bot_open_id))
-          handled, response = commands.try_dispatch(command_text, ctx, internal=msg.is_internal)
+          handled, response = await commands.dispatch_message(command_text, ctx, internal=msg.is_internal)
           native_prompt = commands.native_prompt_command(command_text, agent)
           if not addressed and not _accepts_without_mention(msg, handled, native_prompt):
             log.info("Skipping during turn: not bot-directed (event=%s)",
@@ -5794,9 +5836,10 @@ async def main_loop(
             log.info("Auto-esc — interrupting SDK for new incoming message")
           else:
             log.info("Stop signal received — interrupting SDK")
-          await _clear_ack()
-          await _update_interrupt_card("stopping")
-          status = await _interrupt_and_drain(coding_agent, sdk_task)
+          _turn_interrupt_phase = "stopping"
+          status, _ = await asyncio.gather(
+            _interrupt_and_drain(coding_agent, sdk_task), _show_stopping(),
+          )
           if status == "clean":
             log.info("SDK turn interrupted cleanly")
           elif status == "aborted":

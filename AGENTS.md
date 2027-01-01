@@ -6,7 +6,7 @@ Nemo is a Lark-connected coding agent daemon. Keep this entrypoint comfortably b
 
 - Install for development with `pip install -e .` and run `nemo --chat-id ID --project-dir DIR`. Use `pipx install captain-nemo` for end-user installs. Profile config lives in `~/.nemo/<profile>.json`. Relay config can also come from `NEMO_RELAY_URL` and `NEMO_RELAY_API_KEY`.
 - Keep `nemo/agent.py` as orchestration over `Channel` and `CodingAgent`. Put Lark-specific I/O, enrichment and API calls in `LarkChannel` and `nemo/lark/`. Put runtime behavior in the corresponding agent adapter. `run_turn()` emits typed events from `nemo/turn.py` and the main loop reacts to them.
-- `nemo/agent_factory.py` maps `--agent claude|codex|opencode|claude-cli|antigravity` to adapters and checks model compatibility. The default agent is `claude`. Provider means a model provider in `nemo/models.json`.
+- `nemo/agent_factory.py` maps `--agent claude|codex|opencode|claude-cli|antigravity|doubao` to adapters and checks model compatibility. The default agent is `claude`. Provider means a model provider in `nemo/models.json`.
 - Prefer relay-backed events via `nemo/relay_events.py`. Use direct Lark 长连接 only without a relay, since each app has a single consumer.
 - Log caught exceptions. For Python types, use `object` for opaque handles, narrow protocols for SDK/channel boundaries, and the JSON aliases in `nemo/types.py`. Avoid introducing `Any`.
 
@@ -31,6 +31,7 @@ Read the linked section before changing its behavior. Paths are relative to the 
 | Pickers, model defaults, effort, steering or compaction | [Model, effort and turn lifecycle](docs/engineering-reference.md#model-effort-and-turn-lifecycle) |
 | Claude stream, idle drainer or client setup | [Claude SDK and runtime](docs/engineering-reference.md#claude-sdk-and-runtime) |
 | Codex App Server transport, sessions or steering | [Codex App Server](docs/engineering-reference.md#codex-app-server) |
+| Doubao ACP transport or sessions | [Doubao CLI](docs/engineering-reference.md#doubao-cli) |
 | Forks, consults, routing or Git decisions | [Forks and consults](docs/engineering-reference.md#forks-and-consults) |
 | Turn cards, clock, streaming, retries or rollover | [CardKit transport and turn cards](docs/engineering-reference.md#cardkit-transport-and-turn-cards) |
 | Rich blocks, quotes, forwards or button callbacks | [Lark rendering and message contracts](docs/engineering-reference.md#lark-rendering-and-message-contracts) |
