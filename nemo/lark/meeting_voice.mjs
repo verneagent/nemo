@@ -1,5 +1,5 @@
 import { existsSync, realpathSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
@@ -270,11 +270,42 @@ export function installMeetingMedia({ wakeModule = '', requireWake = false } = {
     return source;
   }
 
-  function meetingTracks() {
+  function meetingTracks(kind = 'audio') {
     return [...meetingPeers].filter(peer => peer.connectionState === 'connected')
       .flatMap(peer => peer.getReceivers())
       .map(receiver => receiver.track)
-      .filter(track => track?.kind === 'audio' && track.readyState === 'live');
+      .filter(track => track?.kind === kind && track.readyState === 'live');
+  }
+
+  function captureMeetingFrame() {
+    const incoming = new Set(meetingTracks('video').filter(track => track.enabled && !track.muted));
+    let selected;
+    let selectedArea = 0;
+    let selectedShare = false;
+    for (const video of document.querySelectorAll('video')) {
+      if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || !video.videoWidth || !video.videoHeight
+          || !video.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) continue;
+      const track = video.srcObject?.getVideoTracks?.().find(candidate => incoming.has(candidate));
+      if (!track) continue;
+      const { left, right, top, bottom } = video.getBoundingClientRect();
+      const width = Math.min(right, innerWidth) - Math.max(left, 0);
+      const height = Math.min(bottom, innerHeight) - Math.max(top, 0);
+      if (width <= 0 || height <= 0) continue;
+      const area = width * height;
+      const share = Boolean(track.getSettings().displaySurface);
+      if (!selected || (share && !selectedShare) || (share === selectedShare && area > selectedArea)) {
+        selected = video;
+        selectedArea = area;
+        selectedShare = share;
+      }
+    }
+    if (!selected) throw new Error('There is no visible incoming Lark meeting video right now.');
+    const canvas = document.createElement('canvas');
+    const scale = Math.min(1, 1600 / Math.max(selected.videoWidth, selected.videoHeight));
+    canvas.width = Math.max(1, Math.round(selected.videoWidth * scale));
+    canvas.height = Math.max(1, Math.round(selected.videoHeight * scale));
+    canvas.getContext('2d').drawImage(selected, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL('image/jpeg', 0.86);
   }
 
   async function meetingAudioOutput() {
@@ -359,6 +390,7 @@ export function installMeetingMedia({ wakeModule = '', requireWake = false } = {
   }
 
   window.nemoMeetingAudio = {
+    captureMeetingFrame,
     async setRecording(recordingId, enabled, closing = false, prepareUnmute = false) {
       if (!wakeInput) throw new Error('The meeting audio gate is unavailable.');
       if (closing && !recording && !recordingChange) return;
@@ -729,6 +761,23 @@ async function run(input) {
     stopRequested = true;
     if (browser) void closeBrowser().catch(error => console.warn('Could not close Lark browser:', error.message));
   };
+  const captureSnapshot = async (snapshotId, snapshotPath) => {
+    try {
+      if (!connected || closing || stopRequested || !larkMeeting.test(page.url())) {
+        throw new Error('The Lark meeting is no longer connected.');
+      }
+      const frame = await page.evaluate(() => window.nemoMeetingAudio.captureMeetingFrame());
+      const prefix = 'data:image/jpeg;base64,';
+      if (typeof frame !== 'string' || !frame.startsWith(prefix) || frame.length > 2_000_000) {
+        throw new Error('The meeting browser did not return a valid JPEG frame.');
+      }
+      if (closing || stopRequested) throw new Error('The Lark meeting is no longer connected.');
+      await writeFile(snapshotPath, Buffer.from(frame.slice(prefix.length), 'base64'), { flag: 'wx', mode: 0o600 });
+      send({ snapshotId, captured: true });
+    } catch (error) {
+      send({ snapshotId, snapshotError: error.message });
+    }
+  };
   input.once('close', stop);
   browser = await chromium.launch({
     headless: true, channel: 'chromium',
@@ -792,9 +841,12 @@ async function run(input) {
       try {
         const {
           sdp, activity, detail, gate, generation, capturedAt, policyId, requireWake,
-          recordingId, recording, prepareUnmute,
+          recordingId, recording, prepareUnmute, snapshotId, snapshotPath,
         } = JSON.parse(line);
         if (typeof sdp === 'string') acceptAnswer(sdp);
+        if (Number.isInteger(snapshotId) && typeof snapshotPath === 'string') {
+          void captureSnapshot(snapshotId, snapshotPath);
+        }
         if (Number.isInteger(policyId) && typeof requireWake === 'boolean') {
           void page.evaluate(({policyId, requireWake}) => window.nemoMeetingAudio.setWakePolicy(policyId, requireWake),
             { policyId, requireWake }).catch(error => send({ policyId, policyError: error.message }));
