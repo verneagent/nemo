@@ -857,9 +857,10 @@ Path(args[args.index('-of') + 1] + '.txt').write_text('仅在本地转写')
     monkeypatch.setattr(bridge, "_read_process", received.get)
     monkeypatch.setattr(bridge, "_write", written.put)
     texts = []
+    interval_complete = asyncio.Event()
     reader = asyncio.create_task(bridge._read_output())
     try:
-      mute = asyncio.create_task(bridge.set_recording_only(True, texts.append))
+      mute = asyncio.create_task(bridge.set_recording_only(True, texts.append, on_complete=interval_complete.set))
       assert await written.get() == {"recordingId": 1, "recording": True}
       assert not mute.done()
       received.put_nowait({"recordingId": 1, "recording": True, "generation": 1})
@@ -867,6 +868,8 @@ Path(args[args.index('-of') + 1] + '.txt').write_text('仅在本地转写')
       received.put_nowait({
         "recordingAudio": base64.b64encode(b"\x01\x00" * 10).decode(), "captureId": 1, "final": True,
       })
+      await interval_complete.wait()
+      assert texts == ["仅在本地转写"]
       received.put_nowait({"recordingId": 0, "recording": False, "generation": 2})
       received.put_nowait({"status": "closed"})
       assert not await bridge.finish_recording()

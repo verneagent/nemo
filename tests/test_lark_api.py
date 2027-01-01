@@ -263,6 +263,12 @@ def test_delete_message():
     api.delete_message("tok", "om_1")  # Should not raise
 
 
+def test_delete_message_surfaces_a_rejection():
+  with mock.patch("urllib.request.urlopen", return_value=_mock_response({"code": 230027})), \
+       pytest.raises(api.MessageSendError, match="230027"):
+    api.delete_message("tok", "om_1")
+
+
 # ---------------------------------------------------------------------------
 # Pins
 # ---------------------------------------------------------------------------

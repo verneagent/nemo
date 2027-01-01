@@ -11,7 +11,7 @@ import tempfile
 import time
 import urllib.error
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Callable
 from urllib.parse import urlsplit
@@ -23,17 +23,22 @@ from . import preflight
 from .cards import (
   ANSWER_ELEMENT_ID,
   COMPACT_ELEMENT_ID,
+  LARK_CARD_BYTE_LIMIT,
+  MAX_CARD_ELEMENTS,
   STATUS_ELEMENT_ID,
   TIMELINE_ELEMENT_ID,
   build_meeting_transcript_card,
   build_markdown_card,
   build_stale_card,
   build_visualization_card,
+  card_content_bytes,
   card_with_media_as_text,
   entity_answer_content,
   timeline_header,
 )
-from .channel import CardRef, Channel, IncomingMessage, MeetingPrompt, ReplyDelivery
+from .channel import (
+  CardRef, Channel, IncomingMessage, MeetingPrompt, MeetingTranscriptDelivery, ReplyDelivery,
+)
 from .config import load_credentials, load_relay_config
 from .lark import api as lark_api
 from .lark import auth as lark_auth
@@ -53,10 +58,16 @@ from . import vision_cli
 
 ParentLookup = Callable[[str], str | None]
 
-_INLINE_TRANSCRIPT_CHARS = 1800
 _TRANSCRIPT_REPLY_CHARS = 5000
 # Lark allows five messages per second per group.
 _TRANSCRIPT_REPLY_INTERVAL = 0.25
+# Leave room for two draft previews and the final status notes. A character
+# can use up to six bytes when JSON-escaped, so even a split utterance must
+# fit on its own page before packing it with other utterances.
+_TRANSCRIPT_CARD_BYTES = LARK_CARD_BYTE_LIMIT - 6000
+_TRANSCRIPT_CARD_UTTERANCES = (MAX_CARD_ELEMENTS - 8) // 2
+_TRANSCRIPT_FRAGMENT_CHARS = 3500
+_TRANSCRIPT_DRAFT_CHARS = 400
 
 
 def _voice_reply_parts(transcript: str) -> list[str]:
@@ -81,6 +92,35 @@ def _voice_transcript_text(segments: list[VoiceTranscriptEvent]) -> str:
     f"{'Nemo' if segment.role == 'assistant' else '会议方'}　{segment.text}"
     for segment in segments if segment.text
   )
+
+
+def _transcript_fragments(segments: list[VoiceTranscriptEvent]) -> list[VoiceTranscriptEvent]:
+  fragments = []
+  for segment in segments:
+    if not segment.text.strip():
+      continue
+    if len(segment.text) <= _TRANSCRIPT_FRAGMENT_CHARS:
+      fragments.append(segment)
+      continue
+    for start in range(0, len(segment.text), _TRANSCRIPT_FRAGMENT_CHARS):
+      fragments.append(replace(segment, text=segment.text[start:start + _TRANSCRIPT_FRAGMENT_CHARS]))
+  return fragments
+
+
+def _transcript_pages(details: str, fragments: list[VoiceTranscriptEvent]) -> list[list[VoiceTranscriptEvent]]:
+  pages = []
+  page: list[VoiceTranscriptEvent] = []
+  for fragment in fragments:
+    if page and (
+      len(page) == _TRANSCRIPT_CARD_UTTERANCES
+      or card_content_bytes(build_meeting_transcript_card(details, [*page, fragment])) > _TRANSCRIPT_CARD_BYTES
+    ):
+      pages.append(page)
+      page = []
+    page.append(fragment)
+  if page:
+    pages.append(page)
+  return pages
 
 
 _CODE_FENCE = re.compile(
@@ -662,83 +702,78 @@ class LarkChannel(Channel):
   async def update_meeting_transcript(
     self, source: IncomingMessage, url: str, started_at: float,
     segments: list[VoiceTranscriptEvent], drafts: list[VoiceTranscriptEvent], *,
-    ref: CardRef | None, final: bool, incomplete: bool,
-  ) -> CardRef | None:
+    delivery: MeetingTranscriptDelivery, final: bool, incomplete: bool,
+  ) -> None:
     if source.chat_id != self.chat_id:
       raise ValueError("Meeting transcript belongs to a different chat.")
     number = urlsplit(url).path.strip("/").rsplit("/", 1)[-1]
     started = datetime.fromtimestamp(started_at).astimezone().strftime("%Y-%m-%d %H:%M %Z")
-    transcript = _voice_transcript_text(segments)
-    draft = _voice_transcript_text(drafts)
     details = f"会议 {number} · {started}"
-    anchor = ((ref.anchor if ref else "") or source.message_id) if self.supports_threads() else ""
-    parts = _voice_reply_parts(transcript) if final and len(transcript) > _INLINE_TRANSCRIPT_CHARS else []
-    live_text = transcript[-_INLINE_TRANSCRIPT_CHARS:] if not final else ("" if parts else transcript)
-    card = build_meeting_transcript_card(
-      details, live_text, incomplete=incomplete, unfinished=final and bool(drafts), delivering=bool(parts),
-      reply_count=len(parts), live=not final, draft=draft[-_INLINE_TRANSCRIPT_CHARS:] if not final else "",
-    )
+    anchor = source.message_id if self.supports_threads() else ""
+    fragments = _transcript_fragments(segments)
+    pages = _transcript_pages(details, fragments[delivery.sealed_fragments:])
+    preview: list[VoiceTranscriptEvent] = []
+    if not final:
+      recent_drafts = [draft for draft in drafts if draft.text.strip()][-2:]
+      preview = [replace(draft, text="…" + draft.text[-_TRANSCRIPT_DRAFT_CHARS:])
+                 if len(draft.text) > _TRANSCRIPT_DRAFT_CHARS else draft
+                 for draft in recent_drafts]
+    if not pages and preview:
+      pages = [[]]
+    if not pages:
+      if (ref := delivery.active_card) is not None:
+        try:
+          await asyncio.to_thread(self._retry_on_auth_error, lark_api.delete_message, ref.message_id)
+        except Exception as exc:
+          log.warning("Could not remove draft-only meeting transcript card: %s", exc)
+          await self._retire_stale_card(ref.message_id, "没有已完成的转写")
+        delivery.active_card = None
+      return
+
     try:
-      if ref is not None:
-        delivered_ref = await self.update_turn_card(ref, card, force=final)
-      elif anchor:
-        delivered_ref, _ = await self.send_turn_card_in_thread(anchor, card)
-      else:
-        delivered_ref = await self.send_turn_card(source.chat_id, card)
+      for index, page in enumerate(pages):
+        if index:
+          await asyncio.sleep(_TRANSCRIPT_REPLY_INTERVAL)
+        last = index == len(pages) - 1
+        live = last and not final
+        card = build_meeting_transcript_card(
+          details, page, live=live, drafts=preview if live else None,
+          incomplete=last and final and incomplete, unfinished=last and final and bool(drafts),
+        )
+        ref = delivery.active_card
+        if ref is not None:
+          sent = await self.update_turn_card(ref, card, force=not live)
+        elif anchor:
+          sent, _ = await self.send_turn_card_in_thread(anchor, card)
+        else:
+          sent = await self.send_turn_card(source.chat_id, card)
+        if ref is None or sent.message_id != ref.message_id:
+          delivery.new_messages.append(sent.message_id)
+        if live:
+          delivery.active_card = sent
+        else:
+          delivery.sealed_fragments += len(page)
+          delivery.active_card = None
     except Exception as exc:
       if not final:
         raise
-      log.warning("Could not finalize the meeting transcript card, delivering as text: %s", exc)
+      log.warning("Could not finalize the meeting transcript cards, delivering remaining text: %s", exc)
+      transcript = _voice_transcript_text(fragments[delivery.sealed_fragments:])
       status = "\n语音连接中断。" if incomplete else ""
       if drafts:
         status += "\n通话结束时还有未定稿的语音。"
       heading = f"语音对话记录\n{details}{status}"
-      first, *remaining = _voice_reply_parts(f"{heading}\n\n{transcript}" if transcript else heading)
-      message_id = await self._send_transcript_part(source.chat_id, anchor, first)
-      if ref is not None:
+      for index, part in enumerate(_voice_reply_parts(f"{heading}\n\n{transcript}")):
+        if index:
+          await asyncio.sleep(_TRANSCRIPT_REPLY_INTERVAL)
+        delivery.new_messages.append(await self._send_transcript_part(source.chat_id, anchor, part))
+      if (ref := delivery.active_card) is not None:
         await self._retire_stale_card(ref.message_id, "转写已在本会话中以文字发出")
-      for part in remaining:
-        await asyncio.sleep(_TRANSCRIPT_REPLY_INTERVAL)
-        await self._send_transcript_part(source.chat_id, anchor, part)
-      return CardRef(message_id, anchor=anchor)
+        delivery.active_card = None
+      delivery.sealed_fragments = len(fragments)
 
-    if not parts:
-      return delivered_ref
-    reply_to = delivered_ref.message_id if anchor else ""
-    sent = 0
-    for part in parts:
-      await asyncio.sleep(_TRANSCRIPT_REPLY_INTERVAL)
-      message_uuid = uuid4().hex
-      try:
-        try:
-          await self._send_transcript_part(source.chat_id, reply_to, part, message_uuid=message_uuid)
-        except lark_api.MessageSendError as exc:
-          if not anchor or reply_to == anchor or exc.code not in (230011, 230050, 230054, 230071):
-            raise
-          reply_to = anchor
-          await self._send_transcript_part(source.chat_id, reply_to, part, message_uuid=message_uuid)
-      except Exception as exc:
-        log.warning("Meeting transcript delivery stopped at part %d/%d: %s", sent + 1, len(parts), exc)
-        break
-      sent += 1
-    completion = build_meeting_transcript_card(
-      details, "", incomplete=incomplete, unfinished=bool(drafts),
-      reply_count=len(parts), delivered_count=sent,
-    )
-    try:
-      return await self.update_turn_card(delivered_ref, completion, force=True)
-    except Exception as exc:
-      log.warning("Could not update meeting transcript delivery status: %s", exc)
-      status = f"语音转写发送结束，已确认送达 {sent}/{len(parts)} 条。"
-      if incomplete:
-        status += "\n语音连接中断。"
-      if drafts:
-        status += "\n通话结束时还有未定稿的语音。"
-      await self._send_transcript_part(source.chat_id, anchor, status)
-      return delivered_ref
-
-  async def _send_transcript_part(self, chat_id: str, anchor: str, text: str, *, message_uuid: str = "") -> str:
-    message_uuid = message_uuid or uuid4().hex
+  async def _send_transcript_part(self, chat_id: str, anchor: str, text: str) -> str:
+    message_uuid = uuid4().hex
     if anchor:
       args = (lark_api.reply_message, anchor, text, True, message_uuid)
     else:
@@ -754,50 +789,6 @@ class LarkChannel(Channel):
         log.warning("Retrying meeting transcript reply (attempt %d): %s", attempt + 1, exc)
         await asyncio.sleep(delay)
     raise RuntimeError("No meeting transcript reply attempt was made.")
-
-  async def send_meeting_transcript(
-    self, source: IncomingMessage, url: str, started_at: float,
-    segments: list[VoiceTranscriptEvent], *, incomplete: bool,
-  ) -> str:
-    if source.chat_id != self.chat_id:
-      raise ValueError("Meeting transcript belongs to a different chat.")
-    if not segments:
-      return ""
-    number = urlsplit(url).path.strip("/").rsplit("/", 1)[-1]
-    started = datetime.fromtimestamp(started_at).astimezone().strftime("%Y-%m-%d %H:%M %Z")
-    details = f"会议 {number} · {started}"
-    transcript = _voice_transcript_text(segments)
-    # The current reply anchor can change while the voice session is open.
-    anchor = source.message_id if self._chat_mode == "topic" else ""
-    if self._chat_mode == "topic" and not anchor:
-      raise ValueError("No source message for the meeting transcript topic.")
-    inline = len(transcript) <= _INLINE_TRANSCRIPT_CHARS
-    if inline or self.supports_threads():
-      parts = [] if inline else _voice_reply_parts(transcript)
-      card = build_meeting_transcript_card(
-        details, transcript if inline else "", incomplete=incomplete, reply_count=len(parts))
-      try:
-        _, message_id, _, _ = await self._send_entity_card(
-          card, anchor=anchor, chat_id=source.chat_id)
-      except Exception as exc:
-        log.warning("Could not send meeting transcript card, delivering as text: %s", exc)
-      else:
-        for part in parts:
-          await asyncio.sleep(_TRANSCRIPT_REPLY_INTERVAL)
-          await self.send_text_in_thread(message_id, part)
-        return message_id
-
-    status = "\n语音连接中断，以下是已完成的转写。" if incomplete else ""
-    first, *remaining = _voice_reply_parts(f"语音对话记录\n{details}{status}\n\n{transcript}")
-    message_id = (await self.send_text_in_thread(anchor, first) if anchor else
-                  self._retry_on_auth_error(lark_api.send_text, source.chat_id, first))
-    for part in remaining:
-      await asyncio.sleep(_TRANSCRIPT_REPLY_INTERVAL)
-      if self.supports_threads():
-        await self.send_text_in_thread(message_id, part)
-      else:
-        self._retry_on_auth_error(lark_api.send_text, source.chat_id, part)
-    return message_id
 
   def join_meeting(self, *, number: str = "", invitation: IncomingMessage | None = None
                    ) -> str:
