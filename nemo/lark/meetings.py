@@ -36,7 +36,7 @@ _LABELLED_NUMBER = re.compile(
 _URL = re.compile(r"https://[^\s<>，。；、]+")
 _HOST = re.compile(r"vc(?:-[a-z0-9]+)?\.larksuite\.com|vc\.feishu\.cn")
 _JOIN = re.compile(
-  r"^(?:(?P<command>/meeting[ \t]+join)|(?:请[ \t]*)?(?:(?:你|帮我)[ \t]*)?(?:来[ \t]*)?加入"
+  r"^(?:(?:请[ \t]*)?(?:(?:你|帮我)[ \t]*)?(?:来[ \t]*)?加入"
   r"(?:(?:这[个场])?(?:飞书|Lark)?(?P<meeting_zh>会议))?(?:一下)?"
   r"|join(?:[ \t]+(?:the[ \t]+)?(?P<meeting_en>meeting))?)"
   r"(?=[ \t:：，,。.!！0-9]|https://|$)[ \t:：，,。.!！]*(?P<target>.*)$",
@@ -129,9 +129,11 @@ class MeetingMessages:
       return None
     text = text.strip()
     match = _JOIN.fullmatch(text)
+    if match is None and text.startswith("/"):
+      return None
     direct = _candidates(text)
     self._remember_targets(message, direct)
-    if not addressed and not (match and match["command"]):
+    if not addressed:
       return None
     if explicit_only and not _live_join_requested(match):
       return None
@@ -147,15 +149,13 @@ class MeetingMessages:
                          if thread == message.thread_id), {})
     number = next(iter(candidates)) if len(candidates) == 1 else ""
     bare_share = _number(text) or _LABELLED_NUMBER.fullmatch(text) or _URL.fullmatch(text)
-    if number and not bare_share and (match or not text.startswith("/")):
+    if number and not bare_share:
       voice_url = candidates[number] if allow_voice else ""
       return partial(self._prompt, message, number, request_text=text,
                      voice_url=voice_url)
-    if match is None:
-      return None
-    if not any(match[key] for key in ("command", "meeting_zh", "meeting_en")):
-      return None
-    return partial(self._prompt, message, number)
+    if match and (match["meeting_zh"] or match["meeting_en"]):
+      return partial(self._prompt, message, number)
+    return None
 
   def _remember_targets(self, message: IncomingMessage, targets: dict[str, str]) -> None:
     if targets and message.message_id not in self._recent:

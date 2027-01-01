@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 from random import Random
+import re
 import shlex
 import shutil
 import struct
@@ -87,7 +88,7 @@ def test_control_without_voice_tool_support_natural_followup_does_not_select_a_v
 
 
 @pytest.mark.parametrize("invitation", [
-  None, "进来一起聊两句吧", f"/meeting join {LINK}", "请通过飞书应用机器人加入这场会议",
+  None, "进来一起聊两句吧", f"请加入会议 {NUMBER}", "请通过飞书应用机器人加入这场会议",
 ])
 def test_meeting_without_browser_voice_reports_unavailability(invitation):
   router = meetings.MeetingMessages(Mock(return_value=_card()))
@@ -1974,8 +1975,26 @@ def test_shared_number_or_link_needs_an_explicit_join(shared):
   assert NUMBER in asyncio.run(request()).voice_url
 
 
+@pytest.mark.parametrize("target", [NUMBER, LINK])
 @pytest.mark.parametrize("addressed", [False, True])
-def test_explicit_target_and_quoted_target_stay_in_their_context(addressed):
+def test_removed_meeting_join_command_provides_no_meeting_context(target, addressed):
+  router = meetings.MeetingMessages(Mock())
+  assert router.request(_text("om_removed"), f"/meeting join {target}",
+                        addressed=addressed, allow_voice=True) is None
+  assert router.request(_text("om_followup"), "进来一起聊两句吧",
+                        addressed=True, allow_voice=True) is None
+
+
+def test_control_restoring_meeting_join_syntax_provides_a_voice_tool(monkeypatch):
+  pattern = meetings._JOIN.pattern.replace("^(?:", r"^(?:/meeting[ \t]+join|", 1)
+  monkeypatch.setattr(meetings, "_JOIN", re.compile(pattern, meetings._JOIN.flags))
+  router = meetings.MeetingMessages(Mock())
+  request = router.request(_text("om_removed"), f"/meeting join {LINK}",
+                           addressed=True, allow_voice=True)
+  assert asyncio.run(request()).voice_url == LINK
+
+
+def test_explicit_target_and_quoted_target_stay_in_their_context():
   router = meetings.MeetingMessages(Mock())
   router.request(_text("om_old", thread_id="omt_one"), NUMBER, addressed=True)
   router.request(_text("om_new", thread_id="omt_one"), "111222333", addressed=True)
@@ -1986,7 +2005,9 @@ def test_explicit_target_and_quoted_target_stay_in_their_context(addressed):
   assert router.request(no_target, "加入", addressed=True) is None
   assert "Ask for one" in _prepare(router.request(no_target, "加入会议", addressed=True))
   explicit = _text("om_explicit", thread_id="omt_two")
-  requested = router.request(explicit, f"/meeting join {LINK}", addressed=addressed, allow_voice=True)
+  invitation = f"请加入会议 {LINK}"
+  assert router.request(explicit, invitation, addressed=False, allow_voice=True) is None
+  requested = router.request(explicit, invitation, addressed=True, allow_voice=True)
   assert asyncio.run(requested()).voice_url == LINK
 
 
@@ -2001,8 +2022,8 @@ def test_forwarded_internal_and_ambiguous_messages_cannot_join():
   router = meetings.MeetingMessages(load)
   assert router.request(replace(EVENT, msg_type="merge_forward"), LINK, addressed=True) is None
   assert router.request(replace(EVENT, is_internal=True), "", addressed=True) is None
-  ambiguous = f"/meeting join {LINK} https://vc-sg.larksuite.com/j/111222333"
-  spoofed = f"/meeting join https://vc-sg.larksuite.com.example.org/j/{NUMBER}"
+  ambiguous = f"请加入会议 {LINK} https://vc-sg.larksuite.com/j/111222333"
+  spoofed = f"请加入会议 https://vc-sg.larksuite.com.example.org/j/{NUMBER}"
   for index, text in enumerate((ambiguous, spoofed)):
     action = router.request(_text(f"om_invalid_{index}"), text, addressed=True)
     assert "Ask for one" in _prepare(action)
