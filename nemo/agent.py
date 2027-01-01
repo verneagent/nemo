@@ -5586,9 +5586,9 @@ async def main_loop(
                 mute = command == "mute"
                 if mute:
                   on_text, on_complete = _reserve_recording()
-                  await tool.set_recording_only(True, on_text, on_complete=on_complete)
+                  notice = await tool.set_recording_only(True, on_text, on_complete=on_complete)
                 else:
-                  await tool.set_recording_only(False)
+                  notice = await tool.set_recording_only(False)
               except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
                 log.warning("Could not change Lark meeting recording mode: %s", exc)
                 await _send_response(channel, chat_id, f"无法切换会议静音。{exc}", db)
@@ -5604,6 +5604,8 @@ async def main_loop(
                     _meeting_controls, recording_only=voice_recording, revision=_meeting_controls.revision + 1,
                   )
                   await _run_followup(asyncio.to_thread(_update_working, persist=True))
+                if notice:
+                  await _send_response(channel, chat_id, notice, db)
               continue
             if action.startswith(ACTION_PREFIX):
               # Preserve the action as a separate event. Its confirmation may

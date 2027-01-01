@@ -775,7 +775,7 @@ def test_control_without_live_policy_messages_audio_keeps_passing_through():
   assert result == {"levels": [[0.25, 0.5]] * 5, "ids": [], "packets": 0}
 
 
-def _recording_worklet_levels(*, bypass_recording_gate=False, bypass_unmute_barrier=False):
+def _recording_worklet_levels(*, bypass_recording_gate=False, bypass_unmute_barrier=False, capture_audio=True):
   node = shutil.which("node")
   if node is None:
     pytest.skip("Node.js is required to exercise recording-only audio")
@@ -802,7 +802,7 @@ def _recording_worklet_levels(*, bypass_recording_gate=False, bypass_unmute_barr
       return output[0];
     };
     const levels = [chunk()];
-    send({recordingId: 1, recording: true});
+    send({recordingId: 1, recording: true, captureAudio: process.argv[5] === 'true'});
     levels.push(chunk());
     send({command: 'policy', policyId: 1, requireWake: false});
     levels.push(chunk());
@@ -825,7 +825,7 @@ def _recording_worklet_levels(*, bypass_recording_gate=False, bypass_unmute_barr
   worklet = Path(meeting_voice.__file__).with_name("meeting_wake.mjs")
   result = subprocess.run(
     [node, "--input-type=module", "-e", script, "recording-gate", str(worklet),
-     str(bypass_recording_gate).lower(), str(bypass_unmute_barrier).lower()],
+     str(bypass_recording_gate).lower(), str(bypass_unmute_barrier).lower(), str(capture_audio).lower()],
     capture_output=True, text=True, timeout=10, check=True,
   )
   return json.loads(result.stdout)
@@ -848,23 +848,107 @@ def test_control_without_unmute_barrier_passes_speech_before_preparation():
   assert result["levels"][4] == 0.25
 
 
-def test_recording_frames_go_to_offline_whisper_and_are_drained_at_hangup(monkeypatch, tmp_path):
+def test_muted_worklet_discards_audio_when_capture_is_disabled():
+  assert _recording_worklet_levels(capture_audio=False) == {
+    "levels": [0.25, 0, 0, 0, 0, 0, 0.25, 0, 0],
+    "packets": [1920], "acknowledgements": [1, 2, 2, 3, 0],
+  }
+
+
+def _meeting_without_whisper(monkeypatch, tmp_path):
+  monkeypatch.setenv("PATH", str(tmp_path))
+  monkeypatch.delenv("NEMO_MEETING_WHISPER_MODEL", raising=False)
+  bridge = meeting_voice.LarkVoiceBridge(LINK)
+  sent = []
+
+  async def write(frame):
+    sent.append(frame)
+    bridge._recording_reply.set_result({
+      "generation": len(sent), "recording": frame["recording"],
+      "prepared": frame.get("prepareUnmute", False),
+    })
+
+  monkeypatch.setattr(bridge, "_write", write)
+  return bridge, sent
+
+
+def test_missing_whisper_still_mutes_without_capturing_audio(monkeypatch, tmp_path):
+  bridge, sent = _meeting_without_whisper(monkeypatch, tmp_path)
+  on_text = Mock()
+  on_complete = Mock()
+
+  async def run():
+    notice = await bridge.set_recording_only(True, on_text, on_complete=on_complete)
+    assert notice.startswith("已静音，静音期间不会转写。")
+    assert "whisper-cli" in notice
+    assert bridge._recording
+    assert await bridge.set_recording_only(False) is None
+    assert not bridge._recording
+
+  asyncio.run(run())
+  assert sent == [
+    {"recordingId": 1, "recording": True, "captureAudio": False},
+    {"recordingId": 2, "recording": True, "prepareUnmute": True},
+    {"recordingId": 2, "recording": False},
+  ]
+  on_text.assert_not_called()
+  on_complete.assert_called_once_with()
+
+
+def test_control_without_missing_whisper_fallback_leaves_meeting_unmuted(monkeypatch, tmp_path):
+  bridge, sent = _meeting_without_whisper(monkeypatch, tmp_path)
+  original = meeting_transcription.LocalMeetingTranscript
+
+  def rejects_missing_dependencies():
+    try:
+      return original()
+    except meeting_transcription.LocalTranscriptionUnavailable as exc:
+      raise RuntimeError(str(exc)) from exc
+
+  monkeypatch.setattr(meeting_transcription, "LocalMeetingTranscript", rejects_missing_dependencies)
+  with pytest.raises(RuntimeError, match="本地转写需要 whisper-cli"):
+    asyncio.run(bridge.set_recording_only(True, Mock()))
+  assert not bridge._recording
+  assert sent == []
+
+
+def _shared_whisper_model(monkeypatch, tmp_path):
+  shared_model = tmp_path / "models" / "whisper" / "ggml-small.bin"
+  shared_model.parent.mkdir(parents=True)
+  shared_model.touch()
+  monkeypatch.setattr(meeting_transcription, "_DEFAULT_MODEL_PATH", shared_model)
+  return shared_model
+
+
+def test_control_without_shared_model_lookup_requires_an_environment_override(monkeypatch, tmp_path):
+  _shared_whisper_model(monkeypatch, tmp_path)
+  monkeypatch.setattr(meeting_transcription, "_DEFAULT_MODEL_PATH", tmp_path / "unconfigured.bin")
+  monkeypatch.setattr(meeting_transcription.shutil, "which", lambda _: "/test/whisper-cli")
+  with pytest.raises(meeting_transcription.LocalTranscriptionUnavailable, match="本地多语言模型"):
+    meeting_transcription.LocalMeetingTranscript()
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_recording_frames_go_to_offline_whisper_and_are_drained_at_hangup(monkeypatch, tmp_path, override):
+  model = _shared_whisper_model(monkeypatch, tmp_path)
+  if override:
+    model = tmp_path / "custom.bin"
+    model.touch()
+    monkeypatch.setenv("NEMO_MEETING_WHISPER_MODEL", str(model))
   executable = tmp_path / "whisper-cli"
-  executable.write_text(f"#!{sys.executable}\n" + """
+  executable.write_text(f"#!{sys.executable}\nexpected_model = {str(model.resolve())!r}\n" + """
 import sys
 from pathlib import Path
 import wave
 args = sys.argv
+assert args[args.index('-m') + 1] == expected_model
 with wave.open(args[args.index('-f') + 1]) as audio:
     assert (audio.getnchannels(), audio.getsampwidth(), audio.getframerate()) == (1, 2, 16000)
     assert audio.readframes(10) == b'\\x01\\x00' * 10
 Path(args[args.index('-of') + 1] + '.txt').write_text('仅在本地转写')
 """, encoding="utf-8")
   executable.chmod(0o700)
-  model = tmp_path / "model.bin"
-  model.touch()
   monkeypatch.setenv("PATH", str(tmp_path))
-  monkeypatch.setenv("NEMO_MEETING_WHISPER_MODEL", str(model))
 
   async def run():
     bridge = meeting_voice.LarkVoiceBridge(LINK)
@@ -880,7 +964,7 @@ Path(args[args.index('-of') + 1] + '.txt').write_text('仅在本地转写')
       assert await written.get() == {"recordingId": 1, "recording": True}
       assert not mute.done()
       received.put_nowait({"recordingId": 1, "recording": True, "generation": 1})
-      await mute
+      assert await mute is None
       received.put_nowait({
         "recordingAudio": base64.b64encode(b"\x01\x00" * 10).decode(), "captureId": 1, "final": True,
       })

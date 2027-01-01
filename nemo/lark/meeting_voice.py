@@ -152,24 +152,27 @@ class LarkVoiceBridge:
   async def set_recording_only(
     self, enabled: bool, on_text: Callable[[str], None] | None = None, *,
     on_complete: Callable[[], None] | None = None,
-  ) -> None:
+  ) -> str | None:
     if enabled == self._recording:
-      return
+      return None
+    notice = None
     self._recording_id += 1
     if enabled:
       if on_text is None:
         raise ValueError("Recording requires a transcript callback.")
       if self._transcript is None:
-        from .meeting_transcription import LocalMeetingTranscript
+        from .meeting_transcription import LocalMeetingTranscript, LocalTranscriptionUnavailable
 
         try:
           self._transcript = LocalMeetingTranscript()
-        except (OSError, RuntimeError, ValueError):
-          # No PCM was accepted for this interval, and the call stays open.
-          if on_complete is not None:
+        except LocalTranscriptionUnavailable as exc:
+          log.warning("Muting Lark meeting without local transcription: %s", exc)
+          notice = f"已静音，静音期间不会转写。{exc}"
+        finally:
+          if self._transcript is None and on_complete is not None:
             on_complete()
-          raise
-      self._recording_callbacks[self._recording_id] = (on_text, on_complete)
+      if self._transcript is not None:
+        self._recording_callbacks[self._recording_id] = (on_text, on_complete)
     else:
       # A lost barrier response leaves the browser recording and isolated.
       try:
@@ -183,6 +186,7 @@ class LarkVoiceBridge:
       # media state cannot be confirmed instead of assuming it is muted.
       await self.close()
       raise RuntimeError("语音开关状态未确认，已关闭会议语音连接。") from exc
+    return notice
 
   async def _apply_recording(self, enabled: bool, *, prepare: bool = False) -> None:
     reply = asyncio.get_running_loop().create_future()
@@ -193,6 +197,8 @@ class LarkVoiceBridge:
         request: dict[str, str | int | bool] = {"recordingId": self._recording_id, "recording": enabled}
         if prepare:
           request["prepareUnmute"] = True
+        elif enabled and self._recording_id not in self._recording_callbacks:
+          request["captureAudio"] = False
         await self._write(request)
         response = await reply
     finally:
@@ -416,11 +422,11 @@ class _TurnJoinTool:
   async def set_recording_only(
     self, enabled: bool, on_text: Callable[[str], None] | None = None, *,
     on_complete: Callable[[], None] | None = None,
-  ) -> None:
+  ) -> str | None:
     async with self._bridge_lock:
       if self.bridge is None:
         raise RuntimeError("The meeting audio connection ended.")
-      await self.bridge.set_recording_only(enabled, on_text, on_complete=on_complete)
+      return await self.bridge.set_recording_only(enabled, on_text, on_complete=on_complete)
 
   async def finish_recording(self) -> bool:
     return await self.bridge.finish_recording() if self.bridge is not None else False
