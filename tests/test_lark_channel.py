@@ -1498,7 +1498,7 @@ def test_oversized_voice_text_reply_is_split_under_its_source_message():
   ]
 
 
-def test_short_meeting_transcript_is_literal_and_folded_in_its_original_topic():
+def _send_short_meeting_transcript():
   ch = _entity_channel(chat_mode="topic")
   ch._reply_anchor = "om_later_topic"
   source = IncomingMessage(chat_id=ch.chat_id, message_id="om_meeting_invite")
@@ -1512,16 +1512,39 @@ def test_short_meeting_transcript_is_literal_and_folded_in_its_original_topic():
     )) == "om_record"
 
   assert send.await_args.kwargs == {"anchor": source.message_id, "chat_id": ch.chat_id}
-  card = send.await_args.args[0]
+  reply.assert_not_awaited()
+  return send.await_args.args[0]
+
+
+def test_short_meeting_transcript_is_visible_as_literal_text_in_its_original_topic():
+  card = _send_short_meeting_transcript()
   assert card["header"]["title"]["content"] == "语音对话记录"
-  details, status, fold = card["body"]["elements"]
+  details, status, transcript = card["body"]["elements"]
   assert "870636296" in details["text"]["content"]
   assert "中断" in status["content"]
-  assert fold["tag"] == "collapsible_panel" and fold["expanded"] is False
-  assert fold["elements"][0]["text"] == {
-    "tag": "plain_text", "content": "会议方　**你好**\n\nNemo　听见了",
+  assert transcript == {
+    "tag": "div",
+    "text": {"tag": "plain_text", "content": "会议方　**你好**\n\nNemo　听见了"},
   }
-  reply.assert_not_awaited()
+
+
+def test_control_folded_meeting_transcript_hides_the_reply_text(monkeypatch):
+  def build_folded_card(*args, **kwargs):
+    card = cards.build_meeting_transcript_card(*args, **kwargs)
+    elements = card["body"]["elements"]
+    elements[-1] = {
+      "tag": "collapsible_panel",
+      "expanded": False,
+      "header": {"title": {"tag": "plain_text", "content": "展开转写"}},
+      "elements": [elements[-1]],
+    }
+    return card
+
+  monkeypatch.setattr("nemo.lark_channel.build_meeting_transcript_card", build_folded_card)
+  *_, transcript = _send_short_meeting_transcript()["body"]["elements"]
+  assert "text" not in transcript
+  assert transcript["expanded"] is False
+  assert transcript["elements"][0]["text"]["content"] == "会议方　**你好**\n\nNemo　听见了"
 
 
 def test_long_meeting_transcript_sends_ordered_replies_under_one_group_card():
@@ -3289,8 +3312,9 @@ def test_live_meeting_transcript_updates_the_same_card_with_literal_text():
       final_elements = update.call_args.args[1]["body"]["elements"]
       assert "未定稿" in final_elements[1]["content"]
       assert "还没定稿" not in json.dumps(final_elements, ensure_ascii=False)
-      final_panel = final_elements[2]
-      assert final_panel["elements"][0]["text"]["content"] == "会议方　**整句**"
+      assert final_elements[2] == {
+        "tag": "div", "text": {"tag": "plain_text", "content": "会议方　**整句**"},
+      }
 
   asyncio.run(run())
 

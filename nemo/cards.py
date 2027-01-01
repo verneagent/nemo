@@ -3371,17 +3371,9 @@ def build_meeting_transcript_card(
   if unfinished:
     elements.append(_note_element("通话结束时还有未定稿的语音，以下仅保留已完成的转写。"))
   if live:
-    elements.append({"tag": "div", "text": {
-      "tag": "plain_text", "content": (transcript + ("\n\n" if transcript and draft else "") + draft)
-      or "等待通话转写…",
-    }})
-  elif transcript:
-    elements.append({
-      "tag": "collapsible_panel",
-      "expanded": False,
-      "header": {"title": {"tag": "plain_text", "content": "展开转写"}},
-      "elements": [{"tag": "div", "text": {"tag": "plain_text", "content": transcript}}],
-    })
+    transcript = "\n\n".join(filter(None, (transcript, draft))) or "等待通话转写…"
+  if transcript:
+    elements.append({"tag": "div", "text": {"tag": "plain_text", "content": transcript}})
   elif delivering:
     elements.append(_note_element(f"正在发送完整记录，共 {reply_count} 条。"))
   elif delivered_count is not None and delivered_count < reply_count:
