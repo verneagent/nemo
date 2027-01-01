@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 import shutil
@@ -226,6 +227,16 @@ def native_prompt_command(text: str, agent: str) -> str | None:
 # Each handler returns (handled: bool, response_text: str | None).
 # If handled=True the main loop skips SDK processing.
 # Special responses starting with __ are action codes handled by agent.py.
+
+
+async def dispatch_message(
+  text: str, ctx: AgentContext, *, internal: bool = False,
+) -> tuple[bool, str | None]:
+  # A submitted model picker can query the backend CLI. Keep its validation
+  # on a worker even if the earlier card validation could not cache a result.
+  if internal and re.match(r"^\s*/model\s+\S", text, flags=re.IGNORECASE):
+    return await asyncio.to_thread(try_dispatch, text, ctx, internal=internal)
+  return try_dispatch(text, ctx, internal=internal)
 
 
 def try_dispatch(
