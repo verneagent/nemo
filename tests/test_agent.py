@@ -831,7 +831,7 @@ def test_meeting_requests_queued_during_a_turn_keep_their_own_messages():
   first = _command_message("first", "om_first")
   native = replace(first, message_id="om_native", msg_type="video_chat",
                    text="[video_chat message]")
-  explicit = _command_message("/meeting join 870636296", "om_explicit")
+  explicit = _command_message("请加入会议 870636296", "om_explicit")
   last = _command_message("last", "om_last")
   merged, separate = _merge_pending(
     [first, native, explicit, last], separate={native.message_id, explicit.message_id},
