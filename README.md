@@ -84,11 +84,15 @@ Install the optional detector in the same environment as Nemo with
 If the detector is missing, a protected meeting reports the dependency and keeps its audio private.
 
 Once Codex meeting audio connects, the Working card shows **Leave** and **Mute**.
-Mute switches Nemo to local transcription. Nemo stays in the meeting, silences its
-microphone and cues, and keeps the meeting audio out of Codex. Text goes to the
-meeting transcript card. **Unmute** restores the chat's wake-phrase policy.
-Local transcription requires `whisper-cli` on the Nemo daemon's `PATH` and
-`NEMO_MEETING_WHISPER_MODEL` set to the path of a local multilingual whisper.cpp model.
+**Mute** keeps Nemo in the meeting, silences its microphone and cues, and keeps
+meeting audio out of Codex. For local transcription, install `whisper-cli` on
+the Nemo daemon's `PATH` and put the multilingual `ggml-small.bin` model at
+`~/.nemo/models/whisper/ggml-small.bin`. All Nemo chats running under that host
+account share the model. Set `NEMO_MEETING_WHISPER_MODEL` in a daemon's
+environment to use a different local multilingual whisper.cpp model.
+Transcribed text goes to the meeting transcript card. Without the local
+dependencies, Nemo discards the muted audio and tells the chat. **Unmute**
+restores the chat's wake-phrase policy.
 
 ### Coding agents
 

@@ -203,7 +203,7 @@ def test_control_browser_launch_without_virtual_output_flag(tmp_path):
 
 def _exercise_browser_voice_shutdown(
   tmp_path, *, leave_control=True, record_only=False, wake_audio=False, muted_microphone=False,
-  legacy_microphone_lookup=False, snapshot=False,
+  legacy_microphone_lookup=False, snapshot=False, capture_audio=True,
 ):
   node = shutil.which("node")
   if node is None:
@@ -220,7 +220,7 @@ def _exercise_browser_voice_shutdown(
     const { appendFileSync } = require('node:fs');
     const record = action => appendFileSync(process.env.NEMO_TEST_GUEST_ACTIONS, action + '\\n');
     let url, browserClosed, waitingForClose, confirmVisible = false, inMeeting = false;
-    let waits = 0, recording = false, captureId;
+    let waits = 0, recording = false, captureId, capturingAudio = false;
     let microphoneMuted = process.env.NEMO_TEST_MUTED_MICROPHONE === '1';
     const bindings = new Map();
     const action = (role, name, visible, click) => ({role, name, visible, click});
@@ -304,14 +304,14 @@ def _exercise_browser_voice_shutdown(
         }
         if (Number.isInteger(argument?.recordingId) || fn.toString().includes('setRecording(0')) {
           globalThis.window = {nemoMeetingAudio: {
-            async setRecording(recordingId, enabled) {
-              if (!enabled && recording) {
+            async setRecording(recordingId, enabled, _closing, _prepareUnmute, captureAudio = true) {
+              if (!enabled && !recording) return;
+              if (!enabled && capturingAudio) {
                 await bindings.get('nemoRecordingFrame')({frame}, 'AQA=', captureId, true);
                 record('flushed recording');
-              } else if (!enabled) {
-                return;
               }
               recording = enabled;
+              capturingAudio = enabled && captureAudio;
               captureId = recordingId;
               return { recordingId, recording, generation: 3 };
             },
@@ -366,13 +366,6 @@ def _exercise_browser_voice_shutdown(
         process.stdin.write(b'{"sdp":"v=answer"}\n')
         await process.stdin.drain()
         assert json.loads(await process.stdout.readline()) == {"status": "connected"}
-        if snapshot:
-          path = tmp_path / "frame.jpg"
-          process.stdin.write(json.dumps({"snapshotId": 1, "snapshotPath": str(path)}).encode() + b"\n")
-          await process.stdin.drain()
-          assert json.loads(await process.stdout.readline()) == {"snapshotId": 1, "captured": True}
-          assert path.read_bytes() == b"decoded frame"
-          assert (path.stat().st_mode & 0o777) == 0o600
         if wake_audio:
           packet = json.loads(await process.stdout.readline())
           assert packet == {"wakeAudio": "AEA=", "awake": False, "generation": 0, "capturedAt": 4800}
@@ -384,16 +377,27 @@ def _exercise_browser_voice_shutdown(
           await process.stdin.drain()
           assert json.loads(await process.stdout.readline()) == {"policyId": 2, "generation": 2}
         if record_only:
-          process.stdin.write(b'{"recordingId":1,"recording":true}\n')
+          request = {"recordingId": 1, "recording": True}
+          if not capture_audio:
+            request["captureAudio"] = False
+          process.stdin.write(json.dumps(request).encode() + b"\n")
           await process.stdin.drain()
           assert json.loads(await process.stdout.readline()) == {
             "recordingId": 1, "recording": True, "generation": 3,
           }
+        if snapshot:
+          path = tmp_path / "frame.jpg"
+          process.stdin.write(json.dumps({"snapshotId": 1, "snapshotPath": str(path)}).encode() + b"\n")
+          await process.stdin.drain()
+          assert json.loads(await process.stdout.readline()) == {"snapshotId": 1, "captured": True}
+          assert path.read_bytes() == b"decoded frame"
+          assert (path.stat().st_mode & 0o777) == 0o600
         process.stdin.close()
-        if record_only:
+        if record_only and capture_audio:
           assert json.loads(await process.stdout.readline()) == {
             "recordingAudio": "AQA=", "captureId": 1, "final": True,
           }
+        if record_only:
           assert json.loads(await process.stdout.readline()) == {
             "recordingId": 0, "recording": False, "generation": 3,
           }
@@ -416,6 +420,12 @@ def test_stopping_voice_leaves_the_meeting_before_closing_the_browser(tmp_path):
 
 def test_browser_bridge_writes_a_requested_frame_before_leaving(tmp_path):
   actions, errors = _exercise_browser_voice_shutdown(tmp_path, snapshot=True)
+  assert actions == ["left meeting", "closed browser"]
+  assert errors == ""
+
+
+def test_browser_bridge_captures_a_frame_while_muted_without_capturing_audio(tmp_path):
+  actions, errors = _exercise_browser_voice_shutdown(tmp_path, record_only=True, snapshot=True, capture_audio=False)
   assert actions == ["left meeting", "closed browser"]
   assert errors == ""
 
@@ -775,7 +785,7 @@ def test_control_without_live_policy_messages_audio_keeps_passing_through():
   assert result == {"levels": [[0.25, 0.5]] * 5, "ids": [], "packets": 0}
 
 
-def _recording_worklet_levels(*, bypass_recording_gate=False, bypass_unmute_barrier=False):
+def _recording_worklet_levels(*, bypass_recording_gate=False, bypass_unmute_barrier=False, capture_audio=True):
   node = shutil.which("node")
   if node is None:
     pytest.skip("Node.js is required to exercise recording-only audio")
@@ -802,7 +812,7 @@ def _recording_worklet_levels(*, bypass_recording_gate=False, bypass_unmute_barr
       return output[0];
     };
     const levels = [chunk()];
-    send({recordingId: 1, recording: true});
+    send({recordingId: 1, recording: true, captureAudio: process.argv[5] === 'true'});
     levels.push(chunk());
     send({command: 'policy', policyId: 1, requireWake: false});
     levels.push(chunk());
@@ -825,7 +835,7 @@ def _recording_worklet_levels(*, bypass_recording_gate=False, bypass_unmute_barr
   worklet = Path(meeting_voice.__file__).with_name("meeting_wake.mjs")
   result = subprocess.run(
     [node, "--input-type=module", "-e", script, "recording-gate", str(worklet),
-     str(bypass_recording_gate).lower(), str(bypass_unmute_barrier).lower()],
+     str(bypass_recording_gate).lower(), str(bypass_unmute_barrier).lower(), str(capture_audio).lower()],
     capture_output=True, text=True, timeout=10, check=True,
   )
   return json.loads(result.stdout)
@@ -848,23 +858,107 @@ def test_control_without_unmute_barrier_passes_speech_before_preparation():
   assert result["levels"][4] == 0.25
 
 
-def test_recording_frames_go_to_offline_whisper_and_are_drained_at_hangup(monkeypatch, tmp_path):
+def test_muted_worklet_discards_audio_when_capture_is_disabled():
+  assert _recording_worklet_levels(capture_audio=False) == {
+    "levels": [0.25, 0, 0, 0, 0, 0, 0.25, 0, 0],
+    "packets": [1920], "acknowledgements": [1, 2, 2, 3, 0],
+  }
+
+
+def _meeting_without_whisper(monkeypatch, tmp_path):
+  monkeypatch.setenv("PATH", str(tmp_path))
+  monkeypatch.delenv("NEMO_MEETING_WHISPER_MODEL", raising=False)
+  bridge = meeting_voice.LarkVoiceBridge(LINK)
+  sent = []
+
+  async def write(frame):
+    sent.append(frame)
+    bridge._recording_reply.set_result({
+      "generation": len(sent), "recording": frame["recording"],
+      "prepared": frame.get("prepareUnmute", False),
+    })
+
+  monkeypatch.setattr(bridge, "_write", write)
+  return bridge, sent
+
+
+def test_missing_whisper_still_mutes_without_capturing_audio(monkeypatch, tmp_path):
+  bridge, sent = _meeting_without_whisper(monkeypatch, tmp_path)
+  on_text = Mock()
+  on_complete = Mock()
+
+  async def run():
+    notice = await bridge.set_recording_only(True, on_text, on_complete=on_complete)
+    assert notice.startswith("已静音，静音期间不会转写。")
+    assert "whisper-cli" in notice
+    assert bridge._recording
+    assert await bridge.set_recording_only(False) is None
+    assert not bridge._recording
+
+  asyncio.run(run())
+  assert sent == [
+    {"recordingId": 1, "recording": True, "captureAudio": False},
+    {"recordingId": 2, "recording": True, "prepareUnmute": True},
+    {"recordingId": 2, "recording": False},
+  ]
+  on_text.assert_not_called()
+  on_complete.assert_called_once_with()
+
+
+def test_control_without_missing_whisper_fallback_leaves_meeting_unmuted(monkeypatch, tmp_path):
+  bridge, sent = _meeting_without_whisper(monkeypatch, tmp_path)
+  original = meeting_transcription.LocalMeetingTranscript
+
+  def rejects_missing_dependencies():
+    try:
+      return original()
+    except meeting_transcription.LocalTranscriptionUnavailable as exc:
+      raise RuntimeError(str(exc)) from exc
+
+  monkeypatch.setattr(meeting_transcription, "LocalMeetingTranscript", rejects_missing_dependencies)
+  with pytest.raises(RuntimeError, match="本地转写需要 whisper-cli"):
+    asyncio.run(bridge.set_recording_only(True, Mock()))
+  assert not bridge._recording
+  assert sent == []
+
+
+def _shared_whisper_model(monkeypatch, tmp_path):
+  shared_model = tmp_path / "models" / "whisper" / "ggml-small.bin"
+  shared_model.parent.mkdir(parents=True)
+  shared_model.touch()
+  monkeypatch.setattr(meeting_transcription, "_DEFAULT_MODEL_PATH", shared_model)
+  return shared_model
+
+
+def test_control_without_shared_model_lookup_requires_an_environment_override(monkeypatch, tmp_path):
+  _shared_whisper_model(monkeypatch, tmp_path)
+  monkeypatch.setattr(meeting_transcription, "_DEFAULT_MODEL_PATH", tmp_path / "unconfigured.bin")
+  monkeypatch.setattr(meeting_transcription.shutil, "which", lambda _: "/test/whisper-cli")
+  with pytest.raises(meeting_transcription.LocalTranscriptionUnavailable, match="本地多语言模型"):
+    meeting_transcription.LocalMeetingTranscript()
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_recording_frames_go_to_offline_whisper_and_are_drained_at_hangup(monkeypatch, tmp_path, override):
+  model = _shared_whisper_model(monkeypatch, tmp_path)
+  if override:
+    model = tmp_path / "custom.bin"
+    model.touch()
+    monkeypatch.setenv("NEMO_MEETING_WHISPER_MODEL", str(model))
   executable = tmp_path / "whisper-cli"
-  executable.write_text(f"#!{sys.executable}\n" + """
+  executable.write_text(f"#!{sys.executable}\nexpected_model = {str(model.resolve())!r}\n" + """
 import sys
 from pathlib import Path
 import wave
 args = sys.argv
+assert args[args.index('-m') + 1] == expected_model
 with wave.open(args[args.index('-f') + 1]) as audio:
     assert (audio.getnchannels(), audio.getsampwidth(), audio.getframerate()) == (1, 2, 16000)
     assert audio.readframes(10) == b'\\x01\\x00' * 10
 Path(args[args.index('-of') + 1] + '.txt').write_text('仅在本地转写')
 """, encoding="utf-8")
   executable.chmod(0o700)
-  model = tmp_path / "model.bin"
-  model.touch()
   monkeypatch.setenv("PATH", str(tmp_path))
-  monkeypatch.setenv("NEMO_MEETING_WHISPER_MODEL", str(model))
 
   async def run():
     bridge = meeting_voice.LarkVoiceBridge(LINK)
@@ -880,7 +974,7 @@ Path(args[args.index('-of') + 1] + '.txt').write_text('仅在本地转写')
       assert await written.get() == {"recordingId": 1, "recording": True}
       assert not mute.done()
       received.put_nowait({"recordingId": 1, "recording": True, "generation": 1})
-      await mute
+      assert await mute is None
       received.put_nowait({
         "recordingAudio": base64.b64encode(b"\x01\x00" * 10).decode(), "captureId": 1, "final": True,
       })

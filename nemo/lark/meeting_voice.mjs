@@ -391,7 +391,7 @@ export function installMeetingMedia({ wakeModule = '', requireWake = false } = {
 
   window.nemoMeetingAudio = {
     captureMeetingFrame,
-    async setRecording(recordingId, enabled, closing = false, prepareUnmute = false) {
+    async setRecording(recordingId, enabled, closing = false, prepareUnmute = false, captureAudio = true) {
       if (!wakeInput) throw new Error('The meeting audio gate is unavailable.');
       if (closing && !recording && !recordingChange) return;
       if (enabled || closing) {
@@ -400,7 +400,7 @@ export function installMeetingMedia({ wakeModule = '', requireWake = false } = {
       recordingChange?.reject(new Error('Recording mode was superseded.'));
       return new Promise((resolve, reject) => {
         recordingChange = { id: recordingId, resolve, reject, closing, prepareUnmute };
-        wakeInput.port.postMessage({ recordingId, recording: enabled, closing, prepareUnmute });
+        wakeInput.port.postMessage({ recordingId, recording: enabled, closing, prepareUnmute, captureAudio });
       });
     },
     setWakePolicy(policyId, requireWake) {
@@ -841,7 +841,7 @@ async function run(input) {
       try {
         const {
           sdp, activity, detail, gate, generation, capturedAt, policyId, requireWake,
-          recordingId, recording, prepareUnmute, snapshotId, snapshotPath,
+          recordingId, recording, prepareUnmute, captureAudio, snapshotId, snapshotPath,
         } = JSON.parse(line);
         if (typeof sdp === 'string') acceptAnswer(sdp);
         if (Number.isInteger(snapshotId) && typeof snapshotPath === 'string') {
@@ -853,9 +853,9 @@ async function run(input) {
         }
         if (Number.isInteger(recordingId) && typeof recording === 'boolean') {
           void page.evaluate(
-            ({recordingId, recording, prepareUnmute}) =>
-              window.nemoMeetingAudio.setRecording(recordingId, recording, false, prepareUnmute),
-            { recordingId, recording, prepareUnmute: prepareUnmute === true },
+            ({recordingId, recording, prepareUnmute, captureAudio}) =>
+              window.nemoMeetingAudio.setRecording(recordingId, recording, false, prepareUnmute, captureAudio),
+            { recordingId, recording, prepareUnmute: prepareUnmute === true, captureAudio: captureAudio !== false },
           ).then(send, error => send({ recordingId, prepared: prepareUnmute === true, recordingError: error.message }));
         }
         if (gate === 'wake' || gate === 'extend' || gate === 'lock') {
