@@ -14,16 +14,9 @@ import wave
 from pathlib import Path
 
 
-def stereo_pcm(pcm: bytes) -> bytes:
-    """Use opposite polarity on the two channels, as tested on macOS."""
-    import numpy as np
-
-    samples = np.frombuffer(pcm, dtype="<i2").astype(float)
-    left = np.int16(np.tanh(samples / 7000) * 29000)
-    return np.column_stack((left, -left)).tobytes()
-
-
 def read_question(path: Path) -> bytes:
+    from nemo.doubao_pcm import stereo_pcm
+
     with wave.open(str(path), "rb") as wav:
         if wav.getparams()[:3] != (1, 2, 48000) or not wav.getnframes():
             raise ValueError(f"{path} requires nonempty mono 48 kHz PCM16")

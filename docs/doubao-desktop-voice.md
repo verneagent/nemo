@@ -17,9 +17,36 @@
 4. 对照浮窗、实际听到的声音和 CLI 导出。红色叉挂断后确认设备释放，恢复原麦克风。不要在通话中切回实体麦克风。
 
 ```sh
-python3 scripts/probe_doubao_desktop.py count.wav interrupt.wav --gap 3
+python3 -m scripts.probe_doubao_desktop count.wav interrupt.wav --gap 3
 ```
 
 ## 后续验收
 
 Guest 远端混音转单声道后分成相反极性的左右声道送入虚拟设备。回程须隔离豆包进程的声音，避免把系统通知、其他应用或原问题送回会议。验证并发收发、无回声、打断、设备断开及挂断清理。工具调用另行验证身份、工作目录、权限和取消机制。
+
+## 本地 WebRTC 原型
+
+在仓库根目录运行。原型依赖 aiortc、numpy 和 sounddevice。
+
+```sh
+python3 -m pytest -q tests/test_doubao_desktop.py
+```
+
+nemo/doubao_desktop.py 使用 VoiceBridge 的 SDP 接口。exchange 测试用两台本地 WebRTC 对端分别发送 500 Hz 和 1000 Hz，验证会议音频的反相编码和回传方向。bridge_desktop 需要调用方传入独立的豆包播放音轨。没有绑定系统混音，也未注册为可选运行模式。还需验证真实豆包进程采集，实现会话校验、唤醒状态同步和通话生命周期管理。不要将测试音轨当作真实通话验证。
+
+## macOS 进程音频回传
+
+在 macOS 14.2 及以上、安装了对应 SDK 的开发机上编译。系统可能要求允许录制系统音频。
+
+```sh
+out=$(mktemp -d)
+clang -fobjc-arc -Wall -Werror -mmacosx-version-min=14.2 \
+  -framework Foundation -framework CoreAudio scripts/doubao_capture.m \
+  -o "$out/doubao_capture"
+```
+
+在启动原生通话并核对会话后，把上一步生成的可信可执行文件绝对路径传给 run_desktop(guest, helper)。调用方负责启动和挂断豆包以及关闭 Guest。不要从会议消息接收可执行文件路径。采集器只选择 /Applications/Doubao.app 内正在使用音频输入的唯一 Doubao Browser Helper。找不到或有多个候选时停止。进程级采集无法区分同一进程内的多个音源，测试时关闭其他豆包音频功能。不要在未验证会话和回传来源时接入真实会议。
+
+采集器使用 Core Audio 私有进程 tap，标准输出首行为采样率，随后是单声道 float32 PCM。Python 接收端按 20 毫秒拆帧，最多保留最近 5 帧。采集断开时结束桥接，无系统混音后备。
+
+本机验证用测试进程替代豆包的进程选择步骤。两个进程同时向 BlackHole 2ch 发送 500 Hz 和 1000 Hz，采集前者。经过实际 Core Audio tap、Python 音轨和本地 WebRTC 编解码后，三次抽样峰值均为 500 Hz。此实验没有验证豆包实际播放进程与收音进程是否一致，也没有加入飞书。
