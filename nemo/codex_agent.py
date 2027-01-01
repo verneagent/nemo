@@ -765,10 +765,10 @@ class CodexCodingAgent(CodingAgent):
         if method == "thread/realtime/sdp" and isinstance(sdp, str) and sdp:
           await bridge.answer(sdp)
           break
+    await self._emit_event(on_event, VoiceMediaStartedEvent())
     await self._emit_event(on_event, ProgressEvent(
       kind="thinking", summary="Voice connected to the current Codex conversation.", first=True,
     ))
-    await self._emit_event(on_event, VoiceMediaStartedEvent())
     await self._wait_for_voice_end(connection, active, bridge, on_event)
 
   async def _voice_notification(
@@ -849,18 +849,7 @@ class CodexCodingAgent(CodingAgent):
           await asyncio.gather(delivery, return_exceptions=True)
           raise
 
-    async def interrupt_for_wake() -> None:
-      turn_id = voice.active_turn_id
-      if not turn_id or not voice.ready:
-        return
-      try:
-        await connection.request("turn/interrupt", {
-          "threadId": active.thread_id, "turnId": turn_id,
-        }, timeout=1)
-      except (AppServerError, AppServerDisconnected, TimeoutError) as exc:
-        log.debug("Could not interrupt Codex voice turn for the wake word: %s", exc)
-
-    media = asyncio.create_task(bridge.wait_closed(interrupt_for_wake))
+    media = asyncio.create_task(bridge.wait_closed())
     realtime = asyncio.create_task(drain_realtime())
     try:
       done, _ = await asyncio.wait({media, realtime}, return_when=asyncio.FIRST_COMPLETED)
@@ -943,7 +932,12 @@ class CodexCodingAgent(CodingAgent):
             await voice.set_activity("completed" if status == "completed" else "failed")
         typed = voice.text_turns.pop(turn_id, None)
         answer = typed.answer if typed is not None else voice.unbound_answers.pop(turn_id, "")
-        text = (answer or "这条文字请求已处理。") if status == "completed" else "这条文字请求未能完成。"
+        if status == "completed":
+          text = answer or "这条文字请求已处理。"
+        elif status == "interrupted":
+          text = "这条文字请求已中断。"
+        else:
+          text = "这条文字请求未能完成。"
         if typed is not None:
           await self._emit_event(on_event, VoiceTextReplyEvent(typed.source_message_id, text))
         elif voice.start_calls:

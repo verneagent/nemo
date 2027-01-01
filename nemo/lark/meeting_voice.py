@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 import json
 import logging
@@ -19,10 +19,12 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
   from ..coding_agent import VoiceProgress
+  from .meeting_transcription import LocalMeetingTranscript
   from .meeting_wake import MeetingWakeDetector
 
 
 log = logging.getLogger(__name__)
+_RECORDING_ACK_TIMEOUT = 3
 
 
 class LarkVoiceBridge:
@@ -32,9 +34,17 @@ class LarkVoiceBridge:
     self._wake_detector: MeetingWakeDetector | None = None
     self._spoken_generation: int | None = None
     self._last_spoken_generation = -1
+    self._last_opened_generation = -1
     self._policy_generation = 0
     self._policy_id = 0
     self._policy_reply: asyncio.Future[dict[str, object]] | None = None
+    self._recording = False
+    self._recording_id = 0
+    self._recording_reply: asyncio.Future[dict[str, object]] | None = None
+    self._recording_preparing = False
+    self._recording_callbacks: dict[int, tuple[Callable[[str], None], Callable[[], None] | None]] = {}
+    self._transcript: LocalMeetingTranscript | None = None
+    self._capture_ended = asyncio.Event()
     self._process: asyncio.subprocess.Process | None = None
     self._frames: asyncio.Queue[dict[str, object] | Exception] = asyncio.Queue(maxsize=32)
     self._reader: asyncio.Task[None] | None = None
@@ -122,6 +132,67 @@ class LarkVoiceBridge:
     except (OSError, RuntimeError, TimeoutError) as exc:
       log.debug("Could not update the Lark meeting status video: %s", exc)
 
+  async def set_recording_only(
+    self, enabled: bool, on_text: Callable[[str], None] | None = None, *,
+    on_complete: Callable[[], None] | None = None,
+  ) -> None:
+    if enabled == self._recording:
+      return
+    self._recording_id += 1
+    if enabled:
+      if on_text is None:
+        raise ValueError("Recording requires a transcript callback.")
+      if self._transcript is None:
+        from .meeting_transcription import LocalMeetingTranscript
+
+        try:
+          self._transcript = LocalMeetingTranscript()
+        except (OSError, RuntimeError, ValueError):
+          # No PCM was accepted for this interval, and the call stays open.
+          if on_complete is not None:
+            on_complete()
+          raise
+      self._recording_callbacks[self._recording_id] = (on_text, on_complete)
+    else:
+      # A lost barrier response leaves the browser recording and isolated.
+      try:
+        await self._apply_recording(True, prepare=True)
+      except TimeoutError as exc:
+        raise RuntimeError("本地录音尚未确认收尾，Nemo 仍处于静音。") from exc
+    try:
+      await self._apply_recording(enabled)
+    except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
+      # The worklet may already have committed. End the call when the
+      # media state cannot be confirmed instead of assuming it is muted.
+      await self.close()
+      raise RuntimeError("语音开关状态未确认，已关闭会议语音连接。") from exc
+
+  async def _apply_recording(self, enabled: bool, *, prepare: bool = False) -> None:
+    reply = asyncio.get_running_loop().create_future()
+    self._recording_reply = reply
+    self._recording_preparing = prepare
+    try:
+      async with asyncio.timeout(_RECORDING_ACK_TIMEOUT):
+        request: dict[str, str | int | bool] = {"recordingId": self._recording_id, "recording": enabled}
+        if prepare:
+          request["prepareUnmute"] = True
+        await self._write(request)
+        response = await reply
+    finally:
+      self._recording_reply = None
+    generation = response.get("generation")
+    if type(generation) is not int or response.get("recording") is not enabled:
+      raise RuntimeError(str(response.get("recordingError") or "The meeting did not confirm recording mode."))
+    self._recording = enabled
+    self._policy_generation = max(self._policy_generation, generation)
+    self._spoken_generation = None
+
+  async def finish_recording(self) -> bool:
+    if self._transcript is None:
+      return False
+    await self._capture_ended.wait()
+    return await self._transcript.finish() or self._recording
+
   async def _write(self, frame: dict[str, str | int | bool]) -> None:
     process = self._process
     if process is None or process.stdin is None or process.stdin.is_closing():
@@ -140,8 +211,7 @@ class LarkVoiceBridge:
     except (OSError, RuntimeError, TimeoutError) as exc:
       log.debug("Could not lock the Lark meeting voice input: %s", exc)
 
-  async def wait_closed(self, on_wake: Callable[[], Awaitable[None]]) -> None:
-    last_activation = -1
+  async def wait_closed(self) -> None:
     pending_activation: int | None = None
     while True:
       frame = await self._read()
@@ -149,9 +219,11 @@ class LarkVoiceBridge:
         return
       opened = frame.get("wakeOpened")
       if type(opened) is int:
-        if self._require_wake and opened >= self._policy_generation and opened == pending_activation:
+        if (not self._recording and self._require_wake
+            and opened >= self._policy_generation and opened == pending_activation):
+          self._last_opened_generation = opened
           pending_activation = None
-          await on_wake()
+          log.debug("Lark meeting wake gate opened (generation=%d)", opened)
         continue
       encoded, awake, generation = frame.get("wakeAudio"), frame.get("awake"), frame.get("generation")
       captured_at = frame.get("capturedAt")
@@ -159,7 +231,7 @@ class LarkVoiceBridge:
           or type(generation) is not int or generation < 0 or type(captured_at) is not int):
         raise RuntimeError("Lark meeting voice disconnected.")
       detector = self._wake_detector
-      if not self._require_wake or generation < self._policy_generation:
+      if self._recording or not self._require_wake or generation < self._policy_generation:
         continue
       if detector is None:
         raise RuntimeError("The Lark wake detector is unavailable.")
@@ -167,12 +239,13 @@ class LarkVoiceBridge:
       if len(pcm) != detector.packet_bytes:
         raise RuntimeError("Invalid audio block for local Lark wake detection.")
       command = await asyncio.to_thread(detector.process, pcm, awake=awake, generation=generation)
-      if not self._require_wake or generation < self._policy_generation:
+      if self._recording or not self._require_wake or generation < self._policy_generation:
         continue
       if command == "wake":
-        if generation <= last_activation:
+        if generation <= self._last_opened_generation:
           continue
-        last_activation = generation
+        # The worklet can reject a detection whose audio arrived too late.
+        # Another phrase must be able to open the same closed generation.
         pending_activation = generation
       if awake and command and generation > self._last_spoken_generation:
         self._last_spoken_generation = generation
@@ -186,6 +259,26 @@ class LarkVoiceBridge:
     try:
       while True:
         frame = await self._read_process()
+        if isinstance(recorded := frame.get("recordingAudio"), str):
+          capture_id = frame.get("captureId")
+          if type(capture_id) is int and self._transcript is not None:
+            callbacks = self._recording_callbacks.get(capture_id)
+            if callbacks is not None:
+              on_text, on_complete = callbacks
+              self._transcript.add(base64.b64decode(recorded, validate=True), on_text)
+              if frame.get("final") is True:
+                self._transcript.finish_interval(on_complete)
+                self._recording_callbacks.pop(capture_id, None)
+          continue
+        if type(frame.get("recordingId")) is int:
+          if frame["recordingId"] == 0 and frame.get("recording") is False:
+            self._recording = False  # Browser acknowledged flushing its last packet before Leave.
+          reply = self._recording_reply
+          if (frame["recordingId"] == self._recording_id
+              and frame.get("prepared", False) is self._recording_preparing
+              and reply is not None and not reply.done()):
+            reply.set_result(frame)
+          continue
         if type(frame.get("policyId")) is int:
           reply = self._policy_reply
           if frame["policyId"] == self._policy_id and reply is not None and not reply.done():
@@ -197,9 +290,13 @@ class LarkVoiceBridge:
     except (OSError, RuntimeError, ValueError) as exc:
       await self._frames.put(exc)
     finally:
+      self._capture_ended.set()
       reply = self._policy_reply
       if reply is not None and not reply.done():
         reply.set_result({"policyError": "The meeting audio connection ended."})
+      reply = self._recording_reply
+      if reply is not None and not reply.done():
+        reply.set_result({"recordingError": "The meeting audio connection ended."})
 
   async def _read(self) -> dict[str, object]:
     frame = await self._frames.get()
@@ -287,6 +384,18 @@ class _TurnJoinTool:
       if self.bridge is not None:
         await self.bridge.reconfigure_wake(require_wake=require_wake)
       self._require_wake = require_wake
+
+  async def set_recording_only(
+    self, enabled: bool, on_text: Callable[[str], None] | None = None, *,
+    on_complete: Callable[[], None] | None = None,
+  ) -> None:
+    async with self._bridge_lock:
+      if self.bridge is None:
+        raise RuntimeError("The meeting audio connection ended.")
+      await self.bridge.set_recording_only(enabled, on_text, on_complete=on_complete)
+
+  async def finish_recording(self) -> bool:
+    return await self.bridge.finish_recording() if self.bridge is not None else False
 
   async def _join(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     try:

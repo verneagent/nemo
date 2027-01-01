@@ -46,7 +46,7 @@ nemo --project-dir /path/to/project
 # Specify chat directly
 nemo --chat-id oc_xxx
 
-# Sidecar mode (only respond to @mentions)
+# Sidecar mode (ordinary prompts need an @mention or a reply to Nemo)
 nemo --sidecar --chat-id oc_xxx
 
 # Use a different model
@@ -64,21 +64,31 @@ nemo --provider codex --effort medium
 nemo -v
 ```
 
+Slash commands such as `/help` and `/esc` work with or without @-mentioning Nemo,
+including when `/mention on` is set. To receive unmentioned commands in a group,
+the Lark app needs `im:message.group_msg`. [Lark message permissions](https://open.larkenterprise.com/document/server-docs/im-v1/faq)
+
 ### Lark meeting wake phrases
 
 Meetings in chats with `/mention` off pass audio through as usual. With `/mention` on,
 Nemo waits for **Hi Nemo**, **Hey Nemo**, **你好 Nemo**, or **Nemo Nemo** using a local detector before
-sending meeting audio to Codex. You can pause after the phrase. The window closes when you finish
-speaking your request or after five seconds without speech. Say any wake phrase again to interrupt or
-ask another question.
-Nemo plays a short cue in the meeting when it wakes, then a second cue after its reply or when
-the listening window times out without a request.
+sending meeting audio to Codex. The status video closes its eyes while waiting for a wake phrase
+and opens them when the input window starts. Start your request when Nemo opens its eyes or shows
+**正在听**. The window closes when you finish speaking your request or after five seconds
+without speech. Say any wake phrase again to interrupt or ask another question.
 In an active meeting, `/mention on` closes the input until the next wake phrase and
-`@Nemo /mention off` restores direct input on the same call.
+`/mention off` restores direct input on the same call.
 
 Install the optional detector in the same environment as Nemo with
 `pip install 'captain-nemo[voice-wake]'` (or `pipx inject captain-nemo 'pocketsphinx>=5.1.1,<6'`).
 If the detector is missing, a protected meeting reports the dependency and keeps its audio private.
+
+Once Codex meeting audio connects, the Working card shows **Leave** and **Mute**.
+Mute switches Nemo to local transcription. Nemo stays in the meeting, silences its
+microphone and cues, and keeps the meeting audio out of Codex. Text goes to the
+meeting transcript card. **Unmute** restores the chat's wake-phrase policy.
+Local transcription requires `whisper-cli` on the Nemo daemon's `PATH` and
+`NEMO_MEETING_WHISPER_MODEL` set to the path of a local multilingual whisper.cpp model.
 
 ### Coding agents
 

@@ -39,6 +39,13 @@ class MeetingVoiceTool(Protocol):
 
   async def reconfigure_wake(self, *, require_wake: bool) -> None: ...
 
+  async def set_recording_only(
+    self, enabled: bool, on_text: Callable[[str], None] | None = None, *,
+    on_complete: Callable[[], None] | None = None,
+  ) -> None: ...
+
+  async def finish_recording(self) -> bool: ...
+
 
 @dataclass
 class PendingQuestion:
@@ -174,6 +181,8 @@ class IncomingMessage:
   display_text: str | None = None
   # A batch can mix messages from multiple senders under one display sender.
   is_batch: bool = False
+  # Text explicitly submitted through /queue or /esc and requeued locally.
+  is_command_follow_up: bool = False
 
 
 class Channel(ABC):

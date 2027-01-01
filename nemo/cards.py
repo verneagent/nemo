@@ -1840,28 +1840,28 @@ def _note_element(text: str) -> JsonObject:
   }
 
 
-def _stop_button(chat_id: str = "", action: str = "__stop__") -> JsonObject:
-  """Build a Stop button inside a column_set (Card V2 compatible).
+MEETING_VOICE_ACTION = "meeting_voice:"
 
-  ``action`` is the value the daemon routes on: ``__stop__`` for a main turn,
-  ``fork_stop:<thread_id>`` for a /fork sub-thread so the click interrupts that
-  fork's turn rather than the main one."""
-  return {
-    "tag": "column_set",
-    "flex_mode": "none",
-    "background_style": "default",
-    "columns": [{
-      "tag": "column",
-      "width": "auto",
-      "vertical_align": "top",
-      "elements": [{
-        "tag": "button",
-        "text": {"tag": "plain_text", "content": "Stop"},
-        "type": "danger",
-        "value": {"action": action, "chat_id": chat_id},
-      }],
-    }],
-  }
+
+@dataclass(frozen=True)
+class MeetingControls:
+  token: str
+  recording_only: bool = False
+  revision: int = 0
+
+
+def _stop_button(
+  chat_id: str = "", action: str = "__stop__", *, meeting: MeetingControls | None = None,
+) -> JsonObject:
+  """Render the active turn controls, scoped to a fork or voice session when present."""
+  if meeting is None:
+    return _buttons_row([("Stop", action, "danger")], chat_id)
+  prefix = f"{MEETING_VOICE_ACTION}{meeting.token}:"
+  audio_action = "unmute" if meeting.recording_only else "mute"
+  return _buttons_row([
+    ("Leave", prefix + "leave", "danger"),
+    (audio_action.capitalize(), f"{prefix}{audio_action}:{meeting.revision}", "default"),
+  ], chat_id)
 
 
 def _shell_abort_button(job_id: str, chat_id: str = "") -> JsonObject:
@@ -2336,6 +2336,7 @@ def build_entity_working_card(
   current_tool: str = "",
   chat_id: str = "",
   stop_action: str = "__stop__",
+  meeting: MeetingControls | None = None,
   status_notice: str = "",
   rate_limit_notice: str = "",
   compact_notice: str = "",
@@ -2392,7 +2393,7 @@ def build_entity_working_card(
     "element_id": COMPACT_ELEMENT_ID,
     "content": entity_compact_content(compact_notice),
   })
-  elements.append(_stop_button(chat_id, stop_action))
+  elements.append(_stop_button(chat_id, stop_action, meeting=meeting))
   config = _card_config(elements)
   config["summary"] = {"content": summary or "Working…"}
   return {
@@ -2429,6 +2430,7 @@ def build_working_card(
   current_tool: str = "",
   chat_id: str = "",
   stop_action: str = "__stop__",
+  meeting: MeetingControls | None = None,
   status_notice: str = "",
   rate_limit_notice: str = "",
   compact_notice: str = "",
@@ -2458,6 +2460,7 @@ def build_working_card(
     current_tool=current_tool,
     chat_id=chat_id,
     stop_action=stop_action,
+    meeting=meeting,
     status_notice=status_notice,
     rate_limit_notice=rate_limit_notice,
     compact_notice=compact_notice,

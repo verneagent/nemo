@@ -6,6 +6,7 @@ import os
 import shlex
 import sys
 import urllib.error
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from unittest import mock
 
@@ -844,6 +845,7 @@ def test_meeting_requests_queued_during_a_turn_keep_their_own_messages():
   ("ou_user", False, False, 0, False, ""), ("ou_guest", True, False, 0, False, ""),
   ("ou_user", True, False, 1, True, ""), ("ou_user", True, False, 1, False, "invite"),
   ("ou_user", True, False, 1, False, "on"), ("ou_user", True, False, 1, True, "off"),
+  ("ou_user", True, False, 1, True, "off_bare"),
   ("ou_user", True, False, 1, False, "unavailable"), ("ou_user", True, False, 1, False, "save_error"),
   ("ou_user", True, False, 1, False, "live"),
 ])
@@ -863,12 +865,216 @@ def test_control_without_the_media_started_event_reports_a_connection_setup_fail
   assert notices == ["已加入飞书会议，Codex 语音接通失败。\n\nmedia disconnected"]
 
 
+def _exercise_meeting_controls_and_publication(tmp_path):
+  stop = asyncio.Event()
+  finish_started = asyncio.Event()
+  release_recording = asyncio.Event()
+  next_turn = asyncio.Event()
+  resumed_transcript = asyncio.Event()
+  model_actions = []
+  renders = asyncio.Queue()
+  transcribed = []
+  resumed_snapshots = []
+  live_deliveries = []
+  accepted_old_leave = []
+
+  class MeetingChannel(_QueuedChannel):
+    def meeting_request(self, message, *_args, **_kwargs):
+      from nemo.channel import MeetingContext
+
+      if message.message_id != "om_cmd":
+        return None
+
+      async def prepare():
+        return MeetingContext("Join the meeting", "https://vc-sg.larksuite.com/j/870636296")
+      return prepare
+
+    @asynccontextmanager
+    async def meeting_voice(self, *_args, **_kwargs):
+      record_text = None
+
+      complete_recording = None
+
+      async def set_recording(enabled, on_text=None, *, on_complete=None):
+        nonlocal record_text, complete_recording
+        model_actions.append(enabled)
+        if enabled:
+          record_text = on_text
+          complete_recording = on_complete
+
+      async def finish_recording():
+        finish_started.set()
+        await release_recording.wait()
+        record_text("静音期间只转写")
+        complete_recording()
+        return False
+
+      yield mock.Mock(instruction="Join", bridge=mock.Mock(),
+                      set_recording_only=set_recording, finish_recording=finish_recording)
+
+    async def receive(self, timeout=300):
+      while not self._messages:
+        await asyncio.sleep(0.01)
+      return await super().receive(timeout)
+
+    async def send_turn_card(self, _chat_id, card):
+      renders.put_nowait(dict(_card_buttons(card)))
+      return CardRef("om_working")
+
+    async def update_turn_card(self, ref, card, *, force=False):
+      renders.put_nowait(dict(_card_buttons(card)))
+      return ref
+
+    async def update_meeting_transcript(self, source, _url, _start, segments, drafts, *, delivery, final, incomplete):
+      if final:
+        assert source.message_id == "om_cmd"
+        assert delivery is live_deliveries[-1]
+        transcribed.extend(event.text for event in segments)
+      else:
+        live_deliveries.append(delivery)
+        confirmed, preview = ([event.text for event in events] for events in (segments, drafts))
+        if "解除静音后的发言" in confirmed + preview:
+          resumed_snapshots.append((confirmed, preview))
+          resumed_transcript.set()
+
+  channel = MeetingChannel("oc_test", [_command_message("进来聊两句")])
+
+  def click(action, sender="ou_user"):
+    channel._messages.append(IncomingMessage(
+      event_type="card.action.trigger", chat_id="oc_test", message_id="om_working",
+      operator_id=sender, action_value={"action": action},
+    ))
+
+  async def next_buttons(label):
+    while True:
+      buttons = await renders.get()
+      if label in buttons:
+        return buttons
+
+  class Agent(_FakeAgent):
+    def supports_voice(self):
+      return True
+
+    async def run_turn(self, prompt, emit):
+      if "下一个问题" in prompt:
+        next_turn.set()
+        channel._messages.append(_command_message("/exit", "om_exit"))
+        return 0.0, {}
+      await asyncio.to_thread(emit, ProgressEvent("tool", "join", first=True))
+      return 0.0, {}
+
+    async def run_voice(self, _bridge, emit):
+      assert await next_buttons("Stop") == {"Stop": "__stop__"}
+      await asyncio.to_thread(emit, VoiceMediaStartedEvent())
+      await asyncio.to_thread(emit, ProgressEvent("thinking", "audio connected", first=True))
+      buttons = await next_buttons("Mute")
+      old_leave = buttons["Leave"]
+      click(buttons["Mute"], "ou_stranger")
+      click("meeting_voice:expired:leave")
+      click(buttons["Mute"])
+      click(buttons["Mute"])  # duplicate click from the old render
+      buttons = await next_buttons("Unmute")
+      assert model_actions == [True]
+      emit(VoiceTranscriptEvent("assistant", "旧回复的尾音"))
+      click(buttons["Unmute"])
+      buttons = await next_buttons("Mute")
+      assert model_actions == [True, False]
+      emit(VoiceTranscriptEvent("user", "解除静音后的发言"))
+      await asyncio.wait_for(resumed_transcript.wait(), timeout=2)
+      click(old_leave)
+      try:
+        await asyncio.wait_for(stop.wait(), timeout=0.3)
+      except TimeoutError:
+        accepted_old_leave.append(False)
+        click(buttons["Leave"])
+        await stop.wait()
+      else:
+        accepted_old_leave.append(True)
+      channel._messages.append(_command_message("下一个问题", "om_next"))
+      return 0.0, {}
+
+    async def interrupt(self):
+      model_actions.append("leave")
+      stop.set()
+
+  with mock.patch("nemo.agent.load_credentials", return_value={
+      "app_id": "id", "app_secret": "secret", "email": "user@example.com"}), \
+       mock.patch("nemo.agent.Database", _FakeDB), \
+       mock.patch("nemo.agent.LarkChannel", return_value=channel), \
+       mock.patch("nemo.agent.build_coding_agent", return_value=Agent()), \
+       mock.patch("nemo.group_config.load_config", return_value={}), \
+       mock.patch("nemo.config.load_relay_config", return_value=("", "")), \
+       mock.patch("signal.signal"):
+    async def run():
+      task = asyncio.create_task(main_loop("oc_test", str(tmp_path), "claude-opus-4-6"))
+      try:
+        await asyncio.wait_for(finish_started.wait(), timeout=4)
+        try:
+          await asyncio.wait_for(next_turn.wait(), timeout=1)
+        except TimeoutError:
+          return False
+        return True
+      finally:
+        release_recording.set()
+        assert await asyncio.wait_for(task, timeout=5) == 0
+
+    started_before_transcription = asyncio.run(run())
+  assert model_actions == [True, False, "leave"]
+  return accepted_old_leave, started_before_transcription, transcribed, resumed_snapshots
+
+
+def test_meeting_working_card_leaves_with_the_original_button_and_publishes_in_order(tmp_path):
+  assert _exercise_meeting_controls_and_publication(tmp_path) == (
+    [True], True, ["静音期间只转写", "解除静音后的发言"], [([], ["解除静音后的发言"])],
+  )
+
+
+def test_control_rotating_the_session_token_invalidates_the_original_leave_button(tmp_path, monkeypatch):
+  def rotate(instance, **changes):
+    if isinstance(instance, cards.MeetingControls):
+      changes["token"] = instance.token + "-rotated"
+    return replace(instance, **changes)
+
+  monkeypatch.setattr(nemo.agent.dataclasses, "replace", rotate)
+  old_leave, _, _, _ = _exercise_meeting_controls_and_publication(tmp_path)
+  assert old_leave == [False]
+
+
+def test_control_awaiting_whisper_holds_the_next_chat_turn(tmp_path, monkeypatch):
+  async def wait_for_whisper(ready, publication, *, recording):
+    await ready
+    await publication
+
+  monkeypatch.setattr(nemo.agent, "_settle_meeting_publication", wait_for_whisper)
+  _, started_before_transcription, _, _ = _exercise_meeting_controls_and_publication(tmp_path)
+  assert not started_before_transcription
+
+
+def test_control_appending_whisper_results_on_completion_reorders_the_transcript(tmp_path, monkeypatch):
+  original = nemo.agent._meeting_transcript_segments
+  monkeypatch.setattr(nemo.agent, "_meeting_transcript_segments",
+                      lambda history: original(sorted(history, key=lambda slot: isinstance(slot, nemo.agent._MeetingRecording))))
+  _, _, transcript, _ = _exercise_meeting_controls_and_publication(tmp_path)
+  assert transcript == ["解除静音后的发言", "静音期间只转写"]
+
+
+def test_control_sealing_after_an_open_recording_exposes_a_reorderable_prefix(tmp_path, monkeypatch):
+  monkeypatch.setattr(nemo.agent, "_live_meeting_transcript",
+                      lambda history: (nemo.agent._meeting_transcript_segments(history), []))
+  _, _, transcript, resumed_snapshots = _exercise_meeting_controls_and_publication(tmp_path)
+  assert resumed_snapshots == [(["解除静音后的发言"], [])]
+  assert transcript[0] == "静音期间只转写"
+
+
 def _exercise_operator_meeting_invitation(
     tmp_path, sender, selects_voice, disconnects, expected_calls, need_mention, switch_mention,
 ):
   from contextlib import asynccontextmanager
   from nemo.lark.meetings import MeetingMessages
 
+  mention_on_command = switch_mention == "off"
+  if switch_mention == "off_bare":
+    switch_mention = "off"
   live_card = switch_mention == "live"
   if live_card:
     switch_mention = ""
@@ -971,7 +1177,7 @@ def _exercise_operator_meeting_invitation(
     if switch_mention in {"on", "off", "unavailable", "save_error"}:
       command = _command_message("/mention off" if switch_mention == "off" else "/mention on",
                                  "om_change_during_connect")
-      if switch_mention == "off":
+      if mention_on_command:
         command.text = f"@_user_1 {command.text}"
         command.mentions = [{"key": "@_user_1", "id": "ou_bot"}]
       channel._messages.append(command)
@@ -1518,7 +1724,7 @@ def _text(text: str, n: int):
   )
 
 
-def _run_loop(channel, agent, project_dir):
+def _run_loop(channel, agent, project_dir, *, need_mention=False):
   """Drive one main_loop with the standard stubs; returns (result, send)."""
   send_response = mock.AsyncMock()
   with mock.patch("nemo.agent.load_credentials", return_value={
@@ -1530,7 +1736,7 @@ def _run_loop(channel, agent, project_dir):
        mock.patch("nemo.agent.LarkChannel", return_value=channel), \
        mock.patch("nemo.agent.build_coding_agent", return_value=agent), \
        mock.patch("nemo.agent._send_response", new=send_response), \
-       mock.patch("nemo.group_config.load_config", return_value={}), \
+       mock.patch("nemo.group_config.load_config", return_value={"need_mention": need_mention}), \
        mock.patch("nemo.config.load_relay_config", return_value=("", "")), \
        mock.patch("signal.signal"):
     result = asyncio.run(
@@ -1599,6 +1805,50 @@ class _CancelOnInterruptAgent(_FakeAgent):
     )
     await self._interrupted.wait()
     raise asyncio.CancelledError("SDK turn cancelled")
+
+
+def _run_slash_commands_in_mention_mode(tmp_path, *, active):
+  bot_mention = [{"key": "@_user_1", "id": "ou_bot", "name": "Nemo"}]
+  command = _command_message("/PING", "om_bare")
+  messages = [
+    _command_message("hello teammate", "om_chatter"),
+    _command_message("/unrecognized", "om_unknown"),
+    _command_message("/model/config.json", "om_path"),
+    replace(command, msg_type="interactive", message_id="om_forwarded_card"),
+    replace(command, sender_id="ou_uninvited", message_id="om_unauthorized"),
+    replace(command, parent_id="om_teammate", thread_id="omt_topic",
+            text="/PING\n\n(The user is replying to this earlier message: hello)"),
+    replace(command, text="@_user_1 /ping", mentions=bot_mention, message_id="om_prefix"),
+    replace(command, text="/ping @_user_1", mentions=bot_mention, message_id="om_suffix"),
+    replace(command, text="@_user_1 /exit", mentions=bot_mention, message_id="om_exit"),
+  ]
+  if active:
+    messages.insert(0, replace(command, text="@_user_1 work", mentions=bot_mention,
+                               message_id="om_work"))
+  channel = _SignallingChannel(messages)
+  agent = _CancelOnInterruptAgent()
+  with mock.patch.object(channel, "add_reaction", wraps=channel.add_reaction) as add_reaction:
+    result, send = _run_loop(channel, agent, tmp_path, need_mention=True)
+  assert result == 0
+  assert agent.turns == int(active)
+  assert "Nemo — Stopped" in channel.titles()
+  for call in send.await_args_list:
+    assert "🏓 Pong!" in call.args[2]
+  reacted_ids = {call.args[0] for call in add_reaction.await_args_list}
+  return send.await_count, reacted_ids - {"om_work", "om_exit"}
+
+
+@pytest.mark.parametrize("active", [False, True], ids=["idle", "running"])
+def test_slash_commands_work_with_or_without_bot_mention(tmp_path, active):
+  assert _run_slash_commands_in_mention_mode(tmp_path, active=active) == (
+    3, {"om_bare", "om_prefix", "om_suffix"})
+
+
+@pytest.mark.parametrize("active", [False, True], ids=["idle", "running"])
+def test_control_the_mention_gate_ignores_bare_slash_commands(tmp_path, active):
+  with mock.patch.object(nemo.agent, "_accepts_without_mention", return_value=False):
+    assert _run_slash_commands_in_mention_mode(tmp_path, active=active) == (
+      2, {"om_prefix", "om_suffix"})
 
 
 def test_dissolve_during_a_running_turn_still_dissolves_the_group(tmp_path):
@@ -3147,12 +3397,15 @@ def test_control_only_the_last_answer_reaches_the_done_body(tmp_path):
     "control: without the snapshot the first answer is missing from the body"
 
 
-def test_queue_command_during_turn_bypasses_steering(tmp_path):
-  """`/queue <message>` must wait for the current turn even when the agent can
-  steer plain follow-ups into the active turn."""
+@pytest.mark.parametrize("command, need_mention", [
+  ("/queue", False), ("/queue", True), ("/esc", True),
+])
+def test_explicit_follow_up_during_turn_bypasses_steering(tmp_path, command, need_mention):
+  """An explicit follow-up runs in its own turn, including in mention mode."""
   prompts: list[str] = []
   steered: list[str] = []
-  queue_ack_seen = asyncio.Event()
+  interrupted: list[str] = []
+  finish_first_turn = asyncio.Event()
   turn2_done = asyncio.Event()
 
   class _SteeringAgent(_FakeAgent):
@@ -3163,12 +3416,16 @@ def test_queue_command_during_turn_bypasses_steering(tmp_path):
       steered.append(text)
       return True
 
+    async def interrupt(self):
+      interrupted.append(prompts[-1])
+      finish_first_turn.set()
+
     async def run_turn(self, prompt, on_event):
       prompts.append(prompt)
       if len(prompts) == 1:
         await asyncio.to_thread(lambda: on_event(
           ProgressEvent(kind="tool", summary="Read", first=True)))
-        await queue_ack_seen.wait()
+        await finish_first_turn.wait()
       else:
         await asyncio.to_thread(lambda: on_event(AnswerEvent("queued done")))
         turn2_done.set()
@@ -3178,17 +3435,18 @@ def test_queue_command_during_turn_bypasses_steering(tmp_path):
 
   class _QueueChannel(_QueuedChannel):
     def __init__(self):
+      work = _command_message("work on it", "om_work")
+      if need_mention:
+        work.text = "@_user_1 work on it"
+        work.mentions = [{"key": "@_user_1", "id": "ou_bot"}]
+      follow_up = _command_message(
+        f"{command} handle this later\n\n(The user is replying to this earlier message: hello)",
+        "om_follow_up",
+      )
       super().__init__("oc_test", [
-        IncomingMessage(event_type="im.message.receive_v1", chat_id="oc_test",
-                        sender_id="ou_user", message_id="om_work",
-                        msg_type="text", text="work on it", create_time="1"),
-        IncomingMessage(event_type="im.message.receive_v1", chat_id="oc_test",
-                        sender_id="ou_user", message_id="om_queue",
-                        msg_type="text", text="/queue handle this later",
-                        create_time="2"),
-        IncomingMessage(event_type="im.message.receive_v1", chat_id="oc_test",
-                        sender_id="ou_user", message_id="om_exit",
-                        msg_type="text", text="/exit", create_time="3"),
+        work,
+        follow_up,
+        _command_message("/exit", "om_exit"),
       ])
 
     def push_back(self, message):
@@ -3196,15 +3454,15 @@ def test_queue_command_during_turn_bypasses_steering(tmp_path):
 
     async def receive(self, timeout=300):
       nxt = self._messages[0] if self._messages else None
-      if nxt is not None and nxt.text == "/queue handle this later":
+      if nxt is not None and nxt.message_id == "om_follow_up" and not nxt.is_command_follow_up:
         await asyncio.sleep(0.05)
       if nxt is not None and nxt.text == "/exit":
         await turn2_done.wait()
       return await super().receive(timeout)
 
     async def add_reaction(self, message_id, emoji_type):
-      if message_id == "om_queue" and emoji_type == "OneSecond":
-        queue_ack_seen.set()
+      if command == "/queue" and message_id == "om_follow_up" and emoji_type == "OneSecond":
+        finish_first_turn.set()
       return "r_" + emoji_type.lower()
 
     async def send_card(self, _chat_id, _card):
@@ -3222,14 +3480,16 @@ def test_queue_command_during_turn_bypasses_steering(tmp_path):
        mock.patch("nemo.agent.Database", _FakeDB), \
        mock.patch("nemo.agent.LarkChannel", return_value=channel), \
        mock.patch("nemo.agent.build_coding_agent", return_value=_SteeringAgent()), \
-       mock.patch("nemo.group_config.load_config", return_value={}), \
+       mock.patch("nemo.group_config.load_config", return_value={"need_mention": need_mention}), \
        mock.patch("nemo.config.load_relay_config", return_value=("", "")), \
        mock.patch("signal.signal"):
-    result = asyncio.run(main_loop("oc_test", str(tmp_path), "claude-opus-4-6"))
+    result = asyncio.run(asyncio.wait_for(
+      main_loop("oc_test", str(tmp_path), "claude-opus-4-6"), timeout=5))
 
   assert result == 0
   assert steered == []
-  assert prompts[:2] == ["work on it", "handle this later"]
+  assert ("work on it" in interrupted) == (command == "/esc")
+  assert prompts == ["work on it", "handle this later"]
 
 
 def test_stranded_steer_is_requeued(tmp_path):

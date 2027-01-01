@@ -309,9 +309,8 @@ def _merge_pending(
   text_msgs: list[IncomingMessage] = []
   other_msgs: list[IncomingMessage] = []
   for msg in pending:
-    if _is_user_message_event(msg) and msg.text.strip() and (
-      separate is None or msg.message_id not in separate
-    ):
+    if (_is_user_message_event(msg) and msg.text.strip() and not msg.is_command_follow_up
+        and (separate is None or msg.message_id not in separate)):
       text_msgs.append(msg)
     else:
       other_msgs.append(msg)
@@ -372,6 +371,18 @@ def _in_turn_filtered_out(
   kept = messages.filter_bot_interactions(
     [msg], bot_open_id, is_own_message=is_own_message)
   return not kept
+
+
+def _accepts_without_mention(
+  msg: IncomingMessage, handled: bool, native_prompt: str | None,
+) -> bool:
+  """Accept recognized text commands and the prompts they explicitly enqueue."""
+  return msg.msg_type in ("text", "post") and (
+    handled or native_prompt is not None or msg.is_command_follow_up)
+
+
+def _command_follow_up(msg: IncomingMessage, text: str) -> IncomingMessage:
+  return dataclasses.replace(msg, text=text, display_text=text, is_command_follow_up=True)
 
 
 def _recorded_parent_text(row: JsonObject | None) -> str | None:
@@ -2424,6 +2435,44 @@ def _cancellation_is_ours() -> bool:
   return current is not None and current.cancelling()
 
 
+@dataclasses.dataclass
+class _MeetingRecording:
+  segments: list[VoiceTranscriptEvent] = dataclasses.field(default_factory=list)
+  complete: bool = False
+
+
+type _MeetingTranscriptHistory = list[VoiceTranscriptEvent | _MeetingRecording]
+
+
+def _meeting_transcript_segments(history: _MeetingTranscriptHistory) -> list[VoiceTranscriptEvent]:
+  return [event for slot in history
+          for event in (slot.segments if isinstance(slot, _MeetingRecording) else (slot,))]
+
+
+def _live_meeting_transcript(
+  history: _MeetingTranscriptHistory,
+) -> tuple[list[VoiceTranscriptEvent], list[VoiceTranscriptEvent]]:
+  for index, slot in enumerate(history):
+    if isinstance(slot, _MeetingRecording) and not slot.complete:
+      # A recorder can still append to this slot. Later speech can appear
+      # in the live preview, but sealing it would shift the saved cursor.
+      return (
+        _meeting_transcript_segments(history[:index + 1]),
+        _meeting_transcript_segments(history[index + 1:]),
+      )
+  return _meeting_transcript_segments(history), []
+
+
+async def _settle_meeting_publication(
+  ready: asyncio.Task[None], publication: asyncio.Task[None], *, recording: bool,
+) -> None:
+  # The live card writer still references the current turn. Offline
+  # finalization uses snapshots and can continue after the turn releases it.
+  await ready
+  if not recording:
+    await publication
+
+
 async def _interrupt_and_drain(
   coding_agent: CodingAgent,
   sdk_task: "asyncio.Task[object]",
@@ -2878,6 +2927,7 @@ async def main_loop(
   # fork (which starts a separate SDK subprocess) never blocks the main loop
   # or the in-turn signal watcher. Daemon-scoped so they survive turn ends.
   _fork_tasks: set[asyncio.Task[None]] = set()
+  _meeting_transcript_tasks: set[asyncio.Task[None]] = set()
   _pending_shell_contexts: list[str] = []
 
   def _meeting_prompt(
@@ -3459,16 +3509,19 @@ async def main_loop(
       if not reply.is_internal and _route_fork_message(reply):
         continue
 
-      # need_mention mode: only respond to @mentions and interactions
-      # directed at nemo's own messages (text reply or emoji reaction).
-      # Slash commands must also be @-directed. Replying to *other*
-      # people's messages (quoting a teammate's card while @-ing
-      # another teammate) is not considered bot-directed.
+      # Ordinary prompts require an @mention or a reply to Nemo in this mode.
       addressed = not (need_mention and bot_open_id and not reply.is_internal
                        and not messages.filter_bot_interactions(
                          [reply], bot_open_id, is_own_message=_is_own_message))
+      text = reply.text.strip()
+      user_message = messages.strip_mentions(text, [reply], bot_open_id=bot_open_id)
+      # Topic replies carry an enriched quote after the user's own text.
+      command_text = messages.strip_parent_quote(user_message)
+      handled, response = commands.try_dispatch(command_text, ctx, internal=reply.is_internal)
+      _native_prompt = commands.native_prompt_command(command_text, agent)
       meeting_request = _meeting_prompt(reply, addressed=addressed)
-      if not addressed and meeting_request is None:
+      if (not addressed and meeting_request is None
+          and not _accepts_without_mention(reply, handled, _native_prompt)):
         log.info("Skipping: need_mention on, not bot-directed "
                  "(event=%s parent=%s mentions=%s)",
                  reply.event_type,
@@ -3476,7 +3529,6 @@ async def main_loop(
                  [m.get("id", "")[:10] for m in reply.mentions])
         continue
 
-      text = reply.text.strip()
       if not text and meeting_request is None:
         log.debug("Skipping: empty text")
         continue
@@ -3484,7 +3536,6 @@ async def main_loop(
       meeting = await meeting_request() if meeting_request is not None else None
       if meeting_request is not None and meeting is None:
         continue  # repeated meeting event
-      user_message = messages.strip_mentions(text, [reply], bot_open_id=bot_open_id)
       if meeting is not None and not user_message:
         user_message = meeting.text
       if not user_message:
@@ -3515,13 +3566,6 @@ async def main_loop(
           await channel.remove_reaction(ack_msg_id, ack_reaction_id)
           ack_reaction_id = ""
 
-      # Command dispatch — strip the parent-quote tail first, otherwise
-      # slash commands in topic chats (where every message carries a
-      # root_id) never match because the enriched text looks like
-      # "/mention\n\n(The user is replying…)".
-      handled, response = commands.try_dispatch(
-        messages.strip_parent_quote(user_message), ctx,
-        internal=reply.is_internal)
       if handled:
         if response == "__clear__":
           # Snapshot the active session id BEFORE clearing so /undo-clear
@@ -3572,16 +3616,14 @@ async def main_loop(
           # fresh message so the loop picks it up on the next iteration.
           if response.startswith("__esc__:"):
             follow_up = response.split(":", 1)[1]
-            follow_msg = dataclasses.replace(reply, text=follow_up)
-            channel.push_back(follow_msg)
+            channel.push_back(_command_follow_up(reply, follow_up))
         elif response and response.startswith("__queue__:"):
           # Between turns, /queue is just a clean way to strip the command
           # prefix before the next normal turn. During turns it is handled in
           # the signal watcher and deliberately bypasses steering.
           follow_up = response.split(":", 1)[1]
           if follow_up:
-            follow_msg = dataclasses.replace(reply, text=follow_up)
-            channel.push_back(follow_msg)
+            channel.push_back(_command_follow_up(reply, follow_up))
         elif response and response.startswith("__model_picker__"):
           # `/model [filter]` — send the interactive picker card, with the
           # dropdown narrowed to models matching the filter when one was
@@ -4219,8 +4261,6 @@ async def main_loop(
       # tail, shell context, pacing hint or restart notice prepended (any
       # prefix would make the CLI treat it as prose instead of a local
       # command).
-      _native_prompt = commands.native_prompt_command(
-        messages.strip_parent_quote(user_message), agent)
       if _native_prompt is not None:
         user_message = _native_prompt
 
@@ -4282,6 +4322,7 @@ async def main_loop(
       # would reappear a second after an answer event removed it.
       _turn_status_tool = ""
       _turn_interrupt_phase: str | None = None
+      _meeting_controls: cards.MeetingControls | None = None
       # Latest rendered rate-limit notice for this turn. Persists on the
       # working card and is appended to the timeout error if the turn dies.
       _turn_rate_limit_notice = ""
@@ -4380,6 +4421,7 @@ async def main_loop(
           has_tool_calls=_turn_saw_tool,
           answered_questions=list(channel.turn_ctx.answered_questions),
           pending_question=channel.turn_ctx.pending_question,
+          meeting=_meeting_controls,
           summary=_turn_live.summary or _turn_prompt_summary,
         )
         try:
@@ -4395,7 +4437,7 @@ async def main_loop(
         except Exception as e:
           log.error("Working card error: %s", e)
 
-      def _update_working(force: bool = True, **kwargs):
+      def _update_working(force: bool = True, *, persist: bool = False, **kwargs):
         """Update the working card with current state.
 
         ``force=False`` marks a refresh driven by a progress event (a tool or
@@ -4434,6 +4476,7 @@ async def main_loop(
         ctx_kwargs = {
           "answered_questions": list(channel.turn_ctx.answered_questions),
           "pending_question": channel.turn_ctx.pending_question,
+          "meeting": _meeting_controls,
         }
         ctx_kwargs.update(kwargs)
         active_steps = _turn_steps[_turn_active_start:]
@@ -4509,11 +4552,10 @@ async def main_loop(
 
           prev_id = _turn_card_id
           # A WORKING card, never a final one: every refresh here may be
-          # dropped during a transient edge block, which is fine — the next
-          # event (or the Done card) renders the same newer state. ``force``
-          # on this function is only the local throttle override.
+          # dropped during a transient edge block. Structural changes to
+          # meeting controls also need to land while the model is idle.
           _adopt_turn_card(_await_channel(
-            channel.update_turn_card(_turn_card_ref, card, force=False)))
+            channel.update_turn_card(_turn_card_ref, card, force=persist)))
           if _turn_card_id != prev_id:
             _register_msg(_turn_card_id, chat_id)
             channel.turn_ctx.turn_card_id = _turn_card_id
@@ -4621,6 +4663,7 @@ async def main_loop(
           # card and must not be skipped.
           _update_working(
             force=event.first,
+            persist=event.first and _meeting_controls is not None,
             current_tool=_turn_status_tool or None)
 
         elif isinstance(event, TaskStartedEvent):
@@ -4902,14 +4945,19 @@ async def main_loop(
       voice_url = meeting.voice_url if meeting else ""
       prepared_require_wake = need_mention
       meeting_tool = channel.meeting_voice(voice_url, require_wake=prepared_require_wake) if voice_url else None
-      voice_transcript: list[VoiceTranscriptEvent] = []
+      # Each muted interval reserves a slot before Whisper returns any text.
+      voice_transcript: _MeetingTranscriptHistory = []
       voice_started_at = 0.0
       voice_connected = False
       voice_failed = False
       voice_running = False
       active_voice_tool: MeetingVoiceTool | None = None
+      recording_tool: MeetingVoiceTool | None = None
+      voice_recording = False
       voice_policy_settled: asyncio.Event | None = None
       voice_publish: asyncio.Task[None] | None = None
+      voice_card_ready: asyncio.Task[None] | None = None
+      voice_publication_started = asyncio.Event()
       voice_drafts: dict[tuple[str, str], VoiceTranscriptEvent] = {}
       voice_delivery = MeetingTranscriptDelivery()
       voice_refresh: asyncio.Task[None] | None = None
@@ -4925,23 +4973,31 @@ async def main_loop(
         except Exception as exc:
           log.warning("Voice text reply delivery failed: %s", exc)
 
-      async def _render_voice_transcript(*, final: bool, incomplete: bool = False) -> None:
+      async def _render_voice_transcript(
+        source: IncomingMessage, url: str, started_at: float, delivery: MeetingTranscriptDelivery,
+        segments: list[VoiceTranscriptEvent], drafts: list[VoiceTranscriptEvent], *,
+        final: bool, incomplete: bool = False,
+      ) -> None:
         try:
           await channel.update_meeting_transcript(
-            reply, voice_url, voice_started_at, list(voice_transcript), list(voice_drafts.values()),
-            delivery=voice_delivery, final=final, incomplete=incomplete,
+            source, url, started_at, segments, drafts,
+            delivery=delivery, final=final, incomplete=incomplete,
           )
         finally:
-          for message_id in voice_delivery.new_messages:
-            _register_msg(message_id, chat_id)
-          voice_delivery.new_messages.clear()
+          for message_id in delivery.new_messages:
+            _register_msg(message_id, source.chat_id)
+          delivery.new_messages.clear()
 
       async def _refresh_voice_card() -> None:
         nonlocal voice_dirty
         while voice_dirty and voice_publish is None:
           voice_dirty = False
           try:
-            await _render_voice_transcript(final=False)
+            segments, pending = _live_meeting_transcript(voice_transcript)
+            await _render_voice_transcript(
+              reply, voice_url, voice_started_at, voice_delivery, segments,
+              [*pending, *voice_drafts.values()], final=False,
+            )
           except Exception as exc:
             log.warning("Live meeting transcript update failed, retrying the latest snapshot: %s", exc)
             voice_dirty = True
@@ -4949,27 +5005,28 @@ async def main_loop(
           else:
             await asyncio.sleep(0.4)
 
-      def _queue_voice_card(event: VoiceTranscriptEvent) -> None:
+      def _queue_voice_card(event: VoiceTranscriptEvent | None = None) -> None:
         nonlocal voice_dirty, voice_refresh
         if voice_publish is not None:
           return
-        key = (event.role, event.item_id)
-        if event.final:
-          previous = voice_drafts.pop(key, None)
-          # The older flat stream has no utterance IDs. If a completion
-          # matches a prefix, keep any remaining text waiting for its own done.
-          if not event.item_id and previous is not None and event.text:
-            draft = previous.text.lstrip()
-            if draft.startswith(event.text) and (remaining := draft[len(event.text):].strip()):
-              voice_drafts[key] = dataclasses.replace(previous, text=remaining)
-          if event.text.strip():
-            voice_transcript.append(event)
-        else:
-          previous = voice_drafts.get(key)
-          voice_drafts[key] = (dataclasses.replace(event, text=previous.text + event.text)
-                               if previous else event)
-        if not (event.text or (previous and previous.text)):
-          return
+        if event is not None:
+          key = (event.role, event.item_id)
+          if event.final:
+            previous = voice_drafts.pop(key, None)
+            # The older flat stream has no utterance IDs. If a completion
+            # matches a prefix, keep any remaining text waiting for its own done.
+            if not event.item_id and previous is not None and event.text:
+              draft = previous.text.lstrip()
+              if draft.startswith(event.text) and (remaining := draft[len(event.text):].strip()):
+                voice_drafts[key] = dataclasses.replace(previous, text=remaining)
+            if event.text.strip():
+              voice_transcript.append(event)
+          else:
+            previous = voice_drafts.get(key)
+            voice_drafts[key] = (dataclasses.replace(event, text=previous.text + event.text)
+                                 if previous else event)
+          if not (event.text or (previous and previous.text)):
+            return
         voice_dirty = True
         if voice_refresh is None or voice_refresh.done():
           voice_refresh = asyncio.create_task(_refresh_voice_card())
@@ -4977,9 +5034,11 @@ async def main_loop(
       def _capture_voice(event: TurnEvent) -> None:
         nonlocal voice_connected
         if isinstance(event, VoiceTranscriptEvent):
-          main_loop_ref.call_soon_threadsafe(_queue_voice_card, event)
+          if event.role == "user" or not voice_recording:
+            main_loop_ref.call_soon_threadsafe(_queue_voice_card, event)
         elif isinstance(event, VoiceMediaStartedEvent):
           voice_connected = True
+          main_loop_ref.call_soon_threadsafe(_open_voice_controls)
         elif isinstance(event, VoiceTextReplyEvent):
           _await_channel(_deliver_voice_text_reply(event))
         elif isinstance(event, VoiceMediaEndedEvent):
@@ -4987,22 +5046,88 @@ async def main_loop(
         else:
           _capture_done(event)
 
+      def _open_voice_controls() -> None:
+        nonlocal _meeting_controls
+        if not signal_detected:
+          _meeting_controls = cards.MeetingControls(uuid.uuid4().hex)
+
+      def _reserve_recording() -> tuple[Callable[[str], None], Callable[[], None]]:
+        recording = _MeetingRecording()
+        voice_transcript.append(recording)
+        publication_started = voice_publication_started
+        refresh = _queue_voice_card
+
+        def on_text(text: str) -> None:
+          recording.segments.append(VoiceTranscriptEvent("user", text))
+          if not publication_started.is_set():
+            refresh()
+
+        def on_complete() -> None:
+          recording.complete = True
+          if not publication_started.is_set():
+            refresh()
+
+        return on_text, on_complete
+
       def _start_voice_publication(incomplete: bool) -> asyncio.Task[None]:
-        nonlocal voice_publish
+        nonlocal voice_publish, voice_card_ready, _meeting_controls
         if voice_publish is None:
-          voice_publish = asyncio.create_task(_deliver_voice_transcript(incomplete))
+          _meeting_controls = None
+          voice_publication_started.set()
+          voice_card_ready = asyncio.create_task(_finish_live_voice_card())
+          voice_publish = asyncio.create_task(_deliver_voice_transcript(
+            reply, voice_url, voice_started_at, voice_transcript, list(voice_drafts.values()),
+            voice_delivery, voice_card_ready, recording_tool, incomplete,
+          ))
+          _meeting_transcript_tasks.add(voice_publish)
+          voice_publish.add_done_callback(_meeting_transcript_tasks.discard)
         return voice_publish
 
       async def _publish_voice_transcript() -> None:
-        await _start_voice_publication(voice_failed)
+        if voice_publish is None and not voice_started_at:
+          return
+        publication = _start_voice_publication(voice_failed)
+        if voice_card_ready is not None:
+          await _settle_meeting_publication(
+            voice_card_ready, publication, recording=recording_tool is not None)
 
-      async def _deliver_voice_transcript(incomplete: bool) -> None:
+      async def _finish_live_voice_card() -> None:
+        if _turn_card_ref is not None and voice_running and not signal_detected:
+          await asyncio.to_thread(_update_working, persist=True)
         if voice_refresh is not None:
           await voice_refresh
-        if voice_delivery.active_card is None and not voice_transcript:
+
+      async def _deliver_voice_transcript(
+        source: IncomingMessage, url: str, started_at: float,
+        history: _MeetingTranscriptHistory, drafts: list[VoiceTranscriptEvent],
+        delivery: MeetingTranscriptDelivery, ready: asyncio.Task[None],
+        recorder: MeetingVoiceTool | None, incomplete: bool,
+      ) -> None:
+        await ready
+        recording_incomplete = False
+        if recorder is not None:
+          try:
+            recording_incomplete = await recorder.finish_recording()
+          except asyncio.CancelledError:
+            # Shutdown gives the worker a bounded grace period. Publish what
+            # it has completed before the channel is closed.
+            recording_incomplete = True
+          except (OSError, RuntimeError, ValueError) as exc:
+            log.warning("Could not finish local Lark meeting transcription: %s", exc)
+            recording_incomplete = True
+        segments = _meeting_transcript_segments(history)
+        if recording_incomplete:
+          try:
+            await _send_response(channel, chat_id, "部分会议音频未能完成本地转写。", db)
+          except Exception as exc:
+            log.warning("Could not send the incomplete meeting transcription notice: %s", exc)
+        if delivery.active_card is None and not segments:
           return
         try:
-          await _render_voice_transcript(final=True, incomplete=incomplete)
+          await _render_voice_transcript(
+            source, url, started_at, delivery, segments, drafts,
+            final=True, incomplete=incomplete,
+          )
         except Exception as exc:
           log.warning("Meeting transcript delivery failed: %s", exc)
           try:
@@ -5058,7 +5183,7 @@ async def main_loop(
 
       # Concurrent signal watcher: read events during SDK execution
       _pending_msgs: list[IncomingMessage] = []
-      _pending_meeting_ids: set[str] = set()
+      _pending_separate_ids: set[str] = set()
       _arrival_order: dict[str, int] = {}
       _inflight_followup: asyncio.Task[None] | None = None
       # Follow-ups folded into THIS turn via steering, tracked so we can
@@ -5393,7 +5518,7 @@ async def main_loop(
         _pending_msgs.sort(key=lambda msg: _arrival_order.get(msg.message_id, len(_arrival_order)))
 
       async def _watch_signals():
-        nonlocal signal_detected
+        nonlocal signal_detected, _meeting_controls, recording_tool, voice_recording
         while not sdk_task.done():
           # Fold any boundary-deferred follow-ups now that the turn has reached
           # a tool-call boundary — the SDK is in an agentic loop, so a steer is
@@ -5442,6 +5567,44 @@ async def main_loop(
           # Handle Stop button card action (check authorization)
           if msg.event_type == "card.action.trigger":
             action = str(msg.action_value.get("action", ""))
+            if action.startswith(cards.MEETING_VOICE_ACTION):
+              control_id, _, selection = action.removeprefix(cards.MEETING_VOICE_ACTION).partition(":")
+              tool = active_voice_tool
+              if (tool is None or _meeting_controls is None or control_id != _meeting_controls.token
+                  or not monitor.is_privileged(msg.operator_id, operator_open_id, _member_roles)):
+                continue
+              if selection == "leave":
+                await channel.stop_turn_answer_stream(_turn_card_ref)
+                signal_detected = "stop"
+                return
+              command, _, revision = selection.partition(":")
+              if (command not in ("mute", "unmute") or revision != str(_meeting_controls.revision)
+                  or (command == "mute") == voice_recording):
+                continue
+              recording_tool = tool
+              try:
+                mute = command == "mute"
+                if mute:
+                  on_text, on_complete = _reserve_recording()
+                  await tool.set_recording_only(True, on_text, on_complete=on_complete)
+                else:
+                  await tool.set_recording_only(False)
+              except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
+                log.warning("Could not change Lark meeting recording mode: %s", exc)
+                await _send_response(channel, chat_id, f"无法切换会议静音。{exc}", db)
+              else:
+                voice_recording = command == "mute"
+                if voice_recording:
+                  for key in list(voice_drafts):
+                    if key[0] == "assistant":
+                      del voice_drafts[key]
+                  _queue_voice_card()
+                if _meeting_controls is not None:
+                  _meeting_controls = dataclasses.replace(
+                    _meeting_controls, recording_only=voice_recording, revision=_meeting_controls.revision + 1,
+                  )
+                  await _run_followup(asyncio.to_thread(_update_working, persist=True))
+              continue
             if action.startswith(ACTION_PREFIX):
               # Preserve the action as a separate event. Its confirmation may
               # queue an upgrade or a new turn, neither of which may steer.
@@ -5568,29 +5731,33 @@ async def main_loop(
             # Keep the original invitation or explicit request intact until
             # it can start its own model turn with the meeting context.
             _pending_msgs.append(msg)
-            _pending_meeting_ids.add(msg.message_id)
+            _pending_separate_ids.add(msg.message_id)
             continue
-          if not addressed:
+          msg_text = msg.text
+          command_text = messages.strip_parent_quote(
+            messages.strip_mentions(msg_text, [msg], bot_open_id=bot_open_id))
+          handled, response = commands.try_dispatch(command_text, ctx, internal=msg.is_internal)
+          native_prompt = commands.native_prompt_command(command_text, agent)
+          if not addressed and not _accepts_without_mention(msg, handled, native_prompt):
             log.info("Skipping during turn: not bot-directed (event=%s)",
                      msg.event_type)
             continue
-          msg_text = msg.text
+          signal_text = messages.strip_parent_quote(msg_text)
           mentions = msg.mentions
-          esc_follow_up = monitor.parse_esc(msg_text, mentions)
+          esc_follow_up = monitor.parse_esc(signal_text, mentions)
           if esc_follow_up is not None:
             if esc_follow_up:
               # `/esc <text>`: queue `<text>` as the next turn's input so
               # the requeue at the end of the esc handler picks it up.
-              follow_msg = dataclasses.replace(msg, text=esc_follow_up)
+              follow_msg = _command_follow_up(msg, esc_follow_up)
               _pending_msgs.append(follow_msg)
               await _ack_pending(follow_msg)
             signal_detected = "esc"
             return
-          if monitor.is_dissolve(msg_text, mentions) or monitor.is_exit(
-              msg_text, mentions):
+          dissolve = monitor.is_dissolve(signal_text, mentions)
+          if dissolve or monitor.is_exit(signal_text, mentions):
             # A stop mid-turn ends the daemon and every branch with it.
-            name = ("/dissolve" if monitor.is_dissolve(msg_text, mentions)
-                    else "/exit")
+            name = "/dissolve" if dissolve else "/exit"
             live = fork_mgr.branch_labels()
             if live:
               await _send_response(
@@ -5598,37 +5765,26 @@ async def main_loop(
               continue
             signal_detected = "dissolve" if name == "/dissolve" else "exit"
             return
-          # Inline-safe commands: execute during turn without waiting
-          stripped = messages.strip_mentions(msg_text, [msg], bot_open_id=bot_open_id)
-          if stripped:
-            handled, response = commands.try_dispatch(
-              messages.strip_parent_quote(stripped), ctx,
-              internal=msg.is_internal)
-            if handled and response and response.startswith("__queue__:"):
-              queued_text = response.split(":", 1)[1]
-              if queued_text:
-                queued_msg = dataclasses.replace(msg, text=queued_text)
-                _pending_msgs.append(queued_msg)
-                await _ack_pending(queued_msg)
-              continue
-            if handled and commands.is_inline_safe(response):
-              await _dispatch_inline(response, msg)
-              continue
-            elif handled:
-              # Needs SDK restart — re-queue for after turn
-              _pending_msgs.append(msg)
-              await _ack_pending(msg)
-              if autoesc:
-                signal_detected = "autoesc"
-                return
-              continue
-            if commands.native_prompt_command(
-                messages.strip_parent_quote(stripped), agent) is not None:
-              # Native slash commands (claude /compact) must run as their own
-              # prompt turn — never be steered into the in-flight turn.
-              _pending_msgs.append(msg)
-              await _ack_pending(msg)
-              continue
+          if handled and response and response.startswith("__queue__:"):
+            queued_text = response.split(":", 1)[1]
+            if queued_text:
+              queued_msg = _command_follow_up(msg, queued_text)
+              _pending_msgs.append(queued_msg)
+              await _ack_pending(queued_msg)
+            continue
+          if handled and commands.is_inline_safe(response):
+            await _dispatch_inline(response, msg)
+            continue
+          if handled or native_prompt is not None:
+            # Deferred host and native commands need their original text.
+            _pending_msgs.append(msg)
+            _pending_separate_ids.add(msg.message_id)
+            await _ack_pending(msg)
+            if handled and autoesc:
+              signal_detected = "autoesc"
+              return
+            continue
+          if command_text:
             shell_shortcut = shell_command.parse_shell_shortcut(
               messages.strip_parent_quote(
                 messages.strip_mentions_preserve_newlines(
@@ -5744,7 +5900,7 @@ async def main_loop(
           await _clear_ack()
           _drain_deferred_to_pending()
           await _clear_pending_ack()
-          _requeue_pending(_pending_msgs, channel, separate=_pending_meeting_ids)
+          _requeue_pending(_pending_msgs, channel, separate=_pending_separate_ids)
           continue
         except asyncio.CancelledError:
           # A turn can cancel ITSELF: SDKThread's retry loop raises a
@@ -5759,7 +5915,7 @@ async def main_loop(
           await _clear_ack()
           _drain_deferred_to_pending()
           await _clear_pending_ack()
-          _requeue_pending(_pending_msgs, channel, separate=_pending_meeting_ids)
+          _requeue_pending(_pending_msgs, channel, separate=_pending_separate_ids)
           continue
         except Exception as exc:
           try:
@@ -5774,13 +5930,13 @@ async def main_loop(
           await _clear_ack()
           _drain_deferred_to_pending()
           await _clear_pending_ack()
-          _requeue_pending(_pending_msgs, channel, separate=_pending_meeting_ids)
+          _requeue_pending(_pending_msgs, channel, separate=_pending_separate_ids)
           continue
 
       # Re-queue any messages consumed during the turn
       _drain_deferred_to_pending()
       await _clear_pending_ack()
-      _requeue_pending(_pending_msgs, channel, separate=_pending_meeting_ids)
+      _requeue_pending(_pending_msgs, channel, separate=_pending_separate_ids)
 
     except KeyboardInterrupt:
       _elapsed_clock.finish(elapsed_task)
@@ -5808,6 +5964,11 @@ async def main_loop(
   await asyncio.gather(
     codex_upgrade_task, *diagnostic_tasks, return_exceptions=True,
   )
+  if _meeting_transcript_tasks:
+    _, pending_transcripts = await asyncio.wait(_meeting_transcript_tasks, timeout=5)
+    for task in pending_transcripts:
+      task.cancel()
+    await asyncio.gather(*pending_transcripts, return_exceptions=True)
   # Cleanup — all threads are daemon, so fire-and-forget is safe.
   if _heartbeat_task:
     _heartbeat_task.cancel()
