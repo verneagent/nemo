@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from nemo import config, group_config
+from nemo import group_config
 from nemo.channel import IncomingMessage
 from nemo.lark import api, meeting_voice, meeting_wake, meetings
 from nemo.lark import meeting_transcription
@@ -52,15 +52,8 @@ def _prepare(request):
   return result.text if result is not None else None
 
 
-def _tool_args(prompt):
-  command = prompt.split("```sh\n", 1)[1].split("\n```", 1)[0]
-  _, mode, module, *args = shlex.split(command)
-  assert (mode, module) == ("-m", "nemo.lark.meetings")
-  return args
-
-
 def test_voice_tool_uses_the_shared_target_and_preserves_the_natural_invitation():
-  router = meetings.MeetingMessages(Mock(), Mock())
+  router = meetings.MeetingMessages(Mock())
   assert router.request(_text("share", thread_id="one"), LINK,
                         addressed=True, allow_voice=True) is None
   invitation = "进来一起聊两句吧"
@@ -79,7 +72,7 @@ def test_voice_tool_uses_the_shared_target_and_preserves_the_natural_invitation(
 
 
 def test_control_without_voice_tool_support_natural_followup_does_not_select_a_voice_target(monkeypatch):
-  router = meetings.MeetingMessages(Mock(), Mock())
+  router = meetings.MeetingMessages(Mock())
   prepare = router.request
   monkeypatch.setattr(router, "request", lambda *args, **kwargs: prepare(
     *args, **{**kwargs, "allow_voice": False},
@@ -89,20 +82,52 @@ def test_control_without_voice_tool_support_natural_followup_does_not_select_a_v
                            addressed=True, allow_voice=True)
   result = asyncio.run(request())
   assert result.voice_url == ""
-  assert _tool_args(result.text)[-2:] == ["join-number", NUMBER]
+  assert "Browser voice is unavailable" in result.text
+  assert "nemo.lark.meetings" not in result.text
 
 
-@pytest.mark.parametrize("explicit_only", [True, False])
-def test_operator_can_explicitly_choose_the_app_bot_after_browser_failure(explicit_only):
-  router = meetings.MeetingMessages(Mock(return_value=_card()), Mock())
-  native = router.request(EVENT, EVENT.text, addressed=False, allow_voice=True)
-  assert asyncio.run(native()).voice_url
-  text = "请通过飞书应用机器人加入这场会议"
-  request = router.request(
-    _text("app"), text, addressed=True, allow_voice=True, explicit_only=explicit_only)
+@pytest.mark.parametrize("invitation", [
+  None, "进来一起聊两句吧", f"/meeting join {LINK}", "请通过飞书应用机器人加入这场会议",
+])
+def test_meeting_without_browser_voice_reports_unavailability(invitation):
+  router = meetings.MeetingMessages(Mock(return_value=_card()))
+  router.request(_text("share"), LINK, addressed=True)
+  message = EVENT if invitation is None else _text("invite")
+  request = router.request(message, invitation or EVENT.text, addressed=invitation is not None)
   result = asyncio.run(request())
-  assert result.voice_url == ""
-  assert _tool_args(result.text)[-2:] == ["join-number", NUMBER]
+  assert not result.voice_url
+  assert NUMBER in result.text
+  assert "Browser voice is unavailable" in result.text
+  assert "```sh" not in result.text
+
+
+def test_control_restoring_legacy_app_bot_prompt_exposes_join_command(monkeypatch):
+  router = meetings.MeetingMessages(Mock())
+  original = router._prompt
+
+  async def restore_legacy_join_prompt(message, number, **kwargs):
+    context = await original(message, number, **kwargs)
+    return replace(context, text=(
+      f"The user explicitly requested the Lark app bot for {number}.\n"
+      f"```sh\npython -m nemo.lark.meetings --chat-id {CHAT} join-number {number}\n```"
+    ))
+
+  monkeypatch.setattr(router, "_prompt", restore_legacy_join_prompt)
+  router.request(_text("share"), LINK, addressed=True)
+  text = "请通过飞书应用机器人加入这场会议"
+  result = _prepare(router.request(_text("invite"), text, addressed=True))
+  assert f"join-number {NUMBER}" in result
+  assert "```sh" in result
+
+
+def test_legacy_join_cli_exits_with_browser_voice_guidance():
+  result = subprocess.run(
+    [sys.executable, "-m", "nemo.lark.meetings", "--help"],
+    capture_output=True, text=True, timeout=5,
+  )
+  assert result.returncode == 1
+  assert not result.stdout
+  assert "browser voice tool in the current turn" in result.stderr
 
 
 def _exercise_browser_guest_form(*, desktop_launcher=False):
@@ -1762,11 +1787,18 @@ def test_voice_tool_joins_only_on_model_call_and_returns_lark_failure(monkeypatc
     async with meeting_voice.open_turn_join_tool(LINK) as tool:
       assert tool.bridge is None
       assert calls == []
+      assert "report the browser error and end the attempt" in tool.instruction
       command = shlex.split(tool.instruction.split("```sh\n", 1)[1].split("\n```", 1)[0])
       path = command[-1]
-      with pytest.raises(RuntimeError, match="waiting for the host"):
-        await meeting_voice._request_join(path)
+      failed = await asyncio.create_subprocess_exec(
+        *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+      )
+      stdout, stderr = await asyncio.wait_for(failed.communicate(), 5)
+      assert failed.returncode == 1
+      assert not stdout
+      assert b"The guest is still waiting for the host." in stderr
       assert tool.bridge is None
+      assert calls == [LINK]
       cli = await asyncio.create_subprocess_exec(
         *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
       )
@@ -1865,16 +1897,10 @@ def test_voice_tool_cancels_pending_browser_join_when_turn_ends(monkeypatch):
   asyncio.run(run())
 
 
-def test_lark_channel_reads_native_card_for_the_model_and_joins_only_on_tool_call(
-    monkeypatch, capsys,
-):
+def test_lark_channel_reads_native_card_once_for_browser_voice(monkeypatch):
   load = Mock(return_value=_card())
-  join = Mock()
   monkeypatch.setattr(api, "get_message", load)
-  monkeypatch.setattr(api, "join_meeting", join)
   monkeypatch.setattr(LarkChannel, "token", property(lambda self: "token"))
-  monkeypatch.setattr(config, "set_profile", Mock())
-  monkeypatch.setattr(meetings, "profile_path", lambda: "/profile/test-bot.json")
   config_lookup = Mock(side_effect=AssertionError("Meeting tool must work without a config pin"))
   monkeypatch.setattr(group_config, "load_config", config_lookup)
   channel = LarkChannel(CHAT)
@@ -1882,44 +1908,26 @@ def test_lark_channel_reads_native_card_for_the_model_and_joins_only_on_tool_cal
   async def handle():
     assert channel.meeting_request(replace(EVENT, chat_id="oc_other"), "",
                                    addressed=False) is None
-    first = channel.meeting_request(EVENT, EVENT.text, addressed=False)
-    duplicate = channel.meeting_request(EVENT, EVENT.text, addressed=False)
+    first = channel.meeting_request(EVENT, EVENT.text, addressed=False, allow_voice=True)
+    duplicate = channel.meeting_request(EVENT, EVENT.text, addressed=False, allow_voice=True)
     assert first is not None and duplicate is not None
     return await asyncio.gather(first(), duplicate())
 
   result, dup_result = asyncio.run(handle())
   assert NUMBER in result.text
+  assert result.voice_url == f"https://vc.larksuite.com/j/{NUMBER}"
   assert dup_result is None
   load.assert_called_once_with("token", EVENT.message_id)
-  join.assert_not_called()
-  assert meetings.main(_tool_args(result.text)) == 0
   config_lookup.assert_not_called()
-  config.set_profile.assert_called_once_with("test-bot")
-  assert load.call_count == 2
-  join.assert_called_once_with("token", NUMBER)
-  assert f"joined Lark meeting {NUMBER}" in capsys.readouterr().out
-
-
-def test_join_tool_returns_the_lark_error_and_nonzero_status_to_the_model(monkeypatch, capsys):
-  denial = 'Lark 121027: This agent cannot join because "AI Summary" is turned off'
-  monkeypatch.setattr(api, "join_meeting", Mock(side_effect=RuntimeError(denial)))
-  monkeypatch.setattr(LarkChannel, "token", property(lambda self: "token"))
-  monkeypatch.setattr(config, "set_profile", Mock())
-  tool_args = ["--chat-id", CHAT, "join-number", NUMBER]
-  assert meetings.main(tool_args) == 1
-  result = capsys.readouterr()
-  assert denial in result.err
-  assert result.out == ""
 
 
 def test_control_without_card_readback_the_relay_placeholder_cannot_join(monkeypatch):
-  join = Mock()
-  router = meetings.MeetingMessages(Mock(return_value=_card()), join)
+  router = meetings.MeetingMessages(Mock(return_value=_card()))
   monkeypatch.setattr(meetings, "parse_card", lambda *args: ("", False))
-  result = _prepare(router.request(EVENT, EVENT.text, addressed=False))
-  assert "Could not read" in result
-  assert "join-card" not in result
-  join.assert_not_called()
+  request = router.request(EVENT, EVENT.text, addressed=False, allow_voice=True)
+  result = asyncio.run(request())
+  assert "Could not read" in result.text
+  assert not result.voice_url
 
 
 @pytest.mark.parametrize("overrides", [
@@ -1929,38 +1937,22 @@ def test_control_without_card_readback_the_relay_placeholder_cannot_join(monkeyp
   {"sender": {"sender_type": "user", "id_type": "open_id", "id": "ou_other"}},
 ])
 def test_unverified_card_cannot_join(overrides):
-  join = Mock()
-  router = meetings.MeetingMessages(Mock(return_value={**_card(), **overrides}), join)
-  result = _prepare(router.request(EVENT, EVENT.text, addressed=True))
-  assert "Could not read" in result
-  assert "join-card" not in result
-  with pytest.raises(ValueError, match="Could not read"):
-    router.join(invitation=EVENT)
-  join.assert_not_called()
-
-
-def test_tool_rechecks_if_the_card_has_ended_since_prompt_preparation():
-  join = Mock()
-  load = Mock(side_effect=[_card(), _card(ended="1798609000000")])
-  router = meetings.MeetingMessages(load, join)
-  result = _prepare(router.request(EVENT, EVENT.text, addressed=False))
-  assert "join-card" in result
-  with pytest.raises(ValueError, match="already ended"):
-    router.join(invitation=EVENT)
-  join.assert_not_called()
+  router = meetings.MeetingMessages(Mock(return_value={**_card(), **overrides}))
+  request = router.request(EVENT, EVENT.text, addressed=True, allow_voice=True)
+  result = asyncio.run(request())
+  assert "Could not read" in result.text
+  assert not result.voice_url
 
 
 def test_verified_direct_card_offers_main_voice_without_an_at_mention():
-  join = Mock()
   load = Mock(side_effect=[_card(), _card(ended="1798609000000")])
-  router = meetings.MeetingMessages(load, join)
+  router = meetings.MeetingMessages(load)
   request = router.request(EVENT, EVENT.text, addressed=False, allow_voice=True)
   active = asyncio.run(request())
   assert active.voice_url == f"https://vc.larksuite.com/j/{NUMBER}"
-  assert "join-card" not in active.text
-  join.assert_not_called()
+  assert "```sh" not in active.text
 
-  fresh_router = meetings.MeetingMessages(load, join)
+  fresh_router = meetings.MeetingMessages(load)
   ended = fresh_router.request(EVENT, EVENT.text, addressed=False, allow_voice=True)
   result = asyncio.run(ended())
   assert not result.voice_url
@@ -1973,43 +1965,40 @@ def test_verified_direct_card_offers_main_voice_without_an_at_mention():
   f"Garland Diego邀请你加入Lark视频会议 会议 ID：870 636 296 会议链接：{LINK}",
 ])
 def test_shared_number_or_link_needs_an_explicit_join(shared):
-  load, join = Mock(), Mock()
-  router = meetings.MeetingMessages(load, join)
+  load = Mock()
+  router = meetings.MeetingMessages(load)
   assert router.request(_text("om_link"), shared, addressed=False) is None
   assert router.request(_text("om_unaddressed"), "加入", addressed=False) is None
   load.assert_not_called()
-  join.assert_not_called()
-  result = _prepare(router.request(_text("om_join"), "请帮我加入会议", addressed=True))
-  assert _tool_args(result)[-2:] == ["join-number", NUMBER]
-  join.assert_not_called()
+  request = router.request(_text("om_join"), "请帮我加入会议", addressed=True, allow_voice=True)
+  assert NUMBER in asyncio.run(request()).voice_url
 
 
 @pytest.mark.parametrize("addressed", [False, True])
 def test_explicit_target_and_quoted_target_stay_in_their_context(addressed):
-  join = Mock()
-  router = meetings.MeetingMessages(Mock(), join)
+  router = meetings.MeetingMessages(Mock())
   router.request(_text("om_old", thread_id="omt_one"), NUMBER, addressed=True)
   router.request(_text("om_new", thread_id="omt_one"), "111222333", addressed=True)
   reply = _text("om_reply", thread_id="omt_one", parent_id="om_old")
-  assert _tool_args(_prepare(router.request(reply, "加入", addressed=True)))[-1] == NUMBER
+  request = router.request(reply, "加入", addressed=True, allow_voice=True)
+  assert asyncio.run(request()).voice_url == f"https://vc.larksuite.com/j/{NUMBER}"
   no_target = _text("om_other_thread", thread_id="omt_two")
   assert router.request(no_target, "加入", addressed=True) is None
   assert "Ask for one" in _prepare(router.request(no_target, "加入会议", addressed=True))
   explicit = _text("om_explicit", thread_id="omt_two")
-  requested = _prepare(router.request(explicit, f"/meeting join {LINK}", addressed=addressed))
-  assert _tool_args(requested)[-2:] == ["join-number", NUMBER]
-  join.assert_not_called()
+  requested = router.request(explicit, f"/meeting join {LINK}", addressed=addressed, allow_voice=True)
+  assert asyncio.run(requested()).voice_url == LINK
 
 
 @pytest.mark.parametrize("text", ["加入", "请加入项目", "加入 这个小组", "join", "join the team"])
 def test_ordinary_join_requests_without_meeting_context_stay_in_chat(text):
-  router = meetings.MeetingMessages(Mock(), Mock())
+  router = meetings.MeetingMessages(Mock())
   assert router.request(_text("om_chat"), text, addressed=True) is None
 
 
 def test_forwarded_internal_and_ambiguous_messages_cannot_join():
-  load, join = Mock(), Mock()
-  router = meetings.MeetingMessages(load, join)
+  load = Mock()
+  router = meetings.MeetingMessages(load)
   assert router.request(replace(EVENT, msg_type="merge_forward"), LINK, addressed=True) is None
   assert router.request(replace(EVENT, is_internal=True), "", addressed=True) is None
   ambiguous = f"/meeting join {LINK} https://vc-sg.larksuite.com/j/111222333"
@@ -2018,14 +2007,3 @@ def test_forwarded_internal_and_ambiguous_messages_cannot_join():
     action = router.request(_text(f"om_invalid_{index}"), text, addressed=True)
     assert "Ask for one" in _prepare(action)
   load.assert_not_called()
-  join.assert_not_called()
-
-
-def test_join_api_uses_tenant_token_and_meeting_number(monkeypatch):
-  request = Mock(return_value={"code": 0, "data": None})
-  monkeypatch.setattr(api, "_request", request)
-  api.join_meeting("token", NUMBER)
-  request.assert_called_once_with(
-    f"{api.BASE_URL}/vc/v1/bots/join", "token",
-    {"join_type": 1, "join_identify": {"meeting_no": NUMBER}}, timeout=10,
-  )

@@ -777,14 +777,12 @@ def _run_native_meeting_turn(tmp_path, group_config, *, skip_meeting_prompt=Fals
   end.mentions = [{"key": "@_user_1", "id": "ou_bot"}]
   channel = _QueuedChannel("oc_test", [native, end])
   channel.meeting_policy = MEETING_POLICY
-  join = mock.Mock()
   channel.meeting_request = MeetingMessages(
     mock.Mock(return_value={
       "msg_type": "video_chat", "chat_id": "oc_test", "message_id": "om_native",
       "sender": {"sender_type": "user", "id_type": "open_id", "id": "ou_user"},
       "body": {"content": '{"meet_number":"870636296","end_time":null}'},
     }),
-    join,
   ).request
   if skip_meeting_prompt:
     channel.meeting_request = mock.Mock(return_value=None)
@@ -802,7 +800,6 @@ def _run_native_meeting_turn(tmp_path, group_config, *, skip_meeting_prompt=Fals
        mock.patch("signal.signal"):
     assert asyncio.run(main_loop("oc_test", str(tmp_path), "claude-opus-4-6")) == 0
 
-  join.assert_not_called()
   return run_turn, build_agent.call_args.kwargs["system_prompt"]
 
 
@@ -816,7 +813,8 @@ def test_native_meeting_card_reaches_the_model_without_meeting_config(tmp_path, 
   prompt = run_turn.await_args.args[0]
   assert "verified, active Lark Video Chat card" in prompt
   assert "870636296" in prompt
-  assert "join-card om_native ou_user" in prompt
+  assert "Browser voice is unavailable" in prompt
+  assert "```sh" not in prompt
   assert "normally invites you to join" in policy
 
 
@@ -1095,7 +1093,7 @@ def _exercise_operator_meeting_invitation(
       return message
 
   channel = MeetingChannel("oc_test", [shared, msg] if switch_mention or live_card else [shared, msg, end])
-  channel.meeting_request = MeetingMessages(mock.Mock(), mock.Mock()).request
+  channel.meeting_request = MeetingMessages(mock.Mock()).request
   bridge = mock.Mock()
   tool = mock.Mock(instruction="Only the model can select this meeting tool", bridge=None)
   mention_changed = asyncio.Event()
@@ -1268,7 +1266,7 @@ def _voice_followup_after_meeting_link(
   invite = _command_message("加入会议", "om_invite")
   followup = _command_message(followup_text, "om_typed")
   exit_message = _command_message("/exit", "om_exit")
-  router = MeetingMessages(mock.Mock(), mock.Mock())
+  router = MeetingMessages(mock.Mock())
   assert router.request(_command_message(link, "om_share"), link, addressed=True) is None
   started, hangup = asyncio.Event(), asyncio.Event()
   tool = mock.Mock(instruction="Available voice tool", bridge=None)
