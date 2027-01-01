@@ -1498,8 +1498,7 @@ def test_oversized_voice_text_reply_is_split_under_its_source_message():
   ]
 
 
-@pytest.mark.parametrize("length", [10, 3000])
-def test_meeting_transcripts_on_either_side_of_the_old_threshold_use_cardkit(length):
+def _send_final_meeting_transcript(length):
   ch = _entity_channel(chat_mode="topic")
   ch._reply_anchor = "om_later_topic"
   source = IncomingMessage(chat_id=ch.chat_id, message_id="om_meeting_invite")
@@ -1520,15 +1519,39 @@ def test_meeting_transcripts_on_either_side_of_the_old_threshold_use_cardkit(len
   send.assert_called_once_with(TOKEN, source.message_id, "card_record")
   reply.assert_not_called()
   assert delivery.new_messages == ["om_record"]
-  card = create.call_args.args[1]
+  return create.call_args.args[1], utterance
+
+
+@pytest.mark.parametrize("length", [10, 3000])
+def test_meeting_transcript_renders_unfolded_in_one_cardkit_reply(length):
+  card, utterance = _send_final_meeting_transcript(length)
   assert card["header"]["title"]["content"] == "语音对话记录"
   details, status, user, body, nemo, answer = card["body"]["elements"]
   assert "870636296" in details["text"]["content"]
   assert "中断" in status["content"]
   assert user["content"] == "<font color='grey'>**会议方**</font>"
   assert nemo["content"] == "<font color='blue'>**Nemo**</font>"
-  assert body["text"] == {"tag": "plain_text", "content": utterance}
-  assert answer["text"] == {"tag": "plain_text", "content": "听见了"}
+  assert body == {"tag": "div", "text": {"tag": "plain_text", "content": utterance}}
+  assert answer == {"tag": "div", "text": {"tag": "plain_text", "content": "听见了"}}
+
+
+def test_control_folded_meeting_transcript_hides_the_reply_text(monkeypatch):
+  def build_folded_card(*args, **kwargs):
+    card = cards.build_meeting_transcript_card(*args, **kwargs)
+    elements = card["body"]["elements"]
+    elements[2:] = [{
+      "tag": "collapsible_panel",
+      "expanded": False,
+      "header": {"title": {"tag": "plain_text", "content": "展开转写"}},
+      "elements": elements[2:],
+    }]
+    return card
+
+  monkeypatch.setattr("nemo.lark_channel.build_meeting_transcript_card", build_folded_card)
+  card, utterance = _send_final_meeting_transcript(10)
+  *_, panel = card["body"]["elements"]
+  assert "text" not in panel and panel["expanded"] is False
+  assert panel["elements"][1]["text"]["content"] == utterance
 
 
 def _work_card(
@@ -3261,7 +3284,9 @@ def test_live_meeting_transcript_updates_the_same_card_with_literal_text():
       final_elements = update.call_args.args[1]["body"]["elements"]
       assert "未定稿" in final_elements[1]["content"]
       assert "还没定稿" not in json.dumps(final_elements, ensure_ascii=False)
-      assert final_elements[3]["text"]["content"] == "**整句**"
+      assert final_elements[3] == {
+        "tag": "div", "text": {"tag": "plain_text", "content": "**整句**"},
+      }
 
   asyncio.run(run())
 
