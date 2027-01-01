@@ -24,10 +24,11 @@ from .coding_agent import CodingAgent, EffortOptions, EndpointConfig
 from .codex_agent import CodexCodingAgent
 from .codex_app_server import codex_cli_executable
 from .db import Database
+from .doubao_agent import DoubaoCodingAgent, doubao_models
 from .opencode_agent import OpenCodeCodingAgent
 
 type AgentKind = Literal[
-  "claude", "codex", "opencode", "claude-cli", "antigravity"]
+  "claude", "codex", "opencode", "claude-cli", "antigravity", "doubao"]
 
 AGENT_KINDS: frozenset[str] = frozenset(get_args(AgentKind.__value__))
 
@@ -204,6 +205,16 @@ def model_catalog_for_agent(
   agent: AgentKind,
   project_dir: str = "",
 ) -> ModelCatalog:
+  if agent == "doubao":
+    models = doubao_models(project_dir)
+    return ModelCatalog(
+      visible=tuple(dict.fromkeys(("default", *(entry.id for entry in models)))),
+      note="Models come from the signed-in Doubao CLI. Select default to follow Doubao.",
+      efforts={
+        entry.id: EffortOptions(entry.efforts, default=entry.default_effort)
+        for entry in models
+      },
+    )
   if agent == "opencode":
     from .opencode_agent import query_opencode_model_catalog_data
     models, note = query_opencode_model_catalog_data(project_dir)
@@ -255,6 +266,9 @@ def is_model_compatible(
   candidate = model.strip().lower()
   if candidate == "default":
     return True
+  if agent == "doubao":
+    models = doubao_models(project_dir)
+    return bool(candidate) and (not models or any(entry.id == candidate for entry in models))
   # Preset names expand to agent-specific endpoints, so they're
   # compatible iff the preset itself supports this agent kind — short-
   # circuit before falling back to the static catalog.
@@ -297,6 +311,8 @@ def _catalog_is_authoritative(agent: AgentKind, project_dir: str = "") -> bool:
   """
   if agent in ("claude", "claude-cli"):
     return True
+  if agent == "doubao":
+    return bool(doubao_models(project_dir))
   if agent == "opencode":
     from .opencode_agent import query_opencode_model_catalog_data
     models, _ = query_opencode_model_catalog_data(project_dir)
@@ -365,6 +381,8 @@ def model_media_vision(agent: AgentKind, model: str) -> MediaVision:
   (view_image) ingest images natively, none ingest video, and OpenCode's
   default is typically a frontier model — so assume image-yes / video-no.
   """
+  if agent == "doubao":
+    return MediaVision(image=True)
   from .presets import load_presets, resolve_preset
   preset = resolve_preset(model)
   if preset is None:
@@ -429,4 +447,6 @@ def build_coding_agent(
       system_prompt=system_prompt,
       endpoint=endpoint,
     )
+  if agent == "doubao":
+    return DoubaoCodingAgent(permission_mode=permission_mode, system_prompt=system_prompt)
   raise ValueError(f"Unsupported agent: {agent}")

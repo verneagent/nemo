@@ -157,6 +157,12 @@ class TaskDoneEvent:
   status: str
 
 
+@dataclass(frozen=True)
+class SessionAllocatedEvent:
+  """A resumable session ID assigned before submitting the turn."""
+  session_id: str
+
+
 @dataclass
 class DoneEvent:
   """Turn completed."""
@@ -281,8 +287,8 @@ class BackgroundTurnDoneEvent:
 
 
 TurnEvent = (
-  ProgressEvent | AnswerEvent | VoiceTranscriptEvent | VoiceTextReplyEvent | VoiceMediaStartedEvent | VoiceMediaEndedEvent |
-  TaskStartedEvent | TaskDoneEvent | DoneEvent | ErrorEvent |
+  ProgressEvent | AnswerDeltaEvent | AnswerEvent | VoiceTranscriptEvent | VoiceTextReplyEvent | VoiceMediaStartedEvent | VoiceMediaEndedEvent |
+  TaskStartedEvent | TaskDoneEvent | SessionAllocatedEvent | DoneEvent | ErrorEvent |
   RateLimitNoticeEvent | CompactStartedEvent | CompactNoticeEvent |
   StaleLeakNoticeEvent | BackgroundTaskDoneEvent | BackgroundTurnDoneEvent
 )

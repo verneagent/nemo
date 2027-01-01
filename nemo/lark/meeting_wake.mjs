@@ -8,7 +8,7 @@ class MeetingWakeInput extends AudioWorkletProcessor {
     super();
     this.requireWake = options?.processorOptions?.requireWake ?? true;
     this.recording = false;
-    this.captureId = 0;
+    this.captureId = null;
     this.preparedUnmute = 0;
     this.closed = false;
     this.tracking = false;
@@ -27,7 +27,7 @@ class MeetingWakeInput extends AudioWorkletProcessor {
         if (this.closed) return;
         if (data.prepareUnmute) {
           if (!this.recording) return;
-          if (this.offset) this.sendRecording(this.packet.buffer.slice(0, this.offset));
+          if (this.captureId !== null && this.offset) this.sendRecording(this.packet.buffer.slice(0, this.offset));
           this.allocatePacket();
           this.preparedUnmute = data.recordingId;
           this.port.postMessage({
@@ -37,9 +37,9 @@ class MeetingWakeInput extends AudioWorkletProcessor {
         }
         if (!data.recording && !data.closing
             && (!this.preparedUnmute || this.preparedUnmute !== data.recordingId)) return;
-        if (this.recording) this.sendRecording(this.packet.buffer.slice(0, this.offset), true);
+        if (this.captureId !== null) this.sendRecording(this.packet.buffer.slice(0, this.offset), true);
         this.recording = data.recording;
-        this.captureId = data.recordingId;
+        this.captureId = this.recording && data.captureAudio !== false ? data.recordingId : null;
         this.preparedUnmute = 0;
         this.closed = data.closing === true;
         this.deadline = 0;
@@ -139,6 +139,7 @@ class MeetingWakeInput extends AudioWorkletProcessor {
       }
     }
     if (!this.recording && (!this.requireWake || !this.tracking || this.pendingActivation !== undefined)) return true;
+    if (this.recording && this.captureId === null) return true;
 
     for (let index = 0; index < input[0].length; index++) {
       const left = input[0][index];

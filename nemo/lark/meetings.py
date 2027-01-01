@@ -1,22 +1,17 @@
-"""Prepare Lark meeting prompts and execute joins requested by the agent."""
+"""Prepare Lark meeting context and resolve browser voice targets."""
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 from collections import OrderedDict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from functools import partial
 import json
 import logging
-from pathlib import Path
 import re
-import shlex
-import sys
 from urllib.parse import urlsplit
 
 from ..channel import IncomingMessage, MeetingContext, MeetingPrompt
-from ..config import profile_path
 from ..types import JsonObject
 
 log = logging.getLogger(__name__)
@@ -26,13 +21,11 @@ MEETING_POLICY = (
   "invites you to join the meeting. Decide based on the conversation, including "
   "any request to wait, skip, or use a particular way to join. A forwarded card, "
   "shared meeting link, or meeting number is ordinary context unless the user "
-  "expressly asks you to join. When joining through the Lark app bot, run the "
-  "command provided with the meeting context. Use its result to confirm whether "
-  "you joined or to decide how to respond to a failure. When the current turn "
-  "provides a voice-join tool, use it for a conversation in the requested meeting. "
-  "Report a voice failure using the browser tool's result. Switch to the Lark app "
-  "bot only if the user explicitly requests that method. A natural-language "
-  "invitation is sufficient."
+  "expressly asks you to join. A natural-language invitation is sufficient. "
+  "Nemo joins meetings only through the current turn's browser voice tool. "
+  "If the tool fails, report its error and end the join attempt. If browser "
+  "voice is unavailable or the user requests a different join method, explain "
+  "the limitation when asked to join."
 )
 
 _NUMBER = re.compile(r"[0-9]{3}[ \t]?[0-9]{3}[ \t]?[0-9]{3}")
@@ -48,13 +41,6 @@ _JOIN = re.compile(
   r"|join(?:[ \t]+(?:the[ \t]+)?(?P<meeting_en>meeting))?)"
   r"(?=[ \t:：，,。.!！0-9]|https://|$)[ \t:：，,。.!！]*(?P<target>.*)$",
   re.IGNORECASE,
-)
-_APP_BOT_REQUEST = re.compile(
-  r"(?:^|[，。！？,][ \t]*)(?:请[ \t]*)?(?:帮我[ \t]*)?"
-  r"(?:用|使用|通过|让)[ \t]*(?:飞书|Lark)?[ \t]*(?:应用机器人|app(?:lication)?[ \t]+bot)"
-  r"|^(?:please[ \t]+)?(?:use|join(?:[ \t]+the[ \t]+meeting)?[ \t]+(?:with|via|using))"
-  r"[ \t]+(?:the[ \t]+)?(?:Lark[ \t]+)?app(?:lication)?[ \t]+bot\b",
-  re.IGNORECASE | re.MULTILINE,
 )
 
 
@@ -85,9 +71,7 @@ def _candidates(text: str) -> dict[str, str]:
   return numbers
 
 
-def _live_join_requested(text: str, match: re.Match[str] | None) -> bool:
-  if _APP_BOT_REQUEST.search(text):
-    return True
+def _live_join_requested(match: re.Match[str] | None) -> bool:
   if match is None:
     return False
   target = match["target"].strip()
@@ -129,10 +113,8 @@ def parse_card(card: JsonObject, message: IncomingMessage) -> tuple[str, bool]:
 
 
 class MeetingMessages:
-  def __init__(self, load_card: Callable[[str], JsonObject],
-               join: Callable[[str], None]):
+  def __init__(self, load_card: Callable[[str], JsonObject]):
     self._load_card = load_card
-    self._join = join
     self._recent: OrderedDict[str, tuple[str, dict[str, str]]] = OrderedDict()
     self._handled: OrderedDict[str, None] = OrderedDict()
 
@@ -153,7 +135,7 @@ class MeetingMessages:
     self._remember_targets(message, direct)
     if not addressed:
       return None
-    if explicit_only and not _live_join_requested(text, match):
+    if explicit_only and not _live_join_requested(match):
       return None
     if match and match["target"]:
       candidates = _candidates(match["target"])
@@ -168,7 +150,7 @@ class MeetingMessages:
     number = next(iter(candidates)) if len(candidates) == 1 else ""
     bare_share = _number(text) or _LABELLED_NUMBER.fullmatch(text) or _URL.fullmatch(text)
     if number and not bare_share:
-      voice_url = candidates[number] if allow_voice and not _APP_BOT_REQUEST.search(text) else ""
+      voice_url = candidates[number] if allow_voice else ""
       return partial(self._prompt, message, number, request_text=text,
                      voice_url=voice_url)
     if match and (match["meeting_zh"] or match["meeting_en"]):
@@ -204,29 +186,21 @@ class MeetingMessages:
         return MeetingContext(f"Lark Video Chat card could not be used to join. {exc}")
       url = _number_url(number)
       self._remember_targets(message, {number: url})
-      app_args = ("join-card", message.message_id, message.sender_id)
       context = f"A verified, active Lark Video Chat card was posted for meeting {number}."
       if allow_voice:
         voice_url = url
     else:
       if not number:
         return MeetingContext("The user asked to join a Lark meeting. Ask for one meeting number or link.")
-      app_args = ("join-number", number)
       context = (f"{request_text}\n\nLark meeting available in this conversation: {number}. "
                  "Decide from the user's message whether they want you to join."
                  if request_text else f"The user expressly asked to join Lark meeting {number}.")
     if voice_url:
       return MeetingContext(context, voice_url)
-    command = [
-      sys.executable, "-m", "nemo.lark.meetings",
-      "--profile", Path(profile_path()).stem, "--chat-id", message.chat_id,
-      *app_args,
-    ]
     return MeetingContext(
-      f"{context}\n"
-      "If you decide to join through the Lark app bot, run this command with your "
-      "shell tool. Read the result before reporting success or deciding what to do "
-      f"about an error.\n\n```sh\n{shlex.join(command)}\n```",
+      f"{context}\nBrowser voice is unavailable in this turn. If the user is "
+      "inviting you to join, explain that browser voice is available to the "
+      "operator in the main Codex conversation."
     )
 
   def _active_card_number(self, message: IncomingMessage) -> str:
@@ -237,48 +211,6 @@ class MeetingMessages:
       raise ValueError("This Lark meeting has already ended.")
     return number
 
-  def join(self, *, number: str = "", invitation: IncomingMessage | None = None) -> str:
-    if invitation is not None:
-      number = self._active_card_number(invitation)
-    number = _number(number)
-    if not number:
-      raise ValueError("Specify one Lark meeting number to join.")
-    self._join(number)
-    return f"Nemo joined Lark meeting {number} as an application bot."
-
-
-def main(argv: Sequence[str] | None = None) -> int:
-  """Agent tool. Stdout and stderr return directly to the model's shell call."""
-  parser = argparse.ArgumentParser(description="Join a meeting as the Nemo app bot.")
-  parser.add_argument("--profile", default="default")
-  parser.add_argument("--chat-id", required=True)
-  sub = parser.add_subparsers(dest="command", required=True)
-  card = sub.add_parser("join-card")
-  card.add_argument("message_id")
-  card.add_argument("sender_id")
-  sub.add_parser("join-number").add_argument("number")
-  args = parser.parse_args(argv)
-
-  from .. import config
-  from ..lark_channel import LarkChannel
-
-  config.set_profile(args.profile)
-  channel = LarkChannel(args.chat_id)
-  try:
-    if args.command == "join-card":
-      invitation = IncomingMessage(
-        chat_id=args.chat_id, message_id=args.message_id, sender_id=args.sender_id,
-      )
-      result = channel.join_meeting(invitation=invitation)
-    else:
-      result = channel.join_meeting(number=args.number)
-  except Exception as exc:
-    log.debug("Agent-requested meeting join failed", exc_info=True)
-    print(f"Could not join the Lark meeting. {exc}", file=sys.stderr)
-    return 1
-  print(result)
-  return 0
-
 
 if __name__ == "__main__":
-  sys.exit(main())
+  raise SystemExit("Nemo joins Lark meetings through the browser voice tool in the current turn.")

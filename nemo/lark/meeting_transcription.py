@@ -9,22 +9,31 @@ import shutil
 import tempfile
 import wave
 
+from ..config import CONFIG_DIR
+
 
 log = logging.getLogger(__name__)
+_DEFAULT_MODEL_PATH = Path(CONFIG_DIR) / "models" / "whisper" / "ggml-small.bin"
 _SAMPLE_RATE = 16000
 _CHUNK_BYTES = 15 * _SAMPLE_RATE * 2
 _MAX_PENDING_CHUNKS = 8
 
 
+class LocalTranscriptionUnavailable(RuntimeError):
+  """The daemon lacks a configured local transcription engine or model."""
+
+
 class LocalMeetingTranscript:
   def __init__(self):
     executable = shutil.which("whisper-cli")
-    model = os.environ.get("NEMO_MEETING_WHISPER_MODEL", "")
-    if not executable or not model or not Path(model).expanduser().is_file():
-      raise RuntimeError(
-        "本地转写需要 whisper-cli，以及 NEMO_MEETING_WHISPER_MODEL 指向的本地多语言模型。")
+    override = os.environ.get("NEMO_MEETING_WHISPER_MODEL")
+    model = Path(override).expanduser() if override else _DEFAULT_MODEL_PATH
+    if not executable or not model.is_file():
+      raise LocalTranscriptionUnavailable(
+        "本地转写需要 whisper-cli 和本地多语言模型。"
+        "模型默认读取 ~/.nemo/models/whisper/ggml-small.bin，也可通过 NEMO_MEETING_WHISPER_MODEL 指定。")
     self._executable = executable
-    self._model = str(Path(model).expanduser().resolve())
+    self._model = str(model.resolve())
     self._on_text: Callable[[str], None] | None = None
     self._pcm = bytearray()
     self._pending: asyncio.Queue[tuple[bytes, Callable[[str], None]]] = asyncio.Queue(

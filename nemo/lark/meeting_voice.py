@@ -16,6 +16,7 @@ import shutil
 import sys
 import tempfile
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 if TYPE_CHECKING:
   from ..coding_agent import VoiceProgress
@@ -29,6 +30,7 @@ _RECORDING_ACK_TIMEOUT = 3
 
 class LarkVoiceBridge:
   def __init__(self, url: str, *, require_wake: bool = False):
+    self.snapshot_command = ""
     self._url = url
     self._require_wake = require_wake
     self._wake_detector: MeetingWakeDetector | None = None
@@ -42,6 +44,8 @@ class LarkVoiceBridge:
     self._recording_id = 0
     self._recording_reply: asyncio.Future[dict[str, object]] | None = None
     self._recording_preparing = False
+    self._snapshot_id = 0
+    self._snapshot_reply: asyncio.Future[dict[str, object]] | None = None
     self._recording_callbacks: dict[int, tuple[Callable[[str], None], Callable[[], None] | None]] = {}
     self._transcript: LocalMeetingTranscript | None = None
     self._capture_ended = asyncio.Event()
@@ -132,27 +136,43 @@ class LarkVoiceBridge:
     except (OSError, RuntimeError, TimeoutError) as exc:
       log.debug("Could not update the Lark meeting status video: %s", exc)
 
+  async def snapshot(self, path: Path) -> None:
+    self._snapshot_id += 1
+    reply = asyncio.get_running_loop().create_future()
+    self._snapshot_reply = reply
+    try:
+      async with asyncio.timeout(5):
+        await self._write({"snapshotId": self._snapshot_id, "snapshotPath": str(path)})
+        response = await reply
+    finally:
+      self._snapshot_reply = None
+    if response.get("captured") is not True:
+      raise RuntimeError(str(response.get("snapshotError") or "The meeting browser did not capture a frame."))
+
   async def set_recording_only(
     self, enabled: bool, on_text: Callable[[str], None] | None = None, *,
     on_complete: Callable[[], None] | None = None,
-  ) -> None:
+  ) -> str | None:
     if enabled == self._recording:
-      return
+      return None
+    notice = None
     self._recording_id += 1
     if enabled:
       if on_text is None:
         raise ValueError("Recording requires a transcript callback.")
       if self._transcript is None:
-        from .meeting_transcription import LocalMeetingTranscript
+        from .meeting_transcription import LocalMeetingTranscript, LocalTranscriptionUnavailable
 
         try:
           self._transcript = LocalMeetingTranscript()
-        except (OSError, RuntimeError, ValueError):
-          # No PCM was accepted for this interval, and the call stays open.
-          if on_complete is not None:
+        except LocalTranscriptionUnavailable as exc:
+          log.warning("Muting Lark meeting without local transcription: %s", exc)
+          notice = f"已静音，静音期间不会转写。{exc}"
+        finally:
+          if self._transcript is None and on_complete is not None:
             on_complete()
-          raise
-      self._recording_callbacks[self._recording_id] = (on_text, on_complete)
+      if self._transcript is not None:
+        self._recording_callbacks[self._recording_id] = (on_text, on_complete)
     else:
       # A lost barrier response leaves the browser recording and isolated.
       try:
@@ -166,6 +186,7 @@ class LarkVoiceBridge:
       # media state cannot be confirmed instead of assuming it is muted.
       await self.close()
       raise RuntimeError("语音开关状态未确认，已关闭会议语音连接。") from exc
+    return notice
 
   async def _apply_recording(self, enabled: bool, *, prepare: bool = False) -> None:
     reply = asyncio.get_running_loop().create_future()
@@ -176,6 +197,8 @@ class LarkVoiceBridge:
         request: dict[str, str | int | bool] = {"recordingId": self._recording_id, "recording": enabled}
         if prepare:
           request["prepareUnmute"] = True
+        elif enabled and self._recording_id not in self._recording_callbacks:
+          request["captureAudio"] = False
         await self._write(request)
         response = await reply
     finally:
@@ -284,6 +307,11 @@ class LarkVoiceBridge:
           if frame["policyId"] == self._policy_id and reply is not None and not reply.done():
             reply.set_result(frame)
           continue
+        if type(frame.get("snapshotId")) is int:
+          reply = self._snapshot_reply
+          if frame["snapshotId"] == self._snapshot_id and reply is not None and not reply.done():
+            reply.set_result(frame)
+          continue
         await self._frames.put(frame)
         if frame.get("status") == "closed":
           return
@@ -297,6 +325,9 @@ class LarkVoiceBridge:
       reply = self._recording_reply
       if reply is not None and not reply.done():
         reply.set_result({"recordingError": "The meeting audio connection ended."})
+      reply = self._snapshot_reply
+      if reply is not None and not reply.done():
+        reply.set_result({"snapshotError": "The Lark meeting disconnected."})
 
   async def _read(self) -> dict[str, object]:
     frame = await self._frames.get()
@@ -343,20 +374,23 @@ class LarkVoiceBridge:
 class _TurnJoinTool:
   def __init__(self, url: str, path: Path, *, require_wake: bool = False):
     self._url = url
+    self._snapshot_dir = path.parent
     self._require_wake = require_wake
     self._task: asyncio.Task[None] | None = None
     self._bridge_lock = asyncio.Lock()
     self.bridge: LarkVoiceBridge | None = None
     command = shlex.join([sys.executable, str(Path(__file__).resolve()), str(path)])
+    self._snapshot_command = f"{command} --snapshot"
     self.instruction = (
       "The voice-join tool below is bound to this Lark meeting. If the current "
       "user clearly asks you to join, or posts the verified native invitation "
       "for you to join, use this tool for a conversation so the meeting uses the "
       "current Codex thread and its permissions. Merely sharing a link or "
-      "asking about a meeting does not authorize a join. Honor requests to wait, "
-      "skip, or use the Lark app bot. Run the command yourself and read its result. "
-      "If the browser join fails, report the browser error. Use the app bot only "
-      "when the user explicitly requests it. "
+      "asking about a meeting does not authorize a join. Honor requests to wait "
+      "or skip. If the user asks for another method, explain that Nemo joins "
+      "through this browser tool. When joining, run the command yourself and read "
+      "its result. "
+      "If the browser join fails, report the browser error and end the attempt. "
       "If it succeeds, finish the turn promptly so Nemo can attach the audio. "
       "Nemo will report when audio is connected.\n\n"
       f"```sh\n{command}\n```"
@@ -366,12 +400,13 @@ class _TurnJoinTool:
     if self._task is not None and not self._task.done():
       writer.close()
       return
-    self._task = asyncio.create_task(self._join(reader, writer))
+    self._task = asyncio.create_task(self._serve(reader, writer))
 
   async def _open_bridge(self) -> None:
     bridge = LarkVoiceBridge(self._url, require_wake=self._require_wake)
     try:
       await bridge.offer()
+      bridge.snapshot_command = self._snapshot_command
       self.bridge = bridge
     finally:
       if self.bridge is not bridge:
@@ -388,36 +423,45 @@ class _TurnJoinTool:
   async def set_recording_only(
     self, enabled: bool, on_text: Callable[[str], None] | None = None, *,
     on_complete: Callable[[], None] | None = None,
-  ) -> None:
+  ) -> str | None:
     async with self._bridge_lock:
       if self.bridge is None:
         raise RuntimeError("The meeting audio connection ended.")
-      await self.bridge.set_recording_only(enabled, on_text, on_complete=on_complete)
+      return await self.bridge.set_recording_only(enabled, on_text, on_complete=on_complete)
 
   async def finish_recording(self) -> bool:
     return await self.bridge.finish_recording() if self.bridge is not None else False
 
-  async def _join(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+  async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     try:
+      action = await asyncio.wait_for(reader.readline(), 3)
+      if action not in (b"join\n", b"snapshot\n"):
+        return
       try:
-        if await asyncio.wait_for(reader.readline(), 3) != b"join\n":
-          return
-        async with self._bridge_lock:
+        if action == b"snapshot\n":
           if self.bridge is None:
-            await self._open_bridge()
-        message = (
-          "Lark meeting audio is ready. Nemo will connect it to this Codex "
-          "conversation when the text turn ends."
-        )
-        if self._require_wake:
-          message += ' Say "Hi Nemo", "Hey Nemo", "你好 Nemo", or "Nemo Nemo" before each voice request.'
+            raise RuntimeError("The Lark meeting is not connected.")
+          path = self._snapshot_dir / f"frame-{uuid4().hex}.jpg"
+          await self.bridge.snapshot(path)
+          message = str(path)
+        else:
+          async with self._bridge_lock:
+            if self.bridge is None:
+              await self._open_bridge()
+          message = (
+            "Lark meeting audio is ready. Nemo will connect it to this Codex "
+            "conversation when the text turn ends."
+          )
+          if self._require_wake:
+            message += ' Say "Hi Nemo", "Hey Nemo", "你好 Nemo", or "Nemo Nemo" before each voice request.'
         result = {"message": message}
       except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
-        log.info("Lark meeting voice join failed: %s", exc)
-        result = {"error": str(exc) or "Lark did not provide meeting audio before the join timed out."}
+        operation = action.decode().strip()
+        log.info("Lark meeting %s failed: %s", operation, exc)
+        result = {"error": str(exc) or f"The meeting {operation} timed out."}
       writer.write(json.dumps(result).encode() + b"\n")
       await writer.drain()
-    except OSError as exc:
+    except (OSError, TimeoutError, ValueError) as exc:
       log.debug("Lark meeting voice tool caller disconnected: %s", exc)
     finally:
       writer.close()
@@ -448,10 +492,14 @@ async def open_turn_join_tool(url: str, *, require_wake: bool = False) -> AsyncI
 
 
 async def _request_join(path: str) -> str:
+  return await _request_tool(path, b"join\n")
+
+
+async def _request_tool(path: str, action: bytes) -> str:
   async with asyncio.timeout(75):
     reader, writer = await asyncio.open_unix_connection(path)
     try:
-      writer.write(b"join\n")
+      writer.write(action)
       await writer.drain()
       line = await reader.readline()
     finally:
@@ -465,14 +513,17 @@ async def _request_join(path: str) -> str:
 
 
 def main() -> int:
-  parser = argparse.ArgumentParser(description="Request voice for the current authorized Nemo turn.")
+  parser = argparse.ArgumentParser(description="Use the Lark meeting bound to the current Nemo turn.")
   parser.add_argument("socket")
+  parser.add_argument("--snapshot", action="store_true")
   args = parser.parse_args()
   try:
-    print(asyncio.run(_request_join(args.socket)))
+    request = _request_tool(args.socket, b"snapshot\n") if args.snapshot else _request_join(args.socket)
+    print(asyncio.run(request))
     return 0
   except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
-    print(f"Could not join the Lark meeting. {exc}", file=sys.stderr)
+    operation = "capture the Lark meeting frame" if args.snapshot else "join the Lark meeting"
+    print(f"Could not {operation}. {exc}", file=sys.stderr)
     return 1
 
 

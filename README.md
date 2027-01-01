@@ -84,11 +84,15 @@ Install the optional detector in the same environment as Nemo with
 If the detector is missing, a protected meeting reports the dependency and keeps its audio private.
 
 Once Codex meeting audio connects, the Working card shows **Leave** and **Mute**.
-Mute switches Nemo to local transcription. Nemo stays in the meeting, silences its
-microphone and cues, and keeps the meeting audio out of Codex. Text goes to the
-meeting transcript card. **Unmute** restores the chat's wake-phrase policy.
-Local transcription requires `whisper-cli` on the Nemo daemon's `PATH` and
-`NEMO_MEETING_WHISPER_MODEL` set to the path of a local multilingual whisper.cpp model.
+**Mute** keeps Nemo in the meeting, silences its microphone and cues, and keeps
+meeting audio out of Codex. For local transcription, install `whisper-cli` on
+the Nemo daemon's `PATH` and put the multilingual `ggml-small.bin` model at
+`~/.nemo/models/whisper/ggml-small.bin`. All Nemo chats running under that host
+account share the model. Set `NEMO_MEETING_WHISPER_MODEL` in a daemon's
+environment to use a different local multilingual whisper.cpp model.
+Transcribed text goes to the meeting transcript card. Without the local
+dependencies, Nemo discards the muted audio and tells the chat. **Unmute**
+restores the chat's wake-phrase policy.
 
 ### Coding agents
 
@@ -96,8 +100,11 @@ Local transcription requires `whisper-cli` on the Nemo daemon's `PATH` and
 |---|---|---|---|
 | `claude` (default) | Claude Code settings | In-process Claude Agent SDK | `ANTHROPIC_API_KEY` or logged-in Claude credentials |
 | `codex` | Codex settings | Local App Server over stdio | Codex CLI 0.180.0 or later on `PATH` and a Codex login or API key. |
+| `doubao` | Doubao settings | Local Doubao CLI over ACP v1 | Doubao CLI on `PATH` and an account verified by `doubao auth status --verify`. |
 
 Select a runtime with `--agent` or `/agent`. All agents follow their own CLI or project configuration by default. Set `--model` to choose a model explicitly, or use `/model` to open the model picker and submit a choice. Select `default` to return to the agent's default.
+
+Install Doubao with `npm install -g @bytedance/doubao-cli` and run `doubao login` on the Nemo host. Use `NEMO_DOUBAO_PATH` to select a specific executable. The adapter supports `bypassPermissions` for unattended tasks and `default` or `plan` for restricted tasks. In restricted modes, Nemo declines tool requests that require interactive approval.
 
 ### Reasoning effort
 

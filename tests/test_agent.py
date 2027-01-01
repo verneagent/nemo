@@ -777,14 +777,12 @@ def _run_native_meeting_turn(tmp_path, group_config, *, skip_meeting_prompt=Fals
   end.mentions = [{"key": "@_user_1", "id": "ou_bot"}]
   channel = _QueuedChannel("oc_test", [native, end])
   channel.meeting_policy = MEETING_POLICY
-  join = mock.Mock()
   channel.meeting_request = MeetingMessages(
     mock.Mock(return_value={
       "msg_type": "video_chat", "chat_id": "oc_test", "message_id": "om_native",
       "sender": {"sender_type": "user", "id_type": "open_id", "id": "ou_user"},
       "body": {"content": '{"meet_number":"870636296","end_time":null}'},
     }),
-    join,
   ).request
   if skip_meeting_prompt:
     channel.meeting_request = mock.Mock(return_value=None)
@@ -802,7 +800,6 @@ def _run_native_meeting_turn(tmp_path, group_config, *, skip_meeting_prompt=Fals
        mock.patch("signal.signal"):
     assert asyncio.run(main_loop("oc_test", str(tmp_path), "claude-opus-4-6")) == 0
 
-  join.assert_not_called()
   return run_turn, build_agent.call_args.kwargs["system_prompt"]
 
 
@@ -816,7 +813,8 @@ def test_native_meeting_card_reaches_the_model_without_meeting_config(tmp_path, 
   prompt = run_turn.await_args.args[0]
   assert "verified, active Lark Video Chat card" in prompt
   assert "870636296" in prompt
-  assert "join-card om_native ou_user" in prompt
+  assert "Browser voice is unavailable" in prompt
+  assert "```sh" not in prompt
   assert "normally invites you to join" in policy
 
 
@@ -1095,7 +1093,7 @@ def _exercise_operator_meeting_invitation(
       return message
 
   channel = MeetingChannel("oc_test", [shared, msg] if switch_mention or live_card else [shared, msg, end])
-  channel.meeting_request = MeetingMessages(mock.Mock(), mock.Mock()).request
+  channel.meeting_request = MeetingMessages(mock.Mock()).request
   bridge = mock.Mock()
   tool = mock.Mock(instruction="Only the model can select this meeting tool", bridge=None)
   mention_changed = asyncio.Event()
@@ -1268,7 +1266,7 @@ def _voice_followup_after_meeting_link(
   invite = _command_message("加入会议", "om_invite")
   followup = _command_message(followup_text, "om_typed")
   exit_message = _command_message("/exit", "om_exit")
-  router = MeetingMessages(mock.Mock(), mock.Mock())
+  router = MeetingMessages(mock.Mock())
   assert router.request(_command_message(link, "om_share"), link, addressed=True) is None
   started, hangup = asyncio.Event(), asyncio.Event()
   tool = mock.Mock(instruction="Available voice tool", bridge=None)
@@ -4789,6 +4787,187 @@ def test_model_swap_within_same_endpoint_keeps_session(tmp_path):
     assert resume == "default-uuid", (model, resume, reset_calls)
   assert reset_calls[0][0] == "claude-sonnet-4-6", reset_calls
   assert reset_calls[1][0] == "claude-haiku-4-5", reset_calls
+
+
+def _mock_doubao_chat(monkeypatch, channel, factory, db_type):
+  monkeypatch.setattr("nemo.agent.load_credentials", lambda: {
+    "app_id": "a", "app_secret": "s", "email": "u@e.com",
+  })
+  monkeypatch.setattr("nemo.agent.Database", db_type)
+  monkeypatch.setattr("nemo.agent.LarkChannel", lambda *_a, **_kw: channel)
+  monkeypatch.setattr("nemo.agent.build_coding_agent", factory)
+  monkeypatch.setattr("nemo.group_config.load_config", lambda *_a: {})
+  monkeypatch.setattr("nemo.config.load_relay_config", lambda: ("", ""))
+  monkeypatch.setattr("signal.signal", lambda *_a: None)
+
+
+def _try_failing_doubao_switch(tmp_path, monkeypatch, *, permission="acceptEdits"):
+  from nemo.doubao_agent import DoubaoCodingAgent
+
+  current = _FakeAgent()
+  current.stop = mock.AsyncMock()
+  channel = _QueuedChannel("oc_test", [
+    _command_message("/agent doubao", "om_switch"),
+    _command_message("/exit", "om_exit"),
+  ])
+  monkeypatch.setattr("nemo.doubao_agent.doubao_executable", lambda: "/test/doubao")
+  monkeypatch.setattr("nemo.doubao_agent.doubao_models", lambda _project: ())
+  send = mock.AsyncMock()
+  monkeypatch.setattr("nemo.agent._send_response", send)
+
+  def factory(kind, *_args, permission_mode, **_kwargs):
+    if kind == "doubao":
+      return DoubaoCodingAgent(permission_mode=permission_mode)
+    return current
+
+  _mock_doubao_chat(monkeypatch, channel, factory, _FakeDB)
+  assert asyncio.run(main_loop(
+    "oc_test", str(tmp_path), "claude-opus-4-7", permission_mode=permission,
+  )) == 0
+  assert any(
+    "Current agent: **claude**" in call.args[2] for call in send.await_args_list
+  )
+  return current.stop.await_count
+
+
+def test_failed_doubao_switch_keeps_the_running_agent(tmp_path, monkeypatch):
+  assert _try_failing_doubao_switch(tmp_path, monkeypatch) == 1  # /exit only
+
+
+def test_failed_doubao_auth_check_keeps_the_running_agent(tmp_path, monkeypatch):
+  async def signed_out(self):
+    raise RuntimeError("Run doubao login")
+
+  monkeypatch.setattr("nemo.doubao_agent.DoubaoCodingAgent._open_session", signed_out)
+  assert _try_failing_doubao_switch(tmp_path, monkeypatch, permission="bypassPermissions") == 1
+
+
+def test_control_doubao_switch_stopping_first_terminates_healthy_agent(tmp_path, monkeypatch):
+  async def stop_first(current, replacement, project, model, resume):
+    await current.stop()
+    await replacement.start(project, model, resume)
+
+  monkeypatch.setattr("nemo.agent._start_replacement_agent", stop_first)
+  assert _try_failing_doubao_switch(tmp_path, monkeypatch) == 2
+
+
+def _recover_doubao_session_after_first_turn_error(tmp_path, monkeypatch):
+  from nemo.turn import SessionAllocatedEvent
+
+  saved = []
+  turn_finished = asyncio.Event()
+
+  class SessionDB(_FakeDB):
+    def set_sdk_session_id(self, chat, sid, agent, endpoint_key=""):
+      saved.append((chat, sid, agent, endpoint_key))
+
+  class DroppedConnection(_FakeAgent):
+    async def run_turn(self, _prompt, on_event):
+      await asyncio.to_thread(on_event, SessionAllocatedEvent("durable-doubao-session"))
+      raise RuntimeError("Doubao disconnected after accepting a prompt")
+
+  class Channel(_QueuedChannel):
+    async def receive(self, timeout=300):
+      if self._messages and self._messages[0].text == "/exit":
+        await turn_finished.wait()
+      return await super().receive(timeout)
+
+  async def handle_error(*_args, **_kwargs):
+    turn_finished.set()
+    return False
+
+  channel = Channel("oc_test", [
+    _command_message("first task", "om_first"),
+    _command_message("/exit", "om_exit"),
+  ])
+  _mock_doubao_chat(monkeypatch, channel, lambda *_a, **_kw: DroppedConnection(), SessionDB)
+  monkeypatch.setattr("nemo.agent._handle_turn_error", handle_error)
+  assert asyncio.run(asyncio.wait_for(
+    main_loop("oc_test", str(tmp_path), "default", agent="doubao"), timeout=5,
+  )) == 0
+  return saved
+
+
+def test_doubao_session_is_persisted_even_without_done(tmp_path, monkeypatch):
+  assert _recover_doubao_session_after_first_turn_error(tmp_path, monkeypatch) == [
+    ("oc_test", "durable-doubao-session", "doubao", ""),
+  ]
+
+
+def test_control_doubao_done_only_persistence_loses_the_session(tmp_path, monkeypatch):
+  monkeypatch.setattr("nemo.agent.SessionAllocatedEvent", type("IgnoredEvent", (), {}))
+  assert _recover_doubao_session_after_first_turn_error(tmp_path, monkeypatch) == []
+
+
+def test_failed_doubao_default_model_lookup_restores_the_model(tmp_path, monkeypatch):
+  reset_models = []
+  send = mock.AsyncMock()
+  monkeypatch.setattr("nemo.agent._send_response", send)
+
+  class MissingDefault(_FakeAgent):
+    async def reset(self, _project_dir, model, resume=""):
+      reset_models.append(model)
+      if model == "default":
+        raise RuntimeError("Doubao's default model is unavailable.")
+
+  selection = _command_message("/model default", "om_select")
+  selection.is_internal = True
+  channel = _QueuedChannel("oc_test", [selection, _command_message("/exit", "om_exit")])
+  _mock_doubao_chat(monkeypatch, channel, lambda *_a, **_kw: MissingDefault(), _FakeDB)
+  assert asyncio.run(main_loop("oc_test", str(tmp_path), "seed", agent="doubao")) == 0
+  assert reset_models == ["default", "seed"]
+  assert any("Model switch to **default** failed" in call.args[2] for call in send.await_args_list)
+
+
+def test_doubao_stop_finalizes_a_working_card_still_being_created(tmp_path, monkeypatch):
+  from nemo.doubao_agent import _TurnOutput
+
+  sending, stopping, released = asyncio.Event(), asyncio.Event(), asyncio.Event()
+  created = []
+  updates = []
+
+  class Agent(_FakeAgent):
+    async def run_turn(self, _prompt, on_event):
+      await _TurnOutput("", on_event).emit(ProgressEvent("thinking", "", first=True))
+      return 0.0, {}
+
+    async def interrupt(self):
+      stopping.set()
+      # Give the concurrent Stopping card update a chance to run while the
+      # working card is still waiting for its message ID.
+      await asyncio.sleep(0.05)
+      released.set()
+
+  class Channel(_QueuedChannel):
+    async def receive(self, timeout=300):
+      if self._messages and self._messages[0].text == "/esc":
+        await sending.wait()
+      return await super().receive(timeout)
+
+    async def send_turn_card(self, _chat_id, card):
+      created.append(card.get("header", {}).get("title", {}).get("content"))
+      ref = CardRef(message_id=f"om_turn_{len(created)}")
+      if len(created) == 1:
+        sending.set()
+        await released.wait()
+      return ref
+
+    async def update_turn_card(self, ref, card, **_kwargs):
+      updates.append((ref.message_id, card.get("header", {}).get("title", {}).get("content")))
+      return ref
+
+  channel = Channel("oc_test", [
+    _command_message("first task", "om_work"),
+    _command_message("/esc", "om_esc"),
+    _command_message("/exit", "om_exit"),
+  ])
+  _mock_doubao_chat(monkeypatch, channel, lambda *_a, **_kw: Agent(), _FakeDB)
+  assert asyncio.run(asyncio.wait_for(
+    main_loop("oc_test", str(tmp_path), "default", agent="doubao"), timeout=5,
+  )) == 0
+  assert stopping.is_set()
+  assert len(created) == 1
+  assert updates[-1] == ("om_turn_1", "Stopped")
 
 
 def _run_agent_switch(tmp_path, *, prior_codex_session: str = ""):

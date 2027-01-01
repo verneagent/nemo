@@ -660,7 +660,6 @@ class LarkChannel(Channel):
     self._model_sees_video: bool = False
     self._meetings = meetings.MeetingMessages(
       lambda message_id: self._retry_on_auth_error(lark_api.get_message, message_id),
-      lambda number: self._retry_on_auth_error(lark_api.join_meeting, number),
     )
 
   def meeting_request(self, message: IncomingMessage, text: str, *, addressed: bool,
@@ -789,13 +788,6 @@ class LarkChannel(Channel):
         log.warning("Retrying meeting transcript reply (attempt %d): %s", attempt + 1, exc)
         await asyncio.sleep(delay)
     raise RuntimeError("No meeting transcript reply attempt was made.")
-
-  def join_meeting(self, *, number: str = "", invitation: IncomingMessage | None = None
-                   ) -> str:
-    """Execute an agent-requested join through the channel's app identity."""
-    if invitation is not None and invitation.chat_id != self.chat_id:
-      raise ValueError("Meeting invitation belongs to a different chat.")
-    return self._meetings.join(number=number, invitation=invitation)
 
   @property
   def token(self) -> str:

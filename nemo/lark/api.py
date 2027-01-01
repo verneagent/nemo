@@ -186,16 +186,6 @@ def get_bot_info(token: str) -> JsonObject:
   return data.get("bot", {})
 
 
-def join_meeting(token: str, meeting_no: str) -> None:
-  """Join by the public nine-digit meeting number as the Lark app bot."""
-  response = _request(
-    f"{BASE_URL}/vc/v1/bots/join", token,
-    {"join_type": 1, "join_identify": {"meeting_no": meeting_no}}, timeout=10,
-  )
-  if response.get("code") != 0:
-    raise RuntimeError(f"Lark {response.get('code')}: {response.get('msg', '')}")
-
-
 def lookup_open_id_by_email(token: str, email: str) -> str | None:
   """Resolve email to Lark open_id."""
   url = f"{BASE_URL}/contact/v3/users/batch_get_id?user_id_type=open_id"

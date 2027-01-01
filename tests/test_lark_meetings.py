@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from nemo import config, group_config
+from nemo import group_config
 from nemo.channel import IncomingMessage
 from nemo.lark import api, meeting_voice, meeting_wake, meetings
 from nemo.lark import meeting_transcription
@@ -53,15 +53,8 @@ def _prepare(request):
   return result.text if result is not None else None
 
 
-def _tool_args(prompt):
-  command = prompt.split("```sh\n", 1)[1].split("\n```", 1)[0]
-  _, mode, module, *args = shlex.split(command)
-  assert (mode, module) == ("-m", "nemo.lark.meetings")
-  return args
-
-
 def test_voice_tool_uses_the_shared_target_and_preserves_the_natural_invitation():
-  router = meetings.MeetingMessages(Mock(), Mock())
+  router = meetings.MeetingMessages(Mock())
   assert router.request(_text("share", thread_id="one"), LINK,
                         addressed=True, allow_voice=True) is None
   invitation = "进来一起聊两句吧"
@@ -80,7 +73,7 @@ def test_voice_tool_uses_the_shared_target_and_preserves_the_natural_invitation(
 
 
 def test_control_without_voice_tool_support_natural_followup_does_not_select_a_voice_target(monkeypatch):
-  router = meetings.MeetingMessages(Mock(), Mock())
+  router = meetings.MeetingMessages(Mock())
   prepare = router.request
   monkeypatch.setattr(router, "request", lambda *args, **kwargs: prepare(
     *args, **{**kwargs, "allow_voice": False},
@@ -90,20 +83,52 @@ def test_control_without_voice_tool_support_natural_followup_does_not_select_a_v
                            addressed=True, allow_voice=True)
   result = asyncio.run(request())
   assert result.voice_url == ""
-  assert _tool_args(result.text)[-2:] == ["join-number", NUMBER]
+  assert "Browser voice is unavailable" in result.text
+  assert "nemo.lark.meetings" not in result.text
 
 
-@pytest.mark.parametrize("explicit_only", [True, False])
-def test_operator_can_explicitly_choose_the_app_bot_after_browser_failure(explicit_only):
-  router = meetings.MeetingMessages(Mock(return_value=_card()), Mock())
-  native = router.request(EVENT, EVENT.text, addressed=False, allow_voice=True)
-  assert asyncio.run(native()).voice_url
-  text = "请通过飞书应用机器人加入这场会议"
-  request = router.request(
-    _text("app"), text, addressed=True, allow_voice=True, explicit_only=explicit_only)
+@pytest.mark.parametrize("invitation", [
+  None, "进来一起聊两句吧", f"请加入会议 {NUMBER}", "请通过飞书应用机器人加入这场会议",
+])
+def test_meeting_without_browser_voice_reports_unavailability(invitation):
+  router = meetings.MeetingMessages(Mock(return_value=_card()))
+  router.request(_text("share"), LINK, addressed=True)
+  message = EVENT if invitation is None else _text("invite")
+  request = router.request(message, invitation or EVENT.text, addressed=invitation is not None)
   result = asyncio.run(request())
-  assert result.voice_url == ""
-  assert _tool_args(result.text)[-2:] == ["join-number", NUMBER]
+  assert not result.voice_url
+  assert NUMBER in result.text
+  assert "Browser voice is unavailable" in result.text
+  assert "```sh" not in result.text
+
+
+def test_control_restoring_legacy_app_bot_prompt_exposes_join_command(monkeypatch):
+  router = meetings.MeetingMessages(Mock())
+  original = router._prompt
+
+  async def restore_legacy_join_prompt(message, number, **kwargs):
+    context = await original(message, number, **kwargs)
+    return replace(context, text=(
+      f"The user explicitly requested the Lark app bot for {number}.\n"
+      f"```sh\npython -m nemo.lark.meetings --chat-id {CHAT} join-number {number}\n```"
+    ))
+
+  monkeypatch.setattr(router, "_prompt", restore_legacy_join_prompt)
+  router.request(_text("share"), LINK, addressed=True)
+  text = "请通过飞书应用机器人加入这场会议"
+  result = _prepare(router.request(_text("invite"), text, addressed=True))
+  assert f"join-number {NUMBER}" in result
+  assert "```sh" in result
+
+
+def test_legacy_join_cli_exits_with_browser_voice_guidance():
+  result = subprocess.run(
+    [sys.executable, "-m", "nemo.lark.meetings", "--help"],
+    capture_output=True, text=True, timeout=5,
+  )
+  assert result.returncode == 1
+  assert not result.stdout
+  assert "browser voice tool in the current turn" in result.stderr
 
 
 def _exercise_browser_guest_form(*, desktop_launcher=False):
@@ -204,7 +229,7 @@ def test_control_browser_launch_without_virtual_output_flag(tmp_path):
 
 def _exercise_browser_voice_shutdown(
   tmp_path, *, leave_control=True, record_only=False, wake_audio=False, muted_microphone=False,
-  legacy_microphone_lookup=False,
+  legacy_microphone_lookup=False, snapshot=False, capture_audio=True,
 ):
   node = shutil.which("node")
   if node is None:
@@ -221,7 +246,7 @@ def _exercise_browser_voice_shutdown(
     const { appendFileSync } = require('node:fs');
     const record = action => appendFileSync(process.env.NEMO_TEST_GUEST_ACTIONS, action + '\\n');
     let url, browserClosed, waitingForClose, confirmVisible = false, inMeeting = false;
-    let waits = 0, recording = false, captureId;
+    let waits = 0, recording = false, captureId, capturingAudio = false;
     let microphoneMuted = process.env.NEMO_TEST_MUTED_MICROPHONE === '1';
     const bindings = new Map();
     const action = (role, name, visible, click) => ({role, name, visible, click});
@@ -291,6 +316,9 @@ def _exercise_browser_voice_shutdown(
       },
       async evaluate(fn, argument) {
         const frame = { parentFrame: () => null, url: () => url };
+        if (fn.toString().includes('captureMeetingFrame()')) {
+          return 'data:image/jpeg;base64,' + Buffer.from('decoded frame').toString('base64');
+        }
         if (fn.toString().includes('meetingAudioOutput()')) {
           if (process.env.NEMO_TEST_WAKE_AUDIO === '1') {
             return { senders: 1, enabled: Number(!microphoneMuted), packets: 42, energy: 0.025 };
@@ -302,14 +330,14 @@ def _exercise_browser_voice_shutdown(
         }
         if (Number.isInteger(argument?.recordingId) || fn.toString().includes('setRecording(0')) {
           globalThis.window = {nemoMeetingAudio: {
-            async setRecording(recordingId, enabled) {
-              if (!enabled && recording) {
+            async setRecording(recordingId, enabled, _closing, _prepareUnmute, captureAudio = true) {
+              if (!enabled && !recording) return;
+              if (!enabled && capturingAudio) {
                 await bindings.get('nemoRecordingFrame')({frame}, 'AQA=', captureId, true);
                 record('flushed recording');
-              } else if (!enabled) {
-                return;
               }
               recording = enabled;
+              capturingAudio = enabled && captureAudio;
               captureId = recordingId;
               return { recordingId, recording, generation: 3 };
             },
@@ -375,16 +403,27 @@ def _exercise_browser_voice_shutdown(
           await process.stdin.drain()
           assert json.loads(await process.stdout.readline()) == {"policyId": 2, "generation": 2}
         if record_only:
-          process.stdin.write(b'{"recordingId":1,"recording":true}\n')
+          request = {"recordingId": 1, "recording": True}
+          if not capture_audio:
+            request["captureAudio"] = False
+          process.stdin.write(json.dumps(request).encode() + b"\n")
           await process.stdin.drain()
           assert json.loads(await process.stdout.readline()) == {
             "recordingId": 1, "recording": True, "generation": 3,
           }
+        if snapshot:
+          path = tmp_path / "frame.jpg"
+          process.stdin.write(json.dumps({"snapshotId": 1, "snapshotPath": str(path)}).encode() + b"\n")
+          await process.stdin.drain()
+          assert json.loads(await process.stdout.readline()) == {"snapshotId": 1, "captured": True}
+          assert path.read_bytes() == b"decoded frame"
+          assert (path.stat().st_mode & 0o777) == 0o600
         process.stdin.close()
-        if record_only:
+        if record_only and capture_audio:
           assert json.loads(await process.stdout.readline()) == {
             "recordingAudio": "AQA=", "captureId": 1, "final": True,
           }
+        if record_only:
           assert json.loads(await process.stdout.readline()) == {
             "recordingId": 0, "recording": False, "generation": 3,
           }
@@ -401,6 +440,18 @@ def _exercise_browser_voice_shutdown(
 
 def test_stopping_voice_leaves_the_meeting_before_closing_the_browser(tmp_path):
   actions, errors = _exercise_browser_voice_shutdown(tmp_path)
+  assert actions == ["left meeting", "closed browser"]
+  assert errors == ""
+
+
+def test_browser_bridge_writes_a_requested_frame_before_leaving(tmp_path):
+  actions, errors = _exercise_browser_voice_shutdown(tmp_path, snapshot=True)
+  assert actions == ["left meeting", "closed browser"]
+  assert errors == ""
+
+
+def test_browser_bridge_captures_a_frame_while_muted_without_capturing_audio(tmp_path):
+  actions, errors = _exercise_browser_voice_shutdown(tmp_path, record_only=True, snapshot=True, capture_audio=False)
   assert actions == ["left meeting", "closed browser"]
   assert errors == ""
 
@@ -760,7 +811,7 @@ def test_control_without_live_policy_messages_audio_keeps_passing_through():
   assert result == {"levels": [[0.25, 0.5]] * 5, "ids": [], "packets": 0}
 
 
-def _recording_worklet_levels(*, bypass_recording_gate=False, bypass_unmute_barrier=False):
+def _recording_worklet_levels(*, bypass_recording_gate=False, bypass_unmute_barrier=False, capture_audio=True):
   node = shutil.which("node")
   if node is None:
     pytest.skip("Node.js is required to exercise recording-only audio")
@@ -787,7 +838,7 @@ def _recording_worklet_levels(*, bypass_recording_gate=False, bypass_unmute_barr
       return output[0];
     };
     const levels = [chunk()];
-    send({recordingId: 1, recording: true});
+    send({recordingId: 1, recording: true, captureAudio: process.argv[5] === 'true'});
     levels.push(chunk());
     send({command: 'policy', policyId: 1, requireWake: false});
     levels.push(chunk());
@@ -810,7 +861,7 @@ def _recording_worklet_levels(*, bypass_recording_gate=False, bypass_unmute_barr
   worklet = Path(meeting_voice.__file__).with_name("meeting_wake.mjs")
   result = subprocess.run(
     [node, "--input-type=module", "-e", script, "recording-gate", str(worklet),
-     str(bypass_recording_gate).lower(), str(bypass_unmute_barrier).lower()],
+     str(bypass_recording_gate).lower(), str(bypass_unmute_barrier).lower(), str(capture_audio).lower()],
     capture_output=True, text=True, timeout=10, check=True,
   )
   return json.loads(result.stdout)
@@ -833,23 +884,107 @@ def test_control_without_unmute_barrier_passes_speech_before_preparation():
   assert result["levels"][4] == 0.25
 
 
-def test_recording_frames_go_to_offline_whisper_and_are_drained_at_hangup(monkeypatch, tmp_path):
+def test_muted_worklet_discards_audio_when_capture_is_disabled():
+  assert _recording_worklet_levels(capture_audio=False) == {
+    "levels": [0.25, 0, 0, 0, 0, 0, 0.25, 0, 0],
+    "packets": [1920], "acknowledgements": [1, 2, 2, 3, 0],
+  }
+
+
+def _meeting_without_whisper(monkeypatch, tmp_path):
+  monkeypatch.setenv("PATH", str(tmp_path))
+  monkeypatch.delenv("NEMO_MEETING_WHISPER_MODEL", raising=False)
+  bridge = meeting_voice.LarkVoiceBridge(LINK)
+  sent = []
+
+  async def write(frame):
+    sent.append(frame)
+    bridge._recording_reply.set_result({
+      "generation": len(sent), "recording": frame["recording"],
+      "prepared": frame.get("prepareUnmute", False),
+    })
+
+  monkeypatch.setattr(bridge, "_write", write)
+  return bridge, sent
+
+
+def test_missing_whisper_still_mutes_without_capturing_audio(monkeypatch, tmp_path):
+  bridge, sent = _meeting_without_whisper(monkeypatch, tmp_path)
+  on_text = Mock()
+  on_complete = Mock()
+
+  async def run():
+    notice = await bridge.set_recording_only(True, on_text, on_complete=on_complete)
+    assert notice.startswith("已静音，静音期间不会转写。")
+    assert "whisper-cli" in notice
+    assert bridge._recording
+    assert await bridge.set_recording_only(False) is None
+    assert not bridge._recording
+
+  asyncio.run(run())
+  assert sent == [
+    {"recordingId": 1, "recording": True, "captureAudio": False},
+    {"recordingId": 2, "recording": True, "prepareUnmute": True},
+    {"recordingId": 2, "recording": False},
+  ]
+  on_text.assert_not_called()
+  on_complete.assert_called_once_with()
+
+
+def test_control_without_missing_whisper_fallback_leaves_meeting_unmuted(monkeypatch, tmp_path):
+  bridge, sent = _meeting_without_whisper(monkeypatch, tmp_path)
+  original = meeting_transcription.LocalMeetingTranscript
+
+  def rejects_missing_dependencies():
+    try:
+      return original()
+    except meeting_transcription.LocalTranscriptionUnavailable as exc:
+      raise RuntimeError(str(exc)) from exc
+
+  monkeypatch.setattr(meeting_transcription, "LocalMeetingTranscript", rejects_missing_dependencies)
+  with pytest.raises(RuntimeError, match="本地转写需要 whisper-cli"):
+    asyncio.run(bridge.set_recording_only(True, Mock()))
+  assert not bridge._recording
+  assert sent == []
+
+
+def _shared_whisper_model(monkeypatch, tmp_path):
+  shared_model = tmp_path / "models" / "whisper" / "ggml-small.bin"
+  shared_model.parent.mkdir(parents=True)
+  shared_model.touch()
+  monkeypatch.setattr(meeting_transcription, "_DEFAULT_MODEL_PATH", shared_model)
+  return shared_model
+
+
+def test_control_without_shared_model_lookup_requires_an_environment_override(monkeypatch, tmp_path):
+  _shared_whisper_model(monkeypatch, tmp_path)
+  monkeypatch.setattr(meeting_transcription, "_DEFAULT_MODEL_PATH", tmp_path / "unconfigured.bin")
+  monkeypatch.setattr(meeting_transcription.shutil, "which", lambda _: "/test/whisper-cli")
+  with pytest.raises(meeting_transcription.LocalTranscriptionUnavailable, match="本地多语言模型"):
+    meeting_transcription.LocalMeetingTranscript()
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_recording_frames_go_to_offline_whisper_and_are_drained_at_hangup(monkeypatch, tmp_path, override):
+  model = _shared_whisper_model(monkeypatch, tmp_path)
+  if override:
+    model = tmp_path / "custom.bin"
+    model.touch()
+    monkeypatch.setenv("NEMO_MEETING_WHISPER_MODEL", str(model))
   executable = tmp_path / "whisper-cli"
-  executable.write_text(f"#!{sys.executable}\n" + """
+  executable.write_text(f"#!{sys.executable}\nexpected_model = {str(model.resolve())!r}\n" + """
 import sys
 from pathlib import Path
 import wave
 args = sys.argv
+assert args[args.index('-m') + 1] == expected_model
 with wave.open(args[args.index('-f') + 1]) as audio:
     assert (audio.getnchannels(), audio.getsampwidth(), audio.getframerate()) == (1, 2, 16000)
     assert audio.readframes(10) == b'\\x01\\x00' * 10
 Path(args[args.index('-of') + 1] + '.txt').write_text('仅在本地转写')
 """, encoding="utf-8")
   executable.chmod(0o700)
-  model = tmp_path / "model.bin"
-  model.touch()
   monkeypatch.setenv("PATH", str(tmp_path))
-  monkeypatch.setenv("NEMO_MEETING_WHISPER_MODEL", str(model))
 
   async def run():
     bridge = meeting_voice.LarkVoiceBridge(LINK)
@@ -865,7 +1000,7 @@ Path(args[args.index('-of') + 1] + '.txt').write_text('仅在本地转写')
       assert await written.get() == {"recordingId": 1, "recording": True}
       assert not mute.done()
       received.put_nowait({"recordingId": 1, "recording": True, "generation": 1})
-      await mute
+      assert await mute is None
       received.put_nowait({
         "recordingAudio": base64.b64encode(b"\x01\x00" * 10).decode(), "captureId": 1, "final": True,
       })
@@ -1507,6 +1642,133 @@ def test_control_camera_without_canvas_capture_keeps_the_placeholder():
   }
 
 
+def _exercise_meeting_frame(tmp_path, *, include_unrelated_video=False):
+  node, cli = shutil.which("node"), shutil.which("playwright-cli")
+  if node is None or cli is None:
+    pytest.skip("Playwright Chromium is required to test decoded meeting video")
+  script = r"""
+    import {createRequire} from 'node:module';
+    import {pathToFileURL} from 'node:url';
+    const [bridge, control] = process.argv.slice(2);
+    const {installMeetingMedia} = await import(pathToFileURL(bridge));
+    const {chromium} = createRequire(import.meta.url)('playwright');
+    const browser = await chromium.launch({headless:true, channel:'chromium'});
+    try {
+      const page = await browser.newPage();
+      await page.addInitScript(installMeetingMedia);
+      await page.route('http://localhost/meeting', route => route.fulfill({
+        contentType:'text/html', body:'<!doctype html>',
+      }));
+      await page.goto('http://localhost/meeting');
+      const result = await page.evaluate(async control => {
+        const makeStream = color => {
+          const canvas = document.createElement('canvas');
+          canvas.width = 320;
+          canvas.height = 180;
+          const ctx = canvas.getContext('2d');
+          ctx.fillStyle = color;
+          const stream = canvas.captureStream(0);
+          const draw = () => {
+            ctx.fillRect(0, 0, 320, 180);
+            stream.getVideoTracks()[0].requestFrame();
+          };
+          draw();
+          setInterval(draw, 40);
+          return stream;
+        };
+        const attach = async (stream, width) => {
+          const video = document.createElement('video');
+          video.muted = true;
+          video.style.width = width + 'px';
+          video.srcObject = stream;
+          document.body.append(video);
+          await video.play();
+          return video;
+        };
+        const sender = new RTCPeerConnection();
+        const receiver = new RTCPeerConnection();
+        const remote = new Promise(resolve => {
+          receiver.ontrack = event => resolve(new MediaStream([event.track]));
+        });
+        for (const [from, to] of [[sender, receiver], [receiver, sender]]) {
+          const queued = [];
+          to.addEventListener('signalingstatechange', () => {
+            if (to.remoteDescription) for (const candidate of queued.splice(0)) {
+              void to.addIceCandidate(candidate);
+            }
+          });
+          from.onicecandidate = ({candidate}) => {
+            if (!candidate) return;
+            if (to.remoteDescription) void to.addIceCandidate(candidate);
+            else queued.push(candidate);
+          };
+        }
+        const share = makeStream('#00cc00');
+        sender.addTrack(share.getVideoTracks()[0], share);
+        await sender.setLocalDescription(await sender.createOffer());
+        await receiver.setRemoteDescription(sender.localDescription);
+        await receiver.setLocalDescription(await receiver.createAnswer());
+        await sender.setRemoteDescription(receiver.localDescription);
+        const local = await attach(makeStream('#cc0000'), 550);
+        const received = await remote;
+        const video = await attach(received, 320);
+        if (control === 'yes') {
+          // Reproduce treating an unrelated local preview as incoming video.
+          receiver.getReceivers = () => [...RTCPeerConnection.prototype.getReceivers.call(receiver),
+                                         {track: local.srcObject.getVideoTracks()[0]}];
+        }
+        const image = new Image();
+        image.src = window.nemoMeetingAudio.captureMeetingFrame();
+        await image.decode();
+        const pixel = document.createElement('canvas').getContext('2d');
+        pixel.drawImage(image, 0, 0);
+        video.style.display = 'none';
+        let noIncomingFrame;
+        try {
+          window.nemoMeetingAudio.captureMeetingFrame();
+          noIncomingFrame = false;
+        } catch (error) {
+          noIncomingFrame = error.message.includes('no visible incoming');
+        }
+        return {
+          pixels: [...pixel.getImageData(10, 10, 1, 1).data].slice(0, 3),
+          dimensions: [image.naturalWidth, image.naturalHeight],
+          noIncomingFrame,
+        };
+      }, control);
+      console.log(JSON.stringify(result));
+    } finally {
+      await browser.close();
+    }
+  """
+  modules = str(Path(cli).resolve().parent / "node_modules")
+  result = subprocess.run(
+    [node, "--input-type=module", "-e", script, "meeting-frame-test",
+     str(Path(meeting_voice.__file__).with_suffix(".mjs")), "yes" if include_unrelated_video else "no"],
+    env={**os.environ, "NODE_PATH": os.pathsep.join(filter(None, (modules, os.environ.get("NODE_PATH"))))},
+    cwd=tmp_path, capture_output=True, text=True, timeout=15,
+  )
+  if "Executable doesn't exist" in result.stderr:
+    pytest.skip("Playwright Chromium is not installed")
+  assert result.returncode == 0, result.stderr
+  return json.loads(result.stdout)
+
+
+def test_chromium_captures_the_visible_remote_meeting_frame(tmp_path):
+  result = _exercise_meeting_frame(tmp_path)
+  red, green, blue = result["pixels"]
+  assert green > 180 and max(red, blue) < 30
+  assert result["dimensions"] == [320, 180]
+  assert result["noIncomingFrame"]
+
+
+def test_control_allowing_unrelated_video_captures_the_local_preview(tmp_path):
+  result = _exercise_meeting_frame(tmp_path, include_unrelated_video=True)
+  red, green, blue = result["pixels"]
+  assert red > 180 and max(green, blue) < 30
+  assert not result["noIncomingFrame"]
+
+
 def test_voice_tool_joins_only_on_model_call_and_returns_lark_failure(monkeypatch):
   calls = []
 
@@ -1526,11 +1788,18 @@ def test_voice_tool_joins_only_on_model_call_and_returns_lark_failure(monkeypatc
     async with meeting_voice.open_turn_join_tool(LINK) as tool:
       assert tool.bridge is None
       assert calls == []
+      assert "report the browser error and end the attempt" in tool.instruction
       command = shlex.split(tool.instruction.split("```sh\n", 1)[1].split("\n```", 1)[0])
       path = command[-1]
-      with pytest.raises(RuntimeError, match="waiting for the host"):
-        await meeting_voice._request_join(path)
+      failed = await asyncio.create_subprocess_exec(
+        *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+      )
+      stdout, stderr = await asyncio.wait_for(failed.communicate(), 5)
+      assert failed.returncode == 1
+      assert not stdout
+      assert b"The guest is still waiting for the host." in stderr
       assert tool.bridge is None
+      assert calls == [LINK]
       cli = await asyncio.create_subprocess_exec(
         *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
       )
@@ -1542,6 +1811,60 @@ def test_voice_tool_joins_only_on_model_call_and_returns_lark_failure(monkeypatc
       assert calls == [LINK, LINK]
 
   monkeypatch.setattr(meeting_voice, "LarkVoiceBridge", Bridge)
+  asyncio.run(run())
+
+
+def test_meeting_snapshot_command_uses_the_joined_bridge_and_removes_frames_on_leave(monkeypatch):
+  async def run():
+    frames = asyncio.Queue()
+    requests = []
+    real_bridge = meeting_voice.LarkVoiceBridge
+
+    class Bridge(real_bridge):
+      async def offer(self):
+        self._reader = asyncio.create_task(self._read_output())
+        return "v=offer"
+
+      async def _write(self, frame):
+        requests.append(frame)
+        snapshot_id = frame["snapshotId"]
+        frames.put_nowait({"snapshotId": snapshot_id - 1, "snapshotError": "stale reply"})
+        if snapshot_id == 1:
+          frames.put_nowait({"snapshotId": snapshot_id, "snapshotError": "No visible video"})
+          return
+        Path(frame["snapshotPath"]).write_bytes(b"\xff\xd8test-frame\xff\xd9")
+        frames.put_nowait({"snapshotId": snapshot_id, "captured": True})
+
+      async def _read_process(self):
+        return await frames.get()
+
+      async def close(self):
+        frames.put_nowait({"status": "closed"})
+        await self._reader
+
+    monkeypatch.setattr(meeting_voice, "LarkVoiceBridge", Bridge)
+    async with asyncio.timeout(8):
+      async with meeting_voice.open_turn_join_tool(LINK) as tool:
+        socket = shlex.split(tool.instruction.splitlines()[-2])[-1]
+        with pytest.raises(RuntimeError, match="not connected"):
+          await meeting_voice._request_tool(socket, b"snapshot\n")
+        assert "is ready" in await meeting_voice._request_join(socket)
+        assert not requests
+        with pytest.raises(RuntimeError, match="No visible video"):
+          await meeting_voice._request_tool(socket, b"snapshot\n")
+        command = shlex.split(tool.bridge.snapshot_command)
+        cli = await asyncio.create_subprocess_exec(
+          *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        output, errors = await cli.communicate()
+        assert cli.returncode == 0, errors.decode()
+        image = Path(output.decode().strip())
+        assert image.read_bytes() == b"\xff\xd8test-frame\xff\xd9"
+        assert image.parent == Path(socket).parent
+        assert (image.parent.stat().st_mode & 0o777) == 0o700
+      assert not image.exists()
+      assert not Path(socket).exists()
+
   asyncio.run(run())
 
 
@@ -1575,16 +1898,10 @@ def test_voice_tool_cancels_pending_browser_join_when_turn_ends(monkeypatch):
   asyncio.run(run())
 
 
-def test_lark_channel_reads_native_card_for_the_model_and_joins_only_on_tool_call(
-    monkeypatch, capsys,
-):
+def test_lark_channel_reads_native_card_once_for_browser_voice(monkeypatch):
   load = Mock(return_value=_card())
-  join = Mock()
   monkeypatch.setattr(api, "get_message", load)
-  monkeypatch.setattr(api, "join_meeting", join)
   monkeypatch.setattr(LarkChannel, "token", property(lambda self: "token"))
-  monkeypatch.setattr(config, "set_profile", Mock())
-  monkeypatch.setattr(meetings, "profile_path", lambda: "/profile/test-bot.json")
   config_lookup = Mock(side_effect=AssertionError("Meeting tool must work without a config pin"))
   monkeypatch.setattr(group_config, "load_config", config_lookup)
   channel = LarkChannel(CHAT)
@@ -1592,44 +1909,26 @@ def test_lark_channel_reads_native_card_for_the_model_and_joins_only_on_tool_cal
   async def handle():
     assert channel.meeting_request(replace(EVENT, chat_id="oc_other"), "",
                                    addressed=False) is None
-    first = channel.meeting_request(EVENT, EVENT.text, addressed=False)
-    duplicate = channel.meeting_request(EVENT, EVENT.text, addressed=False)
+    first = channel.meeting_request(EVENT, EVENT.text, addressed=False, allow_voice=True)
+    duplicate = channel.meeting_request(EVENT, EVENT.text, addressed=False, allow_voice=True)
     assert first is not None and duplicate is not None
     return await asyncio.gather(first(), duplicate())
 
   result, dup_result = asyncio.run(handle())
   assert NUMBER in result.text
+  assert result.voice_url == f"https://vc.larksuite.com/j/{NUMBER}"
   assert dup_result is None
   load.assert_called_once_with("token", EVENT.message_id)
-  join.assert_not_called()
-  assert meetings.main(_tool_args(result.text)) == 0
   config_lookup.assert_not_called()
-  config.set_profile.assert_called_once_with("test-bot")
-  assert load.call_count == 2
-  join.assert_called_once_with("token", NUMBER)
-  assert f"joined Lark meeting {NUMBER}" in capsys.readouterr().out
-
-
-def test_join_tool_returns_the_lark_error_and_nonzero_status_to_the_model(monkeypatch, capsys):
-  denial = 'Lark 121027: This agent cannot join because "AI Summary" is turned off'
-  monkeypatch.setattr(api, "join_meeting", Mock(side_effect=RuntimeError(denial)))
-  monkeypatch.setattr(LarkChannel, "token", property(lambda self: "token"))
-  monkeypatch.setattr(config, "set_profile", Mock())
-  tool_args = ["--chat-id", CHAT, "join-number", NUMBER]
-  assert meetings.main(tool_args) == 1
-  result = capsys.readouterr()
-  assert denial in result.err
-  assert result.out == ""
 
 
 def test_control_without_card_readback_the_relay_placeholder_cannot_join(monkeypatch):
-  join = Mock()
-  router = meetings.MeetingMessages(Mock(return_value=_card()), join)
+  router = meetings.MeetingMessages(Mock(return_value=_card()))
   monkeypatch.setattr(meetings, "parse_card", lambda *args: ("", False))
-  result = _prepare(router.request(EVENT, EVENT.text, addressed=False))
-  assert "Could not read" in result
-  assert "join-card" not in result
-  join.assert_not_called()
+  request = router.request(EVENT, EVENT.text, addressed=False, allow_voice=True)
+  result = asyncio.run(request())
+  assert "Could not read" in result.text
+  assert not result.voice_url
 
 
 @pytest.mark.parametrize("overrides", [
@@ -1639,38 +1938,22 @@ def test_control_without_card_readback_the_relay_placeholder_cannot_join(monkeyp
   {"sender": {"sender_type": "user", "id_type": "open_id", "id": "ou_other"}},
 ])
 def test_unverified_card_cannot_join(overrides):
-  join = Mock()
-  router = meetings.MeetingMessages(Mock(return_value={**_card(), **overrides}), join)
-  result = _prepare(router.request(EVENT, EVENT.text, addressed=True))
-  assert "Could not read" in result
-  assert "join-card" not in result
-  with pytest.raises(ValueError, match="Could not read"):
-    router.join(invitation=EVENT)
-  join.assert_not_called()
-
-
-def test_tool_rechecks_if_the_card_has_ended_since_prompt_preparation():
-  join = Mock()
-  load = Mock(side_effect=[_card(), _card(ended="1798609000000")])
-  router = meetings.MeetingMessages(load, join)
-  result = _prepare(router.request(EVENT, EVENT.text, addressed=False))
-  assert "join-card" in result
-  with pytest.raises(ValueError, match="already ended"):
-    router.join(invitation=EVENT)
-  join.assert_not_called()
+  router = meetings.MeetingMessages(Mock(return_value={**_card(), **overrides}))
+  request = router.request(EVENT, EVENT.text, addressed=True, allow_voice=True)
+  result = asyncio.run(request())
+  assert "Could not read" in result.text
+  assert not result.voice_url
 
 
 def test_verified_direct_card_offers_main_voice_without_an_at_mention():
-  join = Mock()
   load = Mock(side_effect=[_card(), _card(ended="1798609000000")])
-  router = meetings.MeetingMessages(load, join)
+  router = meetings.MeetingMessages(load)
   request = router.request(EVENT, EVENT.text, addressed=False, allow_voice=True)
   active = asyncio.run(request())
   assert active.voice_url == f"https://vc.larksuite.com/j/{NUMBER}"
-  assert "join-card" not in active.text
-  join.assert_not_called()
+  assert "```sh" not in active.text
 
-  fresh_router = meetings.MeetingMessages(load, join)
+  fresh_router = meetings.MeetingMessages(load)
   ended = fresh_router.request(EVENT, EVENT.text, addressed=False, allow_voice=True)
   result = asyncio.run(ended())
   assert not result.voice_url
@@ -1683,21 +1966,19 @@ def test_verified_direct_card_offers_main_voice_without_an_at_mention():
   f"Garland Diego邀请你加入Lark视频会议 会议 ID：870 636 296 会议链接：{LINK}",
 ])
 def test_shared_number_or_link_needs_an_explicit_join(shared):
-  load, join = Mock(), Mock()
-  router = meetings.MeetingMessages(load, join)
+  load = Mock()
+  router = meetings.MeetingMessages(load)
   assert router.request(_text("om_link"), shared, addressed=False) is None
   assert router.request(_text("om_unaddressed"), "加入", addressed=False) is None
   load.assert_not_called()
-  join.assert_not_called()
-  result = _prepare(router.request(_text("om_join"), "请帮我加入会议", addressed=True))
-  assert _tool_args(result)[-2:] == ["join-number", NUMBER]
-  join.assert_not_called()
+  request = router.request(_text("om_join"), "请帮我加入会议", addressed=True, allow_voice=True)
+  assert NUMBER in asyncio.run(request()).voice_url
 
 
 @pytest.mark.parametrize("target", [NUMBER, LINK])
 @pytest.mark.parametrize("addressed", [False, True])
 def test_removed_meeting_join_command_provides_no_meeting_context(target, addressed):
-  router = meetings.MeetingMessages(Mock(), Mock())
+  router = meetings.MeetingMessages(Mock())
   assert router.request(_text("om_removed"), f"/meeting join {target}",
                         addressed=addressed, allow_voice=True) is None
   assert router.request(_text("om_followup"), "进来一起聊两句吧",
@@ -1707,39 +1988,38 @@ def test_removed_meeting_join_command_provides_no_meeting_context(target, addres
 def test_control_restoring_meeting_join_syntax_provides_a_voice_tool(monkeypatch):
   pattern = meetings._JOIN.pattern.replace("^(?:", r"^(?:/meeting[ \t]+join|", 1)
   monkeypatch.setattr(meetings, "_JOIN", re.compile(pattern, meetings._JOIN.flags))
-  router = meetings.MeetingMessages(Mock(), Mock())
+  router = meetings.MeetingMessages(Mock())
   request = router.request(_text("om_removed"), f"/meeting join {LINK}",
                            addressed=True, allow_voice=True)
   assert asyncio.run(request()).voice_url == LINK
 
 
 def test_explicit_target_and_quoted_target_stay_in_their_context():
-  join = Mock()
-  router = meetings.MeetingMessages(Mock(), join)
+  router = meetings.MeetingMessages(Mock())
   router.request(_text("om_old", thread_id="omt_one"), NUMBER, addressed=True)
   router.request(_text("om_new", thread_id="omt_one"), "111222333", addressed=True)
   reply = _text("om_reply", thread_id="omt_one", parent_id="om_old")
-  assert _tool_args(_prepare(router.request(reply, "加入", addressed=True)))[-1] == NUMBER
+  request = router.request(reply, "加入", addressed=True, allow_voice=True)
+  assert asyncio.run(request()).voice_url == f"https://vc.larksuite.com/j/{NUMBER}"
   no_target = _text("om_other_thread", thread_id="omt_two")
   assert router.request(no_target, "加入", addressed=True) is None
   assert "Ask for one" in _prepare(router.request(no_target, "加入会议", addressed=True))
   explicit = _text("om_explicit", thread_id="omt_two")
   invitation = f"请加入会议 {LINK}"
-  assert router.request(explicit, invitation, addressed=False) is None
-  requested = _prepare(router.request(explicit, invitation, addressed=True))
-  assert _tool_args(requested)[-2:] == ["join-number", NUMBER]
-  join.assert_not_called()
+  assert router.request(explicit, invitation, addressed=False, allow_voice=True) is None
+  requested = router.request(explicit, invitation, addressed=True, allow_voice=True)
+  assert asyncio.run(requested()).voice_url == LINK
 
 
 @pytest.mark.parametrize("text", ["加入", "请加入项目", "加入 这个小组", "join", "join the team"])
 def test_ordinary_join_requests_without_meeting_context_stay_in_chat(text):
-  router = meetings.MeetingMessages(Mock(), Mock())
+  router = meetings.MeetingMessages(Mock())
   assert router.request(_text("om_chat"), text, addressed=True) is None
 
 
 def test_forwarded_internal_and_ambiguous_messages_cannot_join():
-  load, join = Mock(), Mock()
-  router = meetings.MeetingMessages(load, join)
+  load = Mock()
+  router = meetings.MeetingMessages(load)
   assert router.request(replace(EVENT, msg_type="merge_forward"), LINK, addressed=True) is None
   assert router.request(replace(EVENT, is_internal=True), "", addressed=True) is None
   ambiguous = f"请加入会议 {LINK} https://vc-sg.larksuite.com/j/111222333"
@@ -1748,14 +2028,3 @@ def test_forwarded_internal_and_ambiguous_messages_cannot_join():
     action = router.request(_text(f"om_invalid_{index}"), text, addressed=True)
     assert "Ask for one" in _prepare(action)
   load.assert_not_called()
-  join.assert_not_called()
-
-
-def test_join_api_uses_tenant_token_and_meeting_number(monkeypatch):
-  request = Mock(return_value={"code": 0, "data": None})
-  monkeypatch.setattr(api, "_request", request)
-  api.join_meeting("token", NUMBER)
-  request.assert_called_once_with(
-    f"{api.BASE_URL}/vc/v1/bots/join", "token",
-    {"join_type": 1, "join_identify": {"meeting_no": NUMBER}}, timeout=10,
-  )
