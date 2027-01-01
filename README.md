@@ -100,8 +100,11 @@ restores the chat's wake-phrase policy.
 |---|---|---|---|
 | `claude` (default) | Claude Code settings | In-process Claude Agent SDK | `ANTHROPIC_API_KEY` or logged-in Claude credentials |
 | `codex` | Codex settings | Local App Server over stdio | Codex CLI 0.180.0 or later on `PATH` and a Codex login or API key. |
+| `doubao` | Doubao settings | Local Doubao CLI over ACP v1 | Doubao CLI on `PATH` and an account verified by `doubao auth status --verify`. |
 
 Select a runtime with `--agent` or `/agent`. All agents follow their own CLI or project configuration by default. Set `--model` to choose a model explicitly, or use `/model` to open the model picker and submit a choice. Select `default` to return to the agent's default.
+
+Install Doubao with `npm install -g @bytedance/doubao-cli` and run `doubao login` on the Nemo host. Use `NEMO_DOUBAO_PATH` to select a specific executable. The adapter supports `bypassPermissions` for unattended tasks and `default` or `plan` for restricted tasks. In restricted modes, Nemo declines tool requests that require interactive approval.
 
 ### Reasoning effort
 

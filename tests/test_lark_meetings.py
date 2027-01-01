@@ -203,7 +203,7 @@ def test_control_browser_launch_without_virtual_output_flag(tmp_path):
 
 def _exercise_browser_voice_shutdown(
   tmp_path, *, leave_control=True, record_only=False, wake_audio=False, muted_microphone=False,
-  legacy_microphone_lookup=False, snapshot=False,
+  legacy_microphone_lookup=False, snapshot=False, capture_audio=True,
 ):
   node = shutil.which("node")
   if node is None:
@@ -220,7 +220,7 @@ def _exercise_browser_voice_shutdown(
     const { appendFileSync } = require('node:fs');
     const record = action => appendFileSync(process.env.NEMO_TEST_GUEST_ACTIONS, action + '\\n');
     let url, browserClosed, waitingForClose, confirmVisible = false, inMeeting = false;
-    let waits = 0, recording = false, captureId;
+    let waits = 0, recording = false, captureId, capturingAudio = false;
     let microphoneMuted = process.env.NEMO_TEST_MUTED_MICROPHONE === '1';
     const bindings = new Map();
     const action = (role, name, visible, click) => ({role, name, visible, click});
@@ -304,14 +304,14 @@ def _exercise_browser_voice_shutdown(
         }
         if (Number.isInteger(argument?.recordingId) || fn.toString().includes('setRecording(0')) {
           globalThis.window = {nemoMeetingAudio: {
-            async setRecording(recordingId, enabled) {
-              if (!enabled && recording) {
+            async setRecording(recordingId, enabled, _closing, _prepareUnmute, captureAudio = true) {
+              if (!enabled && !recording) return;
+              if (!enabled && capturingAudio) {
                 await bindings.get('nemoRecordingFrame')({frame}, 'AQA=', captureId, true);
                 record('flushed recording');
-              } else if (!enabled) {
-                return;
               }
               recording = enabled;
+              capturingAudio = enabled && captureAudio;
               captureId = recordingId;
               return { recordingId, recording, generation: 3 };
             },
@@ -366,13 +366,6 @@ def _exercise_browser_voice_shutdown(
         process.stdin.write(b'{"sdp":"v=answer"}\n')
         await process.stdin.drain()
         assert json.loads(await process.stdout.readline()) == {"status": "connected"}
-        if snapshot:
-          path = tmp_path / "frame.jpg"
-          process.stdin.write(json.dumps({"snapshotId": 1, "snapshotPath": str(path)}).encode() + b"\n")
-          await process.stdin.drain()
-          assert json.loads(await process.stdout.readline()) == {"snapshotId": 1, "captured": True}
-          assert path.read_bytes() == b"decoded frame"
-          assert (path.stat().st_mode & 0o777) == 0o600
         if wake_audio:
           packet = json.loads(await process.stdout.readline())
           assert packet == {"wakeAudio": "AEA=", "awake": False, "generation": 0, "capturedAt": 4800}
@@ -384,16 +377,27 @@ def _exercise_browser_voice_shutdown(
           await process.stdin.drain()
           assert json.loads(await process.stdout.readline()) == {"policyId": 2, "generation": 2}
         if record_only:
-          process.stdin.write(b'{"recordingId":1,"recording":true}\n')
+          request = {"recordingId": 1, "recording": True}
+          if not capture_audio:
+            request["captureAudio"] = False
+          process.stdin.write(json.dumps(request).encode() + b"\n")
           await process.stdin.drain()
           assert json.loads(await process.stdout.readline()) == {
             "recordingId": 1, "recording": True, "generation": 3,
           }
+        if snapshot:
+          path = tmp_path / "frame.jpg"
+          process.stdin.write(json.dumps({"snapshotId": 1, "snapshotPath": str(path)}).encode() + b"\n")
+          await process.stdin.drain()
+          assert json.loads(await process.stdout.readline()) == {"snapshotId": 1, "captured": True}
+          assert path.read_bytes() == b"decoded frame"
+          assert (path.stat().st_mode & 0o777) == 0o600
         process.stdin.close()
-        if record_only:
+        if record_only and capture_audio:
           assert json.loads(await process.stdout.readline()) == {
             "recordingAudio": "AQA=", "captureId": 1, "final": True,
           }
+        if record_only:
           assert json.loads(await process.stdout.readline()) == {
             "recordingId": 0, "recording": False, "generation": 3,
           }
@@ -416,6 +420,12 @@ def test_stopping_voice_leaves_the_meeting_before_closing_the_browser(tmp_path):
 
 def test_browser_bridge_writes_a_requested_frame_before_leaving(tmp_path):
   actions, errors = _exercise_browser_voice_shutdown(tmp_path, snapshot=True)
+  assert actions == ["left meeting", "closed browser"]
+  assert errors == ""
+
+
+def test_browser_bridge_captures_a_frame_while_muted_without_capturing_audio(tmp_path):
+  actions, errors = _exercise_browser_voice_shutdown(tmp_path, record_only=True, snapshot=True, capture_audio=False)
   assert actions == ["left meeting", "closed browser"]
   assert errors == ""
 
