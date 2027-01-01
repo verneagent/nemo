@@ -55,6 +55,16 @@ class LocalMeetingTranscript:
     if self._worker is None or self._worker.done():
       self._worker = asyncio.create_task(self._drain())
 
+  def finish_interval(self, on_complete: Callable[[], None] | None) -> None:
+    """Flush the interval and notify once its queued speech has arrived."""
+    self.flush()
+    if on_complete is None:
+      return
+    if self._worker is None or self._worker.done():
+      on_complete()
+    else:
+      self._worker.add_done_callback(lambda _worker: on_complete())
+
   async def finish(self) -> bool:
     self.flush()
     if self._worker is not None:

@@ -33,7 +33,9 @@ from .coding_agent import (
   CodingAgent, EffortOptions, EndpointConfig, SteerReceipt,
   unknown_steer_message,
 )
-from .channel import CardRef, Channel, IncomingMessage, MeetingPrompt, MeetingVoiceTool, TurnCardCtx
+from .channel import (
+  CardRef, Channel, IncomingMessage, MeetingPrompt, MeetingTranscriptDelivery, MeetingVoiceTool, TurnCardCtx,
+)
 from .fork import (
   FORK_ACTION_PREFIXES, FORK_OPEN_PREFIX, ForkManager, ForkSession,
   build_listing_card, fork_listing_markdown,
@@ -2433,14 +2435,36 @@ def _cancellation_is_ours() -> bool:
   return current is not None and current.cancelling()
 
 
-def _meeting_transcript_segments(
-  history: list[VoiceTranscriptEvent | list[VoiceTranscriptEvent]],
-) -> list[VoiceTranscriptEvent]:
-  return [event for slot in history for event in (slot if isinstance(slot, list) else (slot,))]
+@dataclasses.dataclass
+class _MeetingRecording:
+  segments: list[VoiceTranscriptEvent] = dataclasses.field(default_factory=list)
+  complete: bool = False
+
+
+type _MeetingTranscriptHistory = list[VoiceTranscriptEvent | _MeetingRecording]
+
+
+def _meeting_transcript_segments(history: _MeetingTranscriptHistory) -> list[VoiceTranscriptEvent]:
+  return [event for slot in history
+          for event in (slot.segments if isinstance(slot, _MeetingRecording) else (slot,))]
+
+
+def _live_meeting_transcript(
+  history: _MeetingTranscriptHistory,
+) -> tuple[list[VoiceTranscriptEvent], list[VoiceTranscriptEvent]]:
+  for index, slot in enumerate(history):
+    if isinstance(slot, _MeetingRecording) and not slot.complete:
+      # A recorder can still append to this slot. Later speech can appear
+      # in the live preview, but sealing it would shift the saved cursor.
+      return (
+        _meeting_transcript_segments(history[:index + 1]),
+        _meeting_transcript_segments(history[index + 1:]),
+      )
+  return _meeting_transcript_segments(history), []
 
 
 async def _settle_meeting_publication(
-  ready: asyncio.Task[CardRef | None], publication: asyncio.Task[None], *, recording: bool,
+  ready: asyncio.Task[None], publication: asyncio.Task[None], *, recording: bool,
 ) -> None:
   # The live card writer still references the current turn. Offline
   # finalization uses snapshots and can continue after the turn releases it.
@@ -4964,7 +4988,7 @@ async def main_loop(
       prepared_require_wake = need_mention
       meeting_tool = channel.meeting_voice(voice_url, require_wake=prepared_require_wake) if voice_url else None
       # Each muted interval reserves a slot before Whisper returns any text.
-      voice_transcript: list[VoiceTranscriptEvent | list[VoiceTranscriptEvent]] = []
+      voice_transcript: _MeetingTranscriptHistory = []
       voice_started_at = 0.0
       voice_connected = False
       voice_failed = False
@@ -4974,10 +4998,10 @@ async def main_loop(
       voice_recording = False
       voice_policy_settled: asyncio.Event | None = None
       voice_publish: asyncio.Task[None] | None = None
-      voice_card_ready: asyncio.Task[CardRef | None] | None = None
+      voice_card_ready: asyncio.Task[None] | None = None
       voice_publication_started = asyncio.Event()
       voice_drafts: dict[tuple[str, str], VoiceTranscriptEvent] = {}
-      voice_card: CardRef | None = None
+      voice_delivery = MeetingTranscriptDelivery()
       voice_refresh: asyncio.Task[None] | None = None
       voice_dirty = False
 
@@ -4991,19 +5015,31 @@ async def main_loop(
         except Exception as exc:
           log.warning("Voice text reply delivery failed: %s", exc)
 
+      async def _render_voice_transcript(
+        source: IncomingMessage, url: str, started_at: float, delivery: MeetingTranscriptDelivery,
+        segments: list[VoiceTranscriptEvent], drafts: list[VoiceTranscriptEvent], *,
+        final: bool, incomplete: bool = False,
+      ) -> None:
+        try:
+          await channel.update_meeting_transcript(
+            source, url, started_at, segments, drafts,
+            delivery=delivery, final=final, incomplete=incomplete,
+          )
+        finally:
+          for message_id in delivery.new_messages:
+            _register_msg(message_id, source.chat_id)
+          delivery.new_messages.clear()
+
       async def _refresh_voice_card() -> None:
-        nonlocal voice_dirty, voice_card
+        nonlocal voice_dirty
         while voice_dirty and voice_publish is None:
           voice_dirty = False
           try:
-            previous = voice_card
-            voice_card = await channel.update_meeting_transcript(
-              reply, voice_url, voice_started_at, _meeting_transcript_segments(voice_transcript),
-              list(voice_drafts.values()),
-              ref=voice_card, final=False, incomplete=False,
+            segments, pending = _live_meeting_transcript(voice_transcript)
+            await _render_voice_transcript(
+              reply, voice_url, voice_started_at, voice_delivery, segments,
+              [*pending, *voice_drafts.values()], final=False,
             )
-            if voice_card and (previous is None or voice_card.message_id != previous.message_id):
-              _register_msg(voice_card.message_id, chat_id)
           except Exception as exc:
             log.warning("Live meeting transcript update failed, retrying the latest snapshot: %s", exc)
             voice_dirty = True
@@ -5025,12 +5061,14 @@ async def main_loop(
               draft = previous.text.lstrip()
               if draft.startswith(event.text) and (remaining := draft[len(event.text):].strip()):
                 voice_drafts[key] = dataclasses.replace(previous, text=remaining)
-            if event.text:
+            if event.text.strip():
               voice_transcript.append(event)
           else:
             previous = voice_drafts.get(key)
             voice_drafts[key] = (dataclasses.replace(event, text=previous.text + event.text)
                                  if previous else event)
+          if not (event.text or (previous and previous.text)):
+            return
         voice_dirty = True
         if voice_refresh is None or voice_refresh.done():
           voice_refresh = asyncio.create_task(_refresh_voice_card())
@@ -5054,20 +5092,24 @@ async def main_loop(
         nonlocal _meeting_controls
         if not signal_detected:
           _meeting_controls = cards.MeetingControls(uuid.uuid4().hex)
-        _queue_voice_card()
 
-      def _reserve_recording() -> Callable[[str], None]:
-        segment: list[VoiceTranscriptEvent] = []
-        voice_transcript.append(segment)
+      def _reserve_recording() -> tuple[Callable[[str], None], Callable[[], None]]:
+        recording = _MeetingRecording()
+        voice_transcript.append(recording)
         publication_started = voice_publication_started
         refresh = _queue_voice_card
 
         def on_text(text: str) -> None:
-          segment.append(VoiceTranscriptEvent("user", text))
+          recording.segments.append(VoiceTranscriptEvent("user", text))
           if not publication_started.is_set():
             refresh()
 
-        return on_text
+        def on_complete() -> None:
+          recording.complete = True
+          if not publication_started.is_set():
+            refresh()
+
+        return on_text, on_complete
 
       def _start_voice_publication(incomplete: bool) -> asyncio.Task[None]:
         nonlocal voice_publish, voice_card_ready, _meeting_controls
@@ -5077,7 +5119,7 @@ async def main_loop(
           voice_card_ready = asyncio.create_task(_finish_live_voice_card())
           voice_publish = asyncio.create_task(_deliver_voice_transcript(
             reply, voice_url, voice_started_at, voice_transcript, list(voice_drafts.values()),
-            voice_card_ready, recording_tool, incomplete,
+            voice_delivery, voice_card_ready, recording_tool, incomplete,
           ))
           _meeting_transcript_tasks.add(voice_publish)
           voice_publish.add_done_callback(_meeting_transcript_tasks.discard)
@@ -5091,20 +5133,19 @@ async def main_loop(
           await _settle_meeting_publication(
             voice_card_ready, publication, recording=recording_tool is not None)
 
-      async def _finish_live_voice_card() -> CardRef | None:
+      async def _finish_live_voice_card() -> None:
         if _turn_card_ref is not None and voice_running and not signal_detected:
           await asyncio.to_thread(_update_working, persist=True)
         if voice_refresh is not None:
           await voice_refresh
-        return voice_card
 
       async def _deliver_voice_transcript(
         source: IncomingMessage, url: str, started_at: float,
-        history: list[VoiceTranscriptEvent | list[VoiceTranscriptEvent]],
-        drafts: list[VoiceTranscriptEvent], ready: asyncio.Task[CardRef | None],
+        history: _MeetingTranscriptHistory, drafts: list[VoiceTranscriptEvent],
+        delivery: MeetingTranscriptDelivery, ready: asyncio.Task[None],
         recorder: MeetingVoiceTool | None, incomplete: bool,
       ) -> None:
-        ref = await ready
+        await ready
         recording_incomplete = False
         if recorder is not None:
           try:
@@ -5122,21 +5163,13 @@ async def main_loop(
             await _send_response(channel, chat_id, "部分会议音频未能完成本地转写。", db)
           except Exception as exc:
             log.warning("Could not send the incomplete meeting transcription notice: %s", exc)
-        if ref is None and not (segments or drafts):
+        if delivery.active_card is None and not segments:
           return
         try:
-          final_card = await channel.update_meeting_transcript(
-            source, url, started_at, segments, drafts,
-            ref=ref, final=True, incomplete=incomplete,
+          await _render_voice_transcript(
+            source, url, started_at, delivery, segments, drafts,
+            final=True, incomplete=incomplete,
           )
-          if final_card:
-            if ref is None or final_card.message_id != ref.message_id:
-              _register_msg(final_card.message_id, chat_id)
-          elif segments:
-            message_id = await channel.send_meeting_transcript(
-              source, url, started_at, segments, incomplete=incomplete)
-            if message_id:
-              _register_msg(message_id, chat_id)
         except Exception as exc:
           log.warning("Meeting transcript delivery failed: %s", exc)
           try:
@@ -5593,7 +5626,11 @@ async def main_loop(
               recording_tool = tool
               try:
                 mute = command == "mute"
-                await tool.set_recording_only(mute, _reserve_recording() if mute else None)
+                if mute:
+                  on_text, on_complete = _reserve_recording()
+                  await tool.set_recording_only(True, on_text, on_complete=on_complete)
+                else:
+                  await tool.set_recording_only(False)
               except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
                 log.warning("Could not change Lark meeting recording mode: %s", exc)
                 await _send_response(channel, chat_id, f"无法切换会议静音。{exc}", db)

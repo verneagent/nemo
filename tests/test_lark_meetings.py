@@ -203,7 +203,7 @@ def test_control_browser_launch_without_virtual_output_flag(tmp_path):
 
 def _exercise_browser_voice_shutdown(
   tmp_path, *, leave_control=True, record_only=False, wake_audio=False, muted_microphone=False,
-  legacy_microphone_lookup=False,
+  legacy_microphone_lookup=False, snapshot=False,
 ):
   node = shutil.which("node")
   if node is None:
@@ -290,6 +290,9 @@ def _exercise_browser_voice_shutdown(
       },
       async evaluate(fn, argument) {
         const frame = { parentFrame: () => null, url: () => url };
+        if (fn.toString().includes('captureMeetingFrame()')) {
+          return 'data:image/jpeg;base64,' + Buffer.from('decoded frame').toString('base64');
+        }
         if (fn.toString().includes('meetingAudioOutput()')) {
           if (process.env.NEMO_TEST_WAKE_AUDIO === '1') {
             return { senders: 1, enabled: Number(!microphoneMuted), packets: 42, energy: 0.025 };
@@ -363,6 +366,13 @@ def _exercise_browser_voice_shutdown(
         process.stdin.write(b'{"sdp":"v=answer"}\n')
         await process.stdin.drain()
         assert json.loads(await process.stdout.readline()) == {"status": "connected"}
+        if snapshot:
+          path = tmp_path / "frame.jpg"
+          process.stdin.write(json.dumps({"snapshotId": 1, "snapshotPath": str(path)}).encode() + b"\n")
+          await process.stdin.drain()
+          assert json.loads(await process.stdout.readline()) == {"snapshotId": 1, "captured": True}
+          assert path.read_bytes() == b"decoded frame"
+          assert (path.stat().st_mode & 0o777) == 0o600
         if wake_audio:
           packet = json.loads(await process.stdout.readline())
           assert packet == {"wakeAudio": "AEA=", "awake": False, "generation": 0, "capturedAt": 4800}
@@ -400,6 +410,12 @@ def _exercise_browser_voice_shutdown(
 
 def test_stopping_voice_leaves_the_meeting_before_closing_the_browser(tmp_path):
   actions, errors = _exercise_browser_voice_shutdown(tmp_path)
+  assert actions == ["left meeting", "closed browser"]
+  assert errors == ""
+
+
+def test_browser_bridge_writes_a_requested_frame_before_leaving(tmp_path):
+  actions, errors = _exercise_browser_voice_shutdown(tmp_path, snapshot=True)
   assert actions == ["left meeting", "closed browser"]
   assert errors == ""
 
@@ -857,9 +873,10 @@ Path(args[args.index('-of') + 1] + '.txt').write_text('仅在本地转写')
     monkeypatch.setattr(bridge, "_read_process", received.get)
     monkeypatch.setattr(bridge, "_write", written.put)
     texts = []
+    interval_complete = asyncio.Event()
     reader = asyncio.create_task(bridge._read_output())
     try:
-      mute = asyncio.create_task(bridge.set_recording_only(True, texts.append))
+      mute = asyncio.create_task(bridge.set_recording_only(True, texts.append, on_complete=interval_complete.set))
       assert await written.get() == {"recordingId": 1, "recording": True}
       assert not mute.done()
       received.put_nowait({"recordingId": 1, "recording": True, "generation": 1})
@@ -867,6 +884,8 @@ Path(args[args.index('-of') + 1] + '.txt').write_text('仅在本地转写')
       received.put_nowait({
         "recordingAudio": base64.b64encode(b"\x01\x00" * 10).decode(), "captureId": 1, "final": True,
       })
+      await interval_complete.wait()
+      assert texts == ["仅在本地转写"]
       received.put_nowait({"recordingId": 0, "recording": False, "generation": 2})
       received.put_nowait({"status": "closed"})
       assert not await bridge.finish_recording()
@@ -1503,6 +1522,133 @@ def test_control_camera_without_canvas_capture_keeps_the_placeholder():
   }
 
 
+def _exercise_meeting_frame(tmp_path, *, include_unrelated_video=False):
+  node, cli = shutil.which("node"), shutil.which("playwright-cli")
+  if node is None or cli is None:
+    pytest.skip("Playwright Chromium is required to test decoded meeting video")
+  script = r"""
+    import {createRequire} from 'node:module';
+    import {pathToFileURL} from 'node:url';
+    const [bridge, control] = process.argv.slice(2);
+    const {installMeetingMedia} = await import(pathToFileURL(bridge));
+    const {chromium} = createRequire(import.meta.url)('playwright');
+    const browser = await chromium.launch({headless:true, channel:'chromium'});
+    try {
+      const page = await browser.newPage();
+      await page.addInitScript(installMeetingMedia);
+      await page.route('http://localhost/meeting', route => route.fulfill({
+        contentType:'text/html', body:'<!doctype html>',
+      }));
+      await page.goto('http://localhost/meeting');
+      const result = await page.evaluate(async control => {
+        const makeStream = color => {
+          const canvas = document.createElement('canvas');
+          canvas.width = 320;
+          canvas.height = 180;
+          const ctx = canvas.getContext('2d');
+          ctx.fillStyle = color;
+          const stream = canvas.captureStream(0);
+          const draw = () => {
+            ctx.fillRect(0, 0, 320, 180);
+            stream.getVideoTracks()[0].requestFrame();
+          };
+          draw();
+          setInterval(draw, 40);
+          return stream;
+        };
+        const attach = async (stream, width) => {
+          const video = document.createElement('video');
+          video.muted = true;
+          video.style.width = width + 'px';
+          video.srcObject = stream;
+          document.body.append(video);
+          await video.play();
+          return video;
+        };
+        const sender = new RTCPeerConnection();
+        const receiver = new RTCPeerConnection();
+        const remote = new Promise(resolve => {
+          receiver.ontrack = event => resolve(new MediaStream([event.track]));
+        });
+        for (const [from, to] of [[sender, receiver], [receiver, sender]]) {
+          const queued = [];
+          to.addEventListener('signalingstatechange', () => {
+            if (to.remoteDescription) for (const candidate of queued.splice(0)) {
+              void to.addIceCandidate(candidate);
+            }
+          });
+          from.onicecandidate = ({candidate}) => {
+            if (!candidate) return;
+            if (to.remoteDescription) void to.addIceCandidate(candidate);
+            else queued.push(candidate);
+          };
+        }
+        const share = makeStream('#00cc00');
+        sender.addTrack(share.getVideoTracks()[0], share);
+        await sender.setLocalDescription(await sender.createOffer());
+        await receiver.setRemoteDescription(sender.localDescription);
+        await receiver.setLocalDescription(await receiver.createAnswer());
+        await sender.setRemoteDescription(receiver.localDescription);
+        const local = await attach(makeStream('#cc0000'), 550);
+        const received = await remote;
+        const video = await attach(received, 320);
+        if (control === 'yes') {
+          // Reproduce treating an unrelated local preview as incoming video.
+          receiver.getReceivers = () => [...RTCPeerConnection.prototype.getReceivers.call(receiver),
+                                         {track: local.srcObject.getVideoTracks()[0]}];
+        }
+        const image = new Image();
+        image.src = window.nemoMeetingAudio.captureMeetingFrame();
+        await image.decode();
+        const pixel = document.createElement('canvas').getContext('2d');
+        pixel.drawImage(image, 0, 0);
+        video.style.display = 'none';
+        let noIncomingFrame;
+        try {
+          window.nemoMeetingAudio.captureMeetingFrame();
+          noIncomingFrame = false;
+        } catch (error) {
+          noIncomingFrame = error.message.includes('no visible incoming');
+        }
+        return {
+          pixels: [...pixel.getImageData(10, 10, 1, 1).data].slice(0, 3),
+          dimensions: [image.naturalWidth, image.naturalHeight],
+          noIncomingFrame,
+        };
+      }, control);
+      console.log(JSON.stringify(result));
+    } finally {
+      await browser.close();
+    }
+  """
+  modules = str(Path(cli).resolve().parent / "node_modules")
+  result = subprocess.run(
+    [node, "--input-type=module", "-e", script, "meeting-frame-test",
+     str(Path(meeting_voice.__file__).with_suffix(".mjs")), "yes" if include_unrelated_video else "no"],
+    env={**os.environ, "NODE_PATH": os.pathsep.join(filter(None, (modules, os.environ.get("NODE_PATH"))))},
+    cwd=tmp_path, capture_output=True, text=True, timeout=15,
+  )
+  if "Executable doesn't exist" in result.stderr:
+    pytest.skip("Playwright Chromium is not installed")
+  assert result.returncode == 0, result.stderr
+  return json.loads(result.stdout)
+
+
+def test_chromium_captures_the_visible_remote_meeting_frame(tmp_path):
+  result = _exercise_meeting_frame(tmp_path)
+  red, green, blue = result["pixels"]
+  assert green > 180 and max(red, blue) < 30
+  assert result["dimensions"] == [320, 180]
+  assert result["noIncomingFrame"]
+
+
+def test_control_allowing_unrelated_video_captures_the_local_preview(tmp_path):
+  result = _exercise_meeting_frame(tmp_path, include_unrelated_video=True)
+  red, green, blue = result["pixels"]
+  assert red > 180 and max(green, blue) < 30
+  assert not result["noIncomingFrame"]
+
+
 def test_voice_tool_joins_only_on_model_call_and_returns_lark_failure(monkeypatch):
   calls = []
 
@@ -1538,6 +1684,60 @@ def test_voice_tool_joins_only_on_model_call_and_returns_lark_failure(monkeypatc
       assert calls == [LINK, LINK]
 
   monkeypatch.setattr(meeting_voice, "LarkVoiceBridge", Bridge)
+  asyncio.run(run())
+
+
+def test_meeting_snapshot_command_uses_the_joined_bridge_and_removes_frames_on_leave(monkeypatch):
+  async def run():
+    frames = asyncio.Queue()
+    requests = []
+    real_bridge = meeting_voice.LarkVoiceBridge
+
+    class Bridge(real_bridge):
+      async def offer(self):
+        self._reader = asyncio.create_task(self._read_output())
+        return "v=offer"
+
+      async def _write(self, frame):
+        requests.append(frame)
+        snapshot_id = frame["snapshotId"]
+        frames.put_nowait({"snapshotId": snapshot_id - 1, "snapshotError": "stale reply"})
+        if snapshot_id == 1:
+          frames.put_nowait({"snapshotId": snapshot_id, "snapshotError": "No visible video"})
+          return
+        Path(frame["snapshotPath"]).write_bytes(b"\xff\xd8test-frame\xff\xd9")
+        frames.put_nowait({"snapshotId": snapshot_id, "captured": True})
+
+      async def _read_process(self):
+        return await frames.get()
+
+      async def close(self):
+        frames.put_nowait({"status": "closed"})
+        await self._reader
+
+    monkeypatch.setattr(meeting_voice, "LarkVoiceBridge", Bridge)
+    async with asyncio.timeout(8):
+      async with meeting_voice.open_turn_join_tool(LINK) as tool:
+        socket = shlex.split(tool.instruction.splitlines()[-2])[-1]
+        with pytest.raises(RuntimeError, match="not connected"):
+          await meeting_voice._request_tool(socket, b"snapshot\n")
+        assert "is ready" in await meeting_voice._request_join(socket)
+        assert not requests
+        with pytest.raises(RuntimeError, match="No visible video"):
+          await meeting_voice._request_tool(socket, b"snapshot\n")
+        command = shlex.split(tool.bridge.snapshot_command)
+        cli = await asyncio.create_subprocess_exec(
+          *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        output, errors = await cli.communicate()
+        assert cli.returncode == 0, errors.decode()
+        image = Path(output.decode().strip())
+        assert image.read_bytes() == b"\xff\xd8test-frame\xff\xd9"
+        assert image.parent == Path(socket).parent
+        assert (image.parent.stat().st_mode & 0o777) == 0o700
+      assert not image.exists()
+      assert not Path(socket).exists()
+
   asyncio.run(run())
 
 

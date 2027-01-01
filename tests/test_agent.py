@@ -117,7 +117,6 @@ class _FakeChannel:
   meeting_request = Channel.meeting_request
   meeting_voice = Channel.meeting_voice
   update_meeting_transcript = Channel.update_meeting_transcript
-  send_meeting_transcript = Channel.send_meeting_transcript
   send_voice_text_reply = Channel.send_voice_text_reply
 
   def __init__(self, _chat_id):
@@ -871,9 +870,12 @@ def _exercise_meeting_controls_and_publication(tmp_path):
   finish_started = asyncio.Event()
   release_recording = asyncio.Event()
   next_turn = asyncio.Event()
+  resumed_transcript = asyncio.Event()
   model_actions = []
   renders = asyncio.Queue()
   transcribed = []
+  resumed_snapshots = []
+  live_deliveries = []
   accepted_old_leave = []
 
   class MeetingChannel(_QueuedChannel):
@@ -891,16 +893,20 @@ def _exercise_meeting_controls_and_publication(tmp_path):
     async def meeting_voice(self, *_args, **_kwargs):
       record_text = None
 
-      async def set_recording(enabled, on_text):
-        nonlocal record_text
+      complete_recording = None
+
+      async def set_recording(enabled, on_text=None, *, on_complete=None):
+        nonlocal record_text, complete_recording
         model_actions.append(enabled)
         if enabled:
           record_text = on_text
+          complete_recording = on_complete
 
       async def finish_recording():
         finish_started.set()
         await release_recording.wait()
         record_text("静音期间只转写")
+        complete_recording()
         return False
 
       yield mock.Mock(instruction="Join", bridge=mock.Mock(),
@@ -919,10 +925,17 @@ def _exercise_meeting_controls_and_publication(tmp_path):
       renders.put_nowait(dict(_card_buttons(card)))
       return ref
 
-    async def update_meeting_transcript(self, _source, _url, _start, segments, _drafts, *, ref, final, incomplete):
+    async def update_meeting_transcript(self, source, _url, _start, segments, drafts, *, delivery, final, incomplete):
       if final:
+        assert source.message_id == "om_cmd"
+        assert delivery is live_deliveries[-1]
         transcribed.extend(event.text for event in segments)
-      return CardRef("om_transcript")
+      else:
+        live_deliveries.append(delivery)
+        confirmed, preview = ([event.text for event in events] for events in (segments, drafts))
+        if "解除静音后的发言" in confirmed + preview:
+          resumed_snapshots.append((confirmed, preview))
+          resumed_transcript.set()
 
   channel = MeetingChannel("oc_test", [_command_message("进来聊两句")])
 
@@ -967,6 +980,7 @@ def _exercise_meeting_controls_and_publication(tmp_path):
       buttons = await next_buttons("Mute")
       assert model_actions == [True, False]
       emit(VoiceTranscriptEvent("user", "解除静音后的发言"))
+      await asyncio.wait_for(resumed_transcript.wait(), timeout=2)
       click(old_leave)
       try:
         await asyncio.wait_for(stop.wait(), timeout=0.3)
@@ -1006,12 +1020,12 @@ def _exercise_meeting_controls_and_publication(tmp_path):
 
     started_before_transcription = asyncio.run(run())
   assert model_actions == [True, False, "leave"]
-  return accepted_old_leave, started_before_transcription, transcribed
+  return accepted_old_leave, started_before_transcription, transcribed, resumed_snapshots
 
 
 def test_meeting_working_card_leaves_with_the_original_button_and_publishes_in_order(tmp_path):
   assert _exercise_meeting_controls_and_publication(tmp_path) == (
-    [True], True, ["静音期间只转写", "解除静音后的发言"],
+    [True], True, ["静音期间只转写", "解除静音后的发言"], [([], ["解除静音后的发言"])],
   )
 
 
@@ -1022,7 +1036,7 @@ def test_control_rotating_the_session_token_invalidates_the_original_leave_butto
     return replace(instance, **changes)
 
   monkeypatch.setattr(nemo.agent.dataclasses, "replace", rotate)
-  old_leave, _, _ = _exercise_meeting_controls_and_publication(tmp_path)
+  old_leave, _, _, _ = _exercise_meeting_controls_and_publication(tmp_path)
   assert old_leave == [False]
 
 
@@ -1032,16 +1046,24 @@ def test_control_awaiting_whisper_holds_the_next_chat_turn(tmp_path, monkeypatch
     await publication
 
   monkeypatch.setattr(nemo.agent, "_settle_meeting_publication", wait_for_whisper)
-  _, started_before_transcription, _ = _exercise_meeting_controls_and_publication(tmp_path)
+  _, started_before_transcription, _, _ = _exercise_meeting_controls_and_publication(tmp_path)
   assert not started_before_transcription
 
 
 def test_control_appending_whisper_results_on_completion_reorders_the_transcript(tmp_path, monkeypatch):
   original = nemo.agent._meeting_transcript_segments
   monkeypatch.setattr(nemo.agent, "_meeting_transcript_segments",
-                      lambda history: original(sorted(history, key=lambda slot: isinstance(slot, list))))
-  _, _, transcript = _exercise_meeting_controls_and_publication(tmp_path)
+                      lambda history: original(sorted(history, key=lambda slot: isinstance(slot, nemo.agent._MeetingRecording))))
+  _, _, transcript, _ = _exercise_meeting_controls_and_publication(tmp_path)
   assert transcript == ["解除静音后的发言", "静音期间只转写"]
+
+
+def test_control_sealing_after_an_open_recording_exposes_a_reorderable_prefix(tmp_path, monkeypatch):
+  monkeypatch.setattr(nemo.agent, "_live_meeting_transcript",
+                      lambda history: (nemo.agent._meeting_transcript_segments(history), []))
+  _, _, transcript, resumed_snapshots = _exercise_meeting_controls_and_publication(tmp_path)
+  assert resumed_snapshots == [(["解除静音后的发言"], [])]
+  assert transcript[0] == "静音期间只转写"
 
 
 def _exercise_operator_meeting_invitation(
@@ -1103,7 +1125,7 @@ def _exercise_operator_meeting_invitation(
   prompts = []
   segments = [VoiceTranscriptEvent("user", "试一下转写"),
               VoiceTranscriptEvent("assistant", "听见了")]
-  channel.send_meeting_transcript = mock.AsyncMock(return_value="om_transcript")
+  channel.update_meeting_transcript = mock.AsyncMock()
   ref = CardRef("om_live", "card_live", msg.message_id)
   card_open = asyncio.Event()
   draft_seen = asyncio.Event()
@@ -1116,14 +1138,16 @@ def _exercise_operator_meeting_invitation(
   if live_card:
     async def update_transcript(*args, **kwargs):
       nonlocal failed_live_create
-      if kwargs["ref"] is None:
+      delivery = kwargs["delivery"]
+      if delivery.active_card is None:
         if not failed_live_create:
           failed_live_create = True
           raise RuntimeError("transient live card failure")
+        delivery.active_card = ref
+        delivery.new_messages.append(ref.message_id)
         card_open.set()
       if args[4] == [first_draft, unfinished_draft]:
         draft_seen.set()
-      return ref
     channel.update_meeting_transcript = mock.AsyncMock(side_effect=update_transcript)
 
   @asynccontextmanager
@@ -1164,8 +1188,10 @@ def _exercise_operator_meeting_invitation(
         channel._messages.append(end)
     if live_card:
       on_event(VoiceMediaStartedEvent())
-      await asyncio.wait_for(card_open.wait(), 2)
+      await asyncio.sleep(0)
+      channel.update_meeting_transcript.assert_not_awaited()
       on_event(replace(first_draft, text="试"))
+      await asyncio.wait_for(card_open.wait(), 2)
       on_event(unfinished_draft)
       on_event(replace(first_draft, text="一"))
       await asyncio.wait_for(draft_seen.wait(), 2)
@@ -1199,16 +1225,14 @@ def _exercise_operator_meeting_invitation(
     assert asyncio.run(main_loop("oc_test", str(tmp_path), "claude-opus-4-6")) == 0
 
   assert run_voice.await_count == expected_calls
-  assert channel.send_meeting_transcript.await_count == (0 if live_card else expected_calls)
   if live_card:
     failed, first, draft, last = channel.update_meeting_transcript.await_args_list
     assert failed == first
-    assert first.args[4] == []
-    assert first.kwargs["ref"] is None
+    assert first.args[4] == [replace(first_draft, text="试")]
     assert draft.args[4] == [first_draft, unfinished_draft]
-    assert draft.kwargs["ref"] == ref
     assert last.args[3:5] == (segments, [unfinished_draft])
-    assert last.kwargs == {"ref": ref, "final": True, "incomplete": False}
+    assert last.kwargs["delivery"] is first.kwargs["delivery"]
+    assert last.kwargs["final"] is True and last.kwargs["incomplete"] is False
   assert tool.instruction not in prompts[0]
   assert any(invitation in prompt for prompt in prompts)
   assert any(tool.instruction in prompt for prompt in prompts) == (sender == "ou_user")
@@ -1222,10 +1246,13 @@ def _exercise_operator_meeting_invitation(
   if expected_calls:
     assert run_voice.await_args.args[0] is bridge
   if expected_calls and not live_card:
-    source, url, started_at, published = channel.send_meeting_transcript.await_args.args
+    source, url, started_at, published, drafts = channel.update_meeting_transcript.await_args.args
     assert source == msg and url == link and started_at > 0
-    assert published == segments
-    assert channel.send_meeting_transcript.await_args.kwargs == {"incomplete": disconnects}
+    assert published == segments and not drafts
+    assert channel.update_meeting_transcript.await_args.kwargs["final"] is True
+    assert channel.update_meeting_transcript.await_args.kwargs["incomplete"] is disconnects
+  if not expected_calls:
+    channel.update_meeting_transcript.assert_not_awaited()
   assert all(segment.text not in prompt for segment in segments for prompt in prompts)
   return notices
 

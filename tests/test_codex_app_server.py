@@ -292,6 +292,8 @@ def _requests(path):
 
 
 class _VoiceBridge:
+  snapshot_command = ""
+
   def __init__(self):
     self.sdp = ""
     self.closed = False
@@ -317,12 +319,16 @@ class _VoiceBridge:
     self.closed = True
 
 
-def test_voice_resumes_the_text_thread_with_its_permissions_and_no_fork_history(tmp_path, app_server):
+@pytest.mark.parametrize("snapshot_command", ["", "meeting-tool /tmp/current.sock --snapshot"])
+def test_voice_resumes_the_text_thread_with_its_permissions_and_no_fork_history(
+  tmp_path, app_server, snapshot_command,
+):
   async def run():
     agent = app_server("resume")
     await agent.start(str(tmp_path), "default", resume="fixture-thread")
     await agent.run_turn("text turn before the call", lambda _: None)
     bridge = _VoiceBridge()
+    bridge.snapshot_command = snapshot_command
     events = []
     await agent.run_voice(bridge, events.append)
     await agent.run_turn("text turn after the call", lambda _: None)
@@ -336,6 +342,13 @@ def test_voice_resumes_the_text_thread_with_its_permissions_and_no_fork_history(
     assert resumes[1]["approvalPolicy"] == "never"
     assert "thread/start" not in [r["method"] for r in requests]
     [realtime] = [r["params"] for r in requests if r["method"] == "thread/realtime/start"]
+    if snapshot_command:
+      [visual_context] = realtime.pop("initialItems")
+      assert visual_context["role"] == "developer"
+      assert "delegate to Codex" in visual_context["text"]
+      backend_instructions = realtime.pop("realtimeStartInstructions")
+      assert "open the returned JPEG path with the image viewing tool" in backend_instructions
+      assert backend_instructions.endswith(snapshot_command)
     assert realtime == {
       "threadId": "fixture-thread", "version": "v3", "outputModality": "audio",
       "includeStartupContext": True, "transport": {"type": "webrtc", "sdp": "v=offer"},
