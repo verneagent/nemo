@@ -53,6 +53,24 @@ OpenAI 发布说明确认 ChatGPT 手机端在用户开启摄像头或共享时�
 
 [WebRTC 远端接收统计](https://www.w3.org/TR/webrtc-stats/#remoteinboundrtpstats-dict) · [从 GPT-Live-1.1 升级](https://developers.openai.com/api/docs/guides/live-migration#upgrade-from-gpt-live-11)
 
+### 订阅语音模型选择与观察通道
+
+使用同一个浏览器测试流程和固定语音提问。每次在视频里显示不同的随机数字。三次 Hermes 直连都使用托管的 `gpt-6.3-astra`，建连配置只改变语音模型字段。另用本地 Codex App Server 建立独立的合成通话，检查常规入口是否也接受不存在的语音模型名。
+
+| 接入方式 | 请求里的语音模型 | 结果 |
+| --- | --- | --- |
+| 公开 GPT-Live API | 故意使用不存在的 `nemo-nonexistent-voice-model-test` | 建连返回 HTTP 400，错误 `invalid_model` |
+| Hermes 订阅直连 | `gpt-live-1.2` | HTTP 201，正常转写和委派。596 个视频包、163 帧，对端报告零丢包。Astra 回报 `NO_FRAMES`，3,138 个输入 token |
+| Hermes 订阅直连 | 同一个不存在的模型名 | HTTP 201，正常转写和委派。645 个视频包、179 帧，对端报告零丢包。Astra 回报 `NO_FRAMES`，3,138 个输入 token |
+| Hermes 订阅直连 | 省略 `session.model` | HTTP 201，正常转写和委派。564 个视频包、155 帧，对端报告零丢包。Astra 回报 `NO_FRAMES`，3,137 个输入 token |
+| Codex App Server v3 | 同一个不存在的模型名 | 通话正常启动并作出语音回答，委派只含 `input_text`。1,676 个视频包、421 帧，对端报告零丢包。语音模型明确报告看不到视频 |
+
+在省略模型的会话上，成功通过常规的订阅观察 WebSocket 附加同一通话。浏览器的数据通道和观察 WebSocket 都收到 `session.started`。观察通道发出空的 `session.update` 后收到 `session.updated`。两个事件的会话对象都只有 `id`、`status`、`expires_at`。观察通道回显的 `gpt-6.3-astra` 出现在 Responses 事件里，属于委派的后端模型。
+
+在已测订阅账户和入口上，建连成功无法确认 `session.model` 生效。同一个 `session` 对象里的托管委派配置生效了，语音模型字段则可能被忽略或回退。三次直连都有视频 RTP，视觉结果相同，托管后端输入用量近似。具体语音模型和视觉能力都没有回显。历史上另有 Codex 版本能因模型选择而返回错误，不能把这次结果外推到所有账户和版本。
+
+[Codex 观察通道源码](https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/codex-api/src/endpoint/realtime_websocket/methods.rs#L2374-L2397) · [GitHub 上关于模型选择的历史说明](https://github.com/openai/codex/issues/40140)
+
 ### 关键帧对照的复现条件
 
 早期默认编码器有些通话只产生一个关键帧。如果解码器在那个关键帧之后才开始读取，就可能一直看不到画面。测试的 Chromium 未提供 `RTCRtpScriptTransformer.generateKeyFrame()` 实现，改用在同一 canvas 视频轨上每 2.5 秒切换 1280×720 与 960×540。每轮出题时也切一次分辨率，让编码器重新输出关键帧。两边走默认媒体协商，请求 `gpt-live-1.2` 并使用同一个托管后端 `gpt-6.3-astra`。
@@ -77,6 +95,6 @@ OpenAI 发布说明确认 ChatGPT 手机端在用户开启摄像头或共享时�
 
 ## 尚待验证
 
-- 对齐订阅会话中有效的语音模型和视觉能力。客户端的 SDP、接收报告和委派事件到此仍没有揭示服务端在哪一步丢失了画面。能区分三种情况的观测量是在同一会话、同一时间窗口下的服务端解码帧数、送给语音模型的视觉采样数，以及送给托管 Responses 的图像输入数。
+- 对齐订阅会话中实际生效的语音模型和视觉能力。浏览器数据通道和观察 WebSocket 均未暴露这两项。进一步判断需要同一会话的服务端模型路由和能力标记，或服务端解码帧数、送给语音模型的视觉采样数，以及送给托管 Responses 的图像输入数。
 - 查到真正订阅成功的公开案例或历史会话时，对齐登录类型、端点、服务端实际回显的模型、SDP 和原始委派结果。在同一通话用两张随机卡检验一次。
 - 新的 Codex Voice Backend 需要单独验证。可用的证据是公开客户端正式启用时实际请求的模型、媒体协商结果和端到端识别结果。
