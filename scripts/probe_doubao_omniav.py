@@ -53,6 +53,18 @@ def config_markers(js: str) -> dict[str, bool]:
   }
 
 
+def preconnect_hover(chunk: bytes) -> bool:
+  """Match the ina module and the same binding on a voice button in this build."""
+  module = re.search(rb'\bina\(\w+,\w+,\w+\)\{', chunk)
+  if not module or b'.invoke("voice.mmtAccess.request"' not in chunk[module.end():module.end() + 800]:
+    return False
+  for match in re.finditer(rb'\b(\w+)=\w+\("ina"\)', chunk):
+    scope = chunk[match.end():match.end() + 16000].split(b'},ina(', 1)[0]
+    if re.search(rb'onMouseEnter:' + match[1] + rb'\.N\b', scope):
+      return True
+  return False
+
+
 def launch_markers(chunk: bytes) -> dict[str, bool]:
   """Match this build's consumer without executing any bundled JavaScript."""
   direct = chunk.partition(b'prepareWithoutTask:()=>')[2][:2000].partition(b'enableScenario:')[0]
@@ -120,6 +132,8 @@ def inspect_consumer(version: Path) -> None:
       chunk = data[start:stop]
       if chunk.startswith(b"\x1f\x8b"):
         chunk = gzip.decompress(chunk)
+      if b'voice.mmtAccess.request' in chunk:
+        print("MMT preconnect hover", key, preconnect_hover(chunk))
       if b'YIn(A,e,I)' in chunk and b'p:()=>gu' in chunk:
         recorder = chunk.partition(b'gu=class extends At.b')[2][:4800]
         print("SpeechFE media", key, {

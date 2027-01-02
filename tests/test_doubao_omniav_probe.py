@@ -1,4 +1,4 @@
-from scripts.probe_doubao_omniav import config_markers, launch_markers
+from scripts.probe_doubao_omniav import config_markers, launch_markers, preconnect_hover
 
 
 def test_config_markers_require_correct_stages():
@@ -26,3 +26,11 @@ def test_server_id_requires_session_started_handler():
   notify = b'this.notifyChatIdOnce(e.sessionStarted?.sessionConf?.conversationID)'
   assert not launch_markers(notify)["session_started_id"]
   assert launch_markers(b'case D.B.SessionStarted:' + notify)["session_started_id"]
+
+
+def test_preconnect_hover_requires_matching_handler_and_request():
+  chunk = b'm=i("ina");button({onMouseEnter:m.N,onClick:r})},ina(e,t,i){s.invoke("voice.mmtAccess.request")}'
+  assert preconnect_hover(chunk)
+  assert not preconnect_hover(chunk.replace(b'm.N', b'r.N'))
+  assert not preconnect_hover(chunk.replace(b'onMouseEnter', b'onClick'))
+  assert not preconnect_hover(chunk.replace(b'mmtAccess', b'other'))

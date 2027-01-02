@@ -24,6 +24,16 @@ python3 scripts/probe_doubao_interfaces.py --docs --acp
 - 官方索引 33 篇文档中，语音、音频、audio、voice、OmniAV、WebRTC 和 PCM 关键词只命中[上传文件](https://open.doubao.com/document/uAjLw4CM/ukTMukTMukTM/doubao/agent-v1/file/create.md)。该接口返回文件资源。[提交事件](https://open.doubao.com/document/uAjLw4CM/ukTMukTMukTM/doubao/agent-v1/session-event/create.md)要求 user.message 包含非空白文本。[单请求回复流](https://open.doubao.com/document/uAjLw4CM/ukTMukTMukTM/doubao/agent-v1/session-event/stream.md)使用 SSE，事件描述文本、推理摘要、产物和消息状态。没有找到面向个人账号的 OmniAV 建连授权。关键词搜索只能反映当时的公开索引。
 - 桌面 2.43.6 的浏览器 scripting.sdef 列出浏览器操作，没有专用通话命令。应用包注册 URL scheme 并不代表存在向第三方交付通话授权的接口。
 
+同日补查了 CLI 的发布版本和当前账号的实际模型目录。以下命令只查询版本和目录，不创建对话。
+
+```sh
+npm view @bytedance/doubao-cli dist-tags --json
+doubao --version
+doubao model list
+```
+
+当时 npm 仅列出 latest 2.43.1，与本机一致。当前账号列出 20 个模型，输出中没有实时语音标识。目录查询成功只说明 CLI 能访问模型列表，不能用模型名称推断媒体能力或授权。桌面 2.43.6 主应用和内嵌浏览器的 Info.plist 都没有声明 NSServices。内嵌浏览器带有 AgentInfraService、RemoteMacService 和 McpService 三个 XPC 服务，服务名称本身不能证明可供外部进程发起通话。此次未调用这些内部服务。
+
 当前未发现能让独立进程通过上述渠道获得个人账号语音会话的方法。复查时重点看是否新增通话授权范围、媒体会话创建和原生双向音频接口。只看到消息权限或文件上传不足以进行云端验收。
 
 ### 扩展核查个人插件与系统授权
@@ -291,3 +301,9 @@ Option+S 后 0.22 秒出现通话窗口，1.87 秒开始采集。确认独占 Bl
 - AVQuicSessionImpl::start() 的 0x184c20 调用 MediaService::worker，后者的 0x149c80 调用 ThreadPool::enqueue。start 的 lambda 在 0x194d9c 调用 _start()。C 入口经虚表间接分派，仅从包装函数不能断定所有会话都走此实现。
 - _start() 有 _startLink、_buildPipelines、_startSession、_startConnectTimeoutTimer 调用点。_onSessionStarted() 是另一段代码，范围 0x17a86c 至 0x17aee0（不含）。其中 0x17ab48 和 0x17ab54 分别调用 startAudioPlayer 和 startAudioRecorder，后续有取消连接计时、记录连接成功、通知状态变化的调用点。另有 __sendCachedAudioFrames 调用点。不能据此断定所有分支都执行或所有提前提交的帧都会缓存。
 - 因此要在独立宿主启动前完成路由配置，在核验目标会话及输入设备后才提交真实音频。现有桌面实验的服务端确认先于录音与此一致。此处没有推导个人账号授权方式，也没有用真实凭据连接服务端。
+
+### 2.43.6 的 MMT 预连接与拨号
+
+运行 `python3 scripts/probe_doubao_omniav.py`，本机 biz.pak 的 8700、9823、10019、10954 均打印 `MMT preconnect hover … True`。探针按该版本压缩后的模块名和局部变量匹配，升级后需要人工复核。后三处聊天标题栏语音按钮的 onMouseEnter 引用模块 ina 的导出 N，onClick 另有处理函数。ina 在功能开关启用时请求 voice.mmtAccess.request，并以局部标志避免重复请求。
+
+人工核对 entry-main/main.js，宿主先检查设备上下文、已登录状态和用户一致性。request 触发异步工作后直接返回，未把工作结果交给按钮。preGetMmtAccess 的包装仅取 code，非零时异常由 cQ 记为 voice_call_mmt_preconnect_failed 警告。该路径没有把返回值传给 createSession。由此判断这是已有登录环境中的预连接。无法仅凭这段 JS 排除原生层缓存，也不能断言预连接失败后真实通话一定能成功。此次未调用内部接口或启动通话。
