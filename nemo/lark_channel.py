@@ -1852,7 +1852,7 @@ class LarkChannel(Channel):
     thread_anchor: str, source_message_id: str, turn_card: CardRef | None,
   ) -> ReplyDelivery:
     prepared = await asyncio.to_thread(
-      lambda: [livecodes.prepare_answer(part, working_dir) for part in parts])
+      livecodes.prepare_parts, parts, working_dir)
     previews = list(dict.fromkeys(
       piece for part in prepared for piece in part if isinstance(piece, livecodes.Preview)))
     preview_only = bool(previews) and not any(

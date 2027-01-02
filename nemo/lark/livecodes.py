@@ -10,9 +10,14 @@ import re
 import stat
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import cache
+from hashlib import sha256
+from http.client import HTTPException
+from urllib.error import HTTPError
 from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
-from lzstring import LZString
+import lzstring
 
 log = logging.getLogger(__name__)
 
@@ -27,6 +32,8 @@ _MAX_THUMBNAIL_BYTES = 10 * 1024 * 1024
 # Keep the nested AppLink near the size tested in Lark, including when the
 # preview has to fall back to Markdown links in a turn card.
 _MAX_LINK_LENGTH = 6_500
+_SHARE_ENDPOINT = "https://api2.livecodes.io/share"
+_SHARE_ID = re.compile(rb"[A-Za-z0-9_-]{11}")
 
 VISUALIZATION_HINT = (
   "For an interactive preview in this conversation, save a compact, self-contained "
@@ -40,8 +47,9 @@ VISUALIZATION_HINT = (
   "If a suitable PNG, JPEG or WebP image already exists in the workspace, "
   "you can include its path as thumbnail and a short thumbnail_alt. "
   "Nemo renders the preview as a Lark card. For a preview-only reply, return just "
-  "the fence. The LiveCodes share link contains the "
-  "HTML, so include only content intended for this conversation. "
+  "the fence. Small previews embed the HTML in the URL. Oversized previews are uploaded "
+  "to LiveCodes and cannot be deleted. Anyone with the link can read the source. "
+  "Never include secrets or private data. "
   "Use plain HTML, CSS and JavaScript that run independently of agent host APIs."
 )
 
@@ -126,8 +134,25 @@ class Preview:
     return f"[{self.title}]({self.app_link}) · [Browser]({self.browser_url})"
 
 
-def prepare_answer(text: str, working_dir: str) -> list[str | Preview]:
-  return _render_references(text, lambda payload: _resolve_reference(payload, working_dir))
+type _LinkCache = dict[bytes, tuple[str, str] | str]
+
+
+def prepare_parts(parts: list[str], working_dir: str) -> list[list[str | Preview]]:
+  # A steered turn can reference the same project in several answer segments.
+  links: _LinkCache = {}
+  return [prepare_answer(part, working_dir, links) for part in parts]
+
+
+def prepare_answer(
+  text: str, working_dir: str, links: _LinkCache | None = None,
+) -> list[str | Preview]:
+  projects = {} if links is None else links
+
+  @cache
+  def resolve(payload: str) -> Preview | str:
+    return _resolve_reference(payload, working_dir, projects)
+
+  return _render_references(text, resolve)
 
 
 class _PreviewUnavailable(ValueError):
@@ -170,7 +195,81 @@ def _read_thumbnail(value: object, working_dir: str) -> tuple[str, bytes] | None
     return None
 
 
-def _resolve_reference(payload: str, working_dir: str) -> Preview | str:
+def _share_project(project: bytes) -> str:
+  # LiveCodes' hosted share service returns a plain-text ID, not a URL.
+  request = Request(_SHARE_ENDPOINT, data=project,
+                    headers={"Content-Type": "text/plain;charset=UTF-8", "User-Agent": "Captain-Nemo/1.0"})
+  try:
+    with urlopen(request, timeout=10) as response:
+      share_id = response.read(64).strip()
+  except HTTPError as error:
+    error.close()
+    log.warning("LiveCodes upload failed (HTTP %s)", error.code)
+    raise _PreviewUnavailable(f"LiveCodes upload failed, HTTP {error.code}") from error
+  except TimeoutError as error:
+    log.warning("LiveCodes upload timed out")
+    raise _PreviewUnavailable("LiveCodes upload timed out") from error
+  except (OSError, HTTPException) as error:
+    log.warning("LiveCodes upload failed (%s)", type(error).__name__)
+    raise _PreviewUnavailable("LiveCodes upload failed") from error
+  if not _SHARE_ID.fullmatch(share_id):
+    log.warning("Invalid LiveCodes share ID")
+    raise _PreviewUnavailable("invalid LiveCodes share ID")
+  return share_id.decode("ascii")
+
+
+def _preview_links(source: str) -> tuple[str, str]:
+  browser_url = "https://livecodes.io/?" + urlencode({
+    "x": source, "mode": "result", "loading": "eager",
+  })
+  app_link = "https://applink.larksuite.com/client/web_url/open?" + urlencode({
+    "mode": "sidebar-semi", "max_width": "800", "url": browser_url,
+  })
+  return browser_url, app_link
+
+
+class _InlineLimitExceeded(Exception):
+  pass
+
+
+def _inline_links(project: str) -> tuple[str, str] | None:
+  # lzstring 1.0.4's compressToEncodedURIComponent uses this same encoder.
+  # Stop on emitted characters, never on input size: repetitive HTML may fit.
+  remaining = _MAX_LINK_LENGTH - len(_preview_links("code/")[1])
+
+  def emit(index: int) -> str:
+    nonlocal remaining
+    char = lzstring.keyStrUriSafe[index]
+    # '+' becomes '%2B' in the browser URL and '%252B' in the AppLink.
+    remaining -= 5 if char == "+" else 1
+    if remaining < 0:
+      raise _InlineLimitExceeded
+    return char
+
+  try:
+    encoded = lzstring._compress(project, 6, emit)
+  except _InlineLimitExceeded:
+    return None
+  return _preview_links(f"code/{encoded}")
+
+
+def _project_links(project: str, links: _LinkCache) -> tuple[str, str] | str:
+  content = project.encode("ascii")
+  key = sha256(content).digest()
+  if key not in links:
+    result = _inline_links(project)
+    if result is None:
+      try:
+        result = _preview_links(f"id/{_share_project(content)}")
+      except _PreviewUnavailable as error:
+        # A timeout can happen after storage. Avoid a second permanent upload.
+        links[key] = str(error)
+        return links[key]
+    links[key] = result if len(result[1]) <= _MAX_LINK_LENGTH else "LiveCodes link is too long"
+  return links[key]
+
+
+def _resolve_reference(payload: str, working_dir: str, links: _LinkCache) -> Preview | str:
   try:
     data = json.loads(payload)
     if not isinstance(data, dict) or not isinstance(data.get("path"), str) or not data["path"]:
@@ -185,15 +284,14 @@ def _resolve_reference(payload: str, working_dir: str) -> Preview | str:
       "mode": "result",
       "markup": {"language": "html", "content": _BASE_STYLES + html},
     }
-    encoded = LZString.compressToEncodedURIComponent(json.dumps(config, separators=(",", ":")))
-    browser_url = "https://livecodes.io/?" + urlencode({
-      "x": f"code/{encoded}", "mode": "result", "loading": "eager",
-    })
-    app_link = "https://applink.larksuite.com/client/web_url/open?" + urlencode({
-      "mode": "sidebar-semi", "max_width": "800", "url": browser_url,
-    })
-    if len(app_link) > _MAX_LINK_LENGTH:
-      raise _PreviewUnavailable("LiveCodes link is too long")
+    project = json.dumps(config, separators=(",", ":"))
+    result = _project_links(project, links)
+    if isinstance(result, str):
+      root = Path(working_dir).resolve()
+      local = (root / data["path"]).resolve().relative_to(root)
+      filename = _TITLE_MARKUP_RE.sub(" ", str(local))
+      return f"Interactive preview unavailable ({result}). Local file: `{filename}`."
+    browser_url, app_link = result
     return Preview(
       label, app_link, browser_url,
       description=_short_text(data.get("description"), 240),

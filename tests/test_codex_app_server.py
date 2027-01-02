@@ -762,7 +762,7 @@ def test_control_without_visualize_renderer_codex_outputs_raw_reference(
   tmp_path, app_server, monkeypatch,
 ):
   answer = _visualize_reply(tmp_path, app_server)
-  monkeypatch.setattr(livecodes, "prepare_answer", lambda text, _cwd: [text])
+  monkeypatch.setattr(livecodes, "prepare_answer", lambda text, _cwd, _links: [text])
   channel = LarkChannel("oc_test")
   send = mock.Mock()
   monkeypatch.setattr(channel, "_retry_on_auth_error", send)
@@ -790,7 +790,8 @@ def test_visualize_rejects_references_outside_workspace_and_oversized_links(tmp_
   reference = 'visualize{"path":"link.html"}'
   assert "outside the workspace" in "".join(livecodes.prepare_answer(reference, str(root)))
   (root / "contained.html").write_text("<button>Start</button>")
-  monkeypatch.setattr(livecodes, "_MAX_LINK_LENGTH", 200)
+  monkeypatch.setattr(livecodes, "_share_project", lambda _: "abcdefghijk")
+  monkeypatch.setattr(livecodes, "_MAX_LINK_LENGTH", 100)
   reference = 'visualize{"path":"contained.html"}'
   assert "link is too long" in "".join(livecodes.prepare_answer(reference, str(root)))
 
