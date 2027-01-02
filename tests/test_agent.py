@@ -9544,8 +9544,8 @@ def test_the_main_loop_wires_branch_watches_to_the_thread_and_manager(
 
 
 @pytest.mark.parametrize("active", [False, True])
-def test_diff_command_uses_current_project_and_source(tmp_path, active):
-  messages = [_command_message("/diff"), _command_message("/exit", "om_end")]
+def test_change_command_uses_current_project_and_source(tmp_path, active):
+  messages = [_command_message("/change"), _command_message("/exit", "om_end")]
   if active:
     messages.insert(0, _command_message("work", "om_work"))
   channel = _SignallingChannel(messages)
@@ -9560,9 +9560,9 @@ def test_diff_command_uses_current_project_and_source(tmp_path, active):
     "oc_test", "+added\n", "", source_message_id="om_cmd", thread_anchor="")
 
 
-def test_diff_command_in_fork_reads_the_fork_and_replies_there(tmp_path):
+def test_change_command_in_fork_reads_the_fork_and_replies_there(tmp_path):
   channel = _SignallingChannel([
-    replace(_command_message("/diff"), thread_id="omt_branch"),
+    replace(_command_message("/change"), thread_id="omt_branch"),
     _command_message("/exit", "om_end")])
   session = mock.Mock(root_msg_id="om_root", project_dir="/main")
   session.workspace.path = "/fork"
@@ -9592,7 +9592,7 @@ def _diff_across_turn_end(tmp_path):
         resumed.set()
         await asyncio.wait_for(finished.wait(), 2)
       msg = await super().receive(timeout)
-      if msg and msg.text == "/diff":
+      if msg and msg.text == "/change":
         self.watcher = asyncio.current_task()
       return msg
 
@@ -9604,7 +9604,7 @@ def _diff_across_turn_end(tmp_path):
     finally:
       finished.set()
 
-  channel = Channel([_command_message("work", "om_work"), _command_message("/diff"),
+  channel = Channel([_command_message("work", "om_work"), _command_message("/change"),
                      _command_message("/exit", "om_end")])
   channel.send_diff = mock.AsyncMock()
   with mock.patch("nemo.agent.git_diff.read_diff", read):
@@ -9628,7 +9628,7 @@ def test_control_inline_diff_is_lost_at_turn_end(tmp_path):
 def test_slow_diff_does_not_block_esc(tmp_path):
   agent = _CancelOnInterruptAgent()
   channel = _SignallingChannel([
-    _command_message("work", "om_work"), _command_message("/diff"),
+    _command_message("work", "om_work"), _command_message("/change"),
     _command_message("/esc", "om_stop"), _command_message("/exit", "om_exit")])
   channel.send_diff = mock.AsyncMock()
 

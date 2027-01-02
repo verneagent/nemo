@@ -1965,7 +1965,7 @@ class LarkChannel(Channel):
         await self._send_markdown_post(chat_id, anchor, post)
       except Exception as exc:
         log.warning("Diff post failed: %s", exc)
-        notice = "Could not deliver the complete diff. Please retry /diff."
+        notice = "Could not deliver the complete diff. Please retry /change."
         if anchor:
           await self.send_text_in_thread(anchor, notice)
         else:
