@@ -59,7 +59,7 @@ class LarkVoiceBridge:
     if self._wake_detector is None:
       from .meeting_wake import MeetingWakeDetector
 
-      self._wake_detector = await asyncio.to_thread(MeetingWakeDetector)
+      self._wake_detector = await asyncio.to_thread(MeetingWakeDetector, doubao=self._doubao)
 
   async def offer(self) -> str:
     if self._offer:
@@ -456,7 +456,9 @@ class _TurnJoinTool:
             "Lark meeting audio is ready. Nemo will connect it to the voice "
             "service when the text turn ends."
           )
-          if self._require_wake:
+          if self._require_wake and self._doubao:
+            message += ' Say "豆包 豆包" or "你好 豆包" before each voice request.'
+          elif self._require_wake:
             message += ' Say "Hi Nemo", "Hey Nemo", "你好 Nemo", or "Nemo Nemo" before each voice request.'
         result = {"message": message}
       except (OSError, RuntimeError, TimeoutError, ValueError) as exc:

@@ -5,6 +5,40 @@ from unittest.mock import ANY, AsyncMock
 import pytest
 
 
+def test_avatar_stream_reopens_after_window_disappears(tmp_path):
+  pytest.importorskip("aiortc")
+  from nemo.doubao_desktop import _avatar_stream
+
+  helper = tmp_path / "reader"
+  helper.write_text("""#!/bin/sh
+    test "$1" = "--avatar" && test "$2" = "123" || exit 2
+    if test -f "$0.started"; then
+      printf '\\000\\000\\000\\003new'
+    else
+      touch "$0.started"
+      printf '\\000\\000\\000\\003old'
+      exit 5
+    fi
+  """)
+  helper.chmod(0o700)
+  frames = []
+
+  class Channel:
+    readyState = "open"
+    bufferedAmount = 0
+
+    def send(self, data):
+      frames.append(data)
+      if data == b"new":
+        self.readyState = "closed"
+
+  async def run():
+    await asyncio.wait_for(_avatar_stream(Channel(), str(helper), "123"), 4)
+
+  asyncio.run(run())
+  assert frames == [b"old", b"new"]
+
+
 def test_guest_and_desktop_stream_simultaneously(tmp_path):
   rtc = pytest.importorskip("aiortc")
   np = pytest.importorskip("numpy")
