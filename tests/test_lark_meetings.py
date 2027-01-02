@@ -1,6 +1,7 @@
 import asyncio
 import base64
 from dataclasses import replace
+import io
 import json
 import os
 from pathlib import Path
@@ -12,10 +13,12 @@ import struct
 import subprocess
 import sys
 from unittest.mock import AsyncMock, Mock
+import wave
 
+import httpx
 import pytest
 
-from nemo import group_config
+from nemo import codex_dictation, group_config
 from nemo.channel import IncomingMessage
 from nemo.lark import api, meeting_voice, meeting_wake, meetings
 from nemo.lark import meeting_transcription
@@ -917,9 +920,8 @@ def test_muted_worklet_discards_audio_when_capture_is_disabled():
   }
 
 
-def _meeting_without_whisper(monkeypatch, tmp_path):
-  monkeypatch.setenv("PATH", str(tmp_path))
-  monkeypatch.delenv("NEMO_MEETING_WHISPER_MODEL", raising=False)
+def _meeting_without_dictation(monkeypatch, tmp_path):
+  monkeypatch.setenv("CODEX_HOME", str(tmp_path))
   bridge = meeting_voice.LarkVoiceBridge(LINK)
   sent = []
 
@@ -934,15 +936,15 @@ def _meeting_without_whisper(monkeypatch, tmp_path):
   return bridge, sent
 
 
-def test_missing_whisper_still_mutes_without_capturing_audio(monkeypatch, tmp_path):
-  bridge, sent = _meeting_without_whisper(monkeypatch, tmp_path)
+def test_missing_dictation_still_mutes_without_capturing_audio(monkeypatch, tmp_path):
+  bridge, sent = _meeting_without_dictation(monkeypatch, tmp_path)
   on_text = Mock()
   on_complete = Mock()
 
   async def run():
     notice = await bridge.set_recording_only(True, on_text, on_complete=on_complete)
     assert notice.startswith("已静音，静音期间不会转写。")
-    assert "whisper-cli" in notice
+    assert "登录 Codex" in notice
     assert bridge._recording
     assert await bridge.set_recording_only(False) is None
     assert not bridge._recording
@@ -957,63 +959,170 @@ def test_missing_whisper_still_mutes_without_capturing_audio(monkeypatch, tmp_pa
   on_complete.assert_called_once_with()
 
 
-def test_control_without_missing_whisper_fallback_leaves_meeting_unmuted(monkeypatch, tmp_path):
-  bridge, sent = _meeting_without_whisper(monkeypatch, tmp_path)
-  original = meeting_transcription.LocalMeetingTranscript
+def test_control_without_missing_dictation_fallback_leaves_meeting_unmuted(monkeypatch, tmp_path):
+  bridge, sent = _meeting_without_dictation(monkeypatch, tmp_path)
+  original = meeting_transcription.MeetingTranscript
 
-  def rejects_missing_dependencies():
+  def rejects_missing_dependencies(preferred):
     try:
-      return original()
-    except meeting_transcription.LocalTranscriptionUnavailable as exc:
+      return original(preferred)
+    except meeting_transcription.DictationUnavailable as exc:
       raise RuntimeError(str(exc)) from exc
 
-  monkeypatch.setattr(meeting_transcription, "LocalMeetingTranscript", rejects_missing_dependencies)
-  with pytest.raises(RuntimeError, match="本地转写需要 whisper-cli"):
+  monkeypatch.setattr(meeting_transcription, "MeetingTranscript", rejects_missing_dependencies)
+  with pytest.raises(RuntimeError, match="登录 Codex"):
     asyncio.run(bridge.set_recording_only(True, Mock()))
   assert not bridge._recording
   assert sent == []
 
 
-def _shared_whisper_model(monkeypatch, tmp_path):
-  shared_model = tmp_path / "models" / "whisper" / "ggml-small.bin"
-  shared_model.parent.mkdir(parents=True)
-  shared_model.touch()
-  monkeypatch.setattr(meeting_transcription, "_DEFAULT_MODEL_PATH", shared_model)
-  return shared_model
+def _codex_login(monkeypatch, tmp_path):
+  monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+  (tmp_path / "auth.json").write_text(json.dumps({
+    "auth_mode": "chatgpt", "tokens": {"account_id": "account", "access_token": "token"},
+  }))
 
 
-def test_control_without_shared_model_lookup_requires_an_environment_override(monkeypatch, tmp_path):
-  _shared_whisper_model(monkeypatch, tmp_path)
-  monkeypatch.setattr(meeting_transcription, "_DEFAULT_MODEL_PATH", tmp_path / "unconfigured.bin")
-  monkeypatch.setattr(meeting_transcription.shutil, "which", lambda _: "/test/whisper-cli")
-  with pytest.raises(meeting_transcription.LocalTranscriptionUnavailable, match="本地多语言模型"):
-    meeting_transcription.LocalMeetingTranscript()
-
-
-@pytest.mark.parametrize("override", [False, True])
-def test_recording_frames_go_to_offline_whisper_and_are_drained_at_hangup(monkeypatch, tmp_path, override):
-  model = _shared_whisper_model(monkeypatch, tmp_path)
-  if override:
-    model = tmp_path / "custom.bin"
-    model.touch()
-    monkeypatch.setenv("NEMO_MEETING_WHISPER_MODEL", str(model))
-  executable = tmp_path / "whisper-cli"
-  executable.write_text(f"#!{sys.executable}\nexpected_model = {str(model.resolve())!r}\n" + """
-import sys
-from pathlib import Path
-import wave
-args = sys.argv
-assert args[args.index('-m') + 1] == expected_model
-with wave.open(args[args.index('-f') + 1]) as audio:
-    assert (audio.getnchannels(), audio.getsampwidth(), audio.getframerate()) == (1, 2, 16000)
-    assert audio.readframes(10) == b'\\x01\\x00' * 10
-Path(args[args.index('-of') + 1] + '.txt').write_text('仅在本地转写')
-""", encoding="utf-8")
-  executable.chmod(0o700)
-  monkeypatch.setenv("PATH", str(tmp_path))
+def _exercise_dictation_recovery(monkeypatch, tmp_path, status):
+  _codex_login(monkeypatch, tmp_path)
+  post = AsyncMock(side_effect=[
+    httpx.Response(status, headers={"Retry-After": "2"}),
+    httpx.Response(200, json={"text": "恢复"}),
+  ])
+  monkeypatch.setattr(httpx.AsyncClient, "post", post)
+  sleep = AsyncMock()
+  monkeypatch.setattr(asyncio, "sleep", sleep)
 
   async def run():
-    bridge = meeting_voice.LarkVoiceBridge(LINK)
+    transcript = meeting_transcription.MeetingTranscript("doubao")
+    texts = []
+    for index in range(3 if status == 401 else 1):
+      if index == 2:
+        (tmp_path / "auth.json").write_text(json.dumps({
+          "tokens": {"account_id": "account", "access_token": "fresh"},
+        }))
+      transcript.add(b"ab", texts.append)
+      await transcript.finish()
+    return texts, transcript.available
+
+  result = asyncio.run(run())
+  return result, sleep, post
+
+
+def test_dictation_retries_rate_limited_clip(monkeypatch, tmp_path):
+  result, sleep, post = _exercise_dictation_recovery(monkeypatch, tmp_path, 429)
+  assert result == (["恢复"], True)
+  sleep.assert_awaited_once_with(pytest.approx(2, abs=0.1))
+  assert post.await_count == 2
+  assert post.await_args_list[0].kwargs["files"] == post.await_args_list[1].kwargs["files"]
+
+
+def test_dictation_resumes_only_after_token_refresh(monkeypatch, tmp_path):
+  result, _, post = _exercise_dictation_recovery(monkeypatch, tmp_path, 401)
+  assert result == (["恢复"], True)
+  assert [call.kwargs["headers"]["Authorization"] for call in post.await_args_list] == [
+    "Bearer token", "Bearer fresh",
+  ]
+
+
+@pytest.mark.parametrize("status", [401, 429])
+def test_control_permanent_dictation_rejection_loses_later_audio(monkeypatch, tmp_path, status):
+  async def reject_once(self, audio):
+    response = await self._post(codex_dictation._login()[1], audio)
+    if response.status_code in (401, 429):
+      raise codex_dictation.DictationUnavailable("rejected")
+    return response
+
+  monkeypatch.setattr(codex_dictation.CodexDictation, "_request", reject_once)
+  result, _, post = _exercise_dictation_recovery(monkeypatch, tmp_path, status)
+  assert result == ([], False)
+  post.assert_awaited_once()
+
+
+def test_dictation_long_cooldown_skips_upload_and_recovers(monkeypatch, tmp_path):
+  _codex_login(monkeypatch, tmp_path)
+  post = AsyncMock(side_effect=[
+    httpx.Response(429, headers={"Retry-After": "90"}),
+    httpx.Response(200, json={"text": "ok"}),
+  ])
+  monkeypatch.setattr(httpx.AsyncClient, "post", post)
+  clock = Mock()
+  monkeypatch.setattr(codex_dictation, "time", clock)
+  client = codex_dictation.CodexDictation()
+  for now in (10, 90):
+    clock.monotonic.return_value = now
+    with pytest.raises(RuntimeError, match="cooling down"):
+      asyncio.run(client(b"ab"))
+  post.assert_awaited_once()
+  clock.monotonic.return_value = 100
+  assert asyncio.run(client(b"ab")) == "ok"
+
+
+def test_dictation_prefers_current_agent_then_retries_same_audio(monkeypatch):
+  codex = AsyncMock(return_value="fallback")
+  doubao = AsyncMock(side_effect=meeting_transcription.DictationUnavailable("denied"))
+  monkeypatch.setattr(meeting_transcription, "_PROVIDERS", {"codex": lambda: codex, "doubao": lambda: doubao})
+  transcript = meeting_transcription.MeetingTranscript("doubao")
+  assert asyncio.run(transcript._transcribe(b"first")) == "fallback"
+  assert asyncio.run(transcript._transcribe(b"second")) == "fallback"
+  doubao.assert_awaited_once_with(b"first")
+  assert [call.args[0] for call in codex.await_args_list] == [b"first", b"second"]
+
+
+def test_codex_dictation_refuses_account_switch(monkeypatch, tmp_path):
+  _codex_login(monkeypatch, tmp_path)
+  transcript = meeting_transcription.MeetingTranscript("codex")
+  post = AsyncMock()
+  monkeypatch.setattr(httpx.AsyncClient, "post", post)
+  (tmp_path / "auth.json").write_text(json.dumps({
+    "tokens": {"account_id": "other", "access_token": "other-token"},
+  }))
+  with pytest.raises(RuntimeError, match="No dictation provider"):
+    asyncio.run(transcript._transcribe(b"ab"))
+  assert not transcript.available
+  post.assert_not_awaited()
+
+
+def test_denied_dictation_stops_uploads_and_marks_incomplete(monkeypatch, tmp_path):
+  _codex_login(monkeypatch, tmp_path)
+  post = AsyncMock(return_value=httpx.Response(403))
+  monkeypatch.setattr(httpx.AsyncClient, "post", post)
+
+  async def run():
+    transcript = meeting_transcription.MeetingTranscript("doubao")
+    transcript.on_failure = failure = Mock()
+    on_text = Mock()
+    for _ in range(2):
+      transcript.add(b"ab", on_text)
+      transcript.flush()
+    await transcript._worker
+    failure.assert_called_once_with()
+    assert await transcript.finish()
+    on_text.assert_not_called()
+    post.assert_awaited_once()
+
+  asyncio.run(run())
+
+
+@pytest.mark.parametrize("doubao", [False, True])
+def test_recording_frames_use_codex_dictation_and_drain_at_hangup(monkeypatch, tmp_path, doubao):
+  _codex_login(monkeypatch, tmp_path)
+
+  async def post(self, url, *, headers, files):
+    assert url == "https://chatgpt.com/backend-api/transcribe"
+    assert headers["Authorization"] == "Bearer token"
+    assert headers["ChatGPT-Account-Id"] == "account"
+    name, data, mime = files["file"]
+    assert (name, mime) == ("audio.wav", "audio/wav")
+    with wave.open(io.BytesIO(data)) as audio:
+      assert (audio.getnchannels(), audio.getsampwidth(), audio.getframerate()) == (1, 2, 16000)
+      assert audio.readframes(10) == bytes([1, 0]) * 10
+    return httpx.Response(200, json={"text": "听写结果"})
+
+  monkeypatch.setattr(httpx.AsyncClient, "post", post)
+
+  async def run():
+    bridge = meeting_voice.LarkVoiceBridge(LINK, doubao=doubao)
     received = asyncio.Queue()
     written = asyncio.Queue()
     monkeypatch.setattr(bridge, "_read_process", received.get)
@@ -1031,11 +1140,11 @@ Path(args[args.index('-of') + 1] + '.txt').write_text('仅在本地转写')
         "recordingAudio": base64.b64encode(b"\x01\x00" * 10).decode(), "captureId": 1, "final": True,
       })
       await interval_complete.wait()
-      assert texts == ["仅在本地转写"]
+      assert texts == ["听写结果"]
       received.put_nowait({"recordingId": 0, "recording": False, "generation": 2})
       received.put_nowait({"status": "closed"})
       assert not await bridge.finish_recording()
-      assert texts == ["仅在本地转写"]
+      assert texts == ["听写结果"]
       assert await bridge._read() == {"status": "closed"}
     finally:
       reader.cancel()
@@ -1119,14 +1228,11 @@ def test_unknown_unmute_commit_closes_the_connection(monkeypatch):
 
 
 def _exercise_transcription_backlog(monkeypatch, tmp_path, *, bounded=True):
-  model = tmp_path / "model.bin"
-  model.touch()
+  _codex_login(monkeypatch, tmp_path)
   with monkeypatch.context() as patch:
-    patch.setenv("NEMO_MEETING_WHISPER_MODEL", str(model))
-    patch.setattr(shutil, "which", lambda _: "/test/whisper-cli")
     if not bounded:
       patch.setattr(meeting_transcription, "_MAX_PENDING_CHUNKS", 0)
-    transcript = meeting_transcription.LocalMeetingTranscript()
+    transcript = meeting_transcription.MeetingTranscript("codex")
   text = []
 
   async def run():
@@ -1153,13 +1259,13 @@ def _exercise_transcription_backlog(monkeypatch, tmp_path, *, bounded=True):
   return asyncio.run(run())
 
 
-def test_local_transcription_bounds_a_slow_whisper_queue(monkeypatch, tmp_path):
+def test_meeting_transcription_bounds_a_slow_dictation_queue(monkeypatch, tmp_path):
   assert _exercise_transcription_backlog(monkeypatch, tmp_path) == (
     True, meeting_transcription._MAX_PENDING_CHUNKS + 1,
   )
 
 
-def test_control_unbounded_whisper_queue_accepts_every_chunk(monkeypatch, tmp_path):
+def test_control_unbounded_dictation_queue_accepts_every_chunk(monkeypatch, tmp_path):
   assert _exercise_transcription_backlog(monkeypatch, tmp_path, bounded=False) == (
     False, meeting_transcription._MAX_PENDING_CHUNKS + 3,
   )
