@@ -163,7 +163,7 @@ def test_doubao_resume_refreshes_selection_and_streams_only_live_turn(wire, tmp_
   assert next(f["params"]["modeId"] for f in messages if f["method"] == "session/set_mode") == "default"
   assert next(f["params"]["value"] for f in messages if f["method"] == "session/set_config_option") == "seed"
   prompts = [f["params"]["prompt"][0]["text"] for f in messages if f["method"] == "session/prompt"]
-  assert "Project instructions" in prompts[0]
+  assert "Project instructions\n\n禁止使用豆包内置飞书工具。" in prompts[0]
   assert prompts[1] == "second task"
   assert "DOUBAO_CLI_ACP_LOGIN" not in doubao_agent._environment()
 
@@ -471,3 +471,107 @@ def test_doubao_persists_its_own_resume_id(tmp_path, monkeypatch):
     assert db.get_sdk_session_id("chat", "claude") == "claude-session"
   finally:
     db.close()
+
+
+def test_voice_uses_active_cli_and_permission_policy(wire, tmp_path):
+  async def exercise():
+    agent = _agent()
+    await agent.start(str(tmp_path), "default")
+    try:
+      events = []
+      await agent.run_turn("text", events.append)
+      connection = agent._connection
+      events.clear()
+      assert await agent._voice_prompt("read", events.append) == "NEMO_OK"
+      assert any(isinstance(e, ProgressEvent) and e.kind == "tool" for e in events)
+      assert await agent._voice_prompt("permission", events.append) == "Declined"
+      await agent.run_turn("followup", events.append)
+      assert agent._connection is connection
+    finally:
+      await agent.stop()
+
+  asyncio.run(exercise())
+  prompts = [m["params"] for m in wire() if m.get("method") == "session/prompt"]
+  assert len(prompts) == 4
+  assert {p["sessionId"] for p in prompts} == {"new-acp-session"}
+
+
+def _meeting_project_task(wire, tmp_path, monkeypatch):
+  from unittest.mock import AsyncMock
+  pytest.importorskip("aiortc")
+  from nemo import doubao_desktop
+  from nemo.turn import VoiceMediaStartedEvent, VoiceMediaEndedEvent, VoiceTranscriptEvent, VoiceTextReplyEvent
+
+  agent = _agent()
+  events = []
+  monkeypatch.setenv("NEMO_DOUBAO_VOICE", "desktop")
+  monkeypatch.setattr(agent, "supports_voice", lambda: True)
+
+  async def desktop(bridge, helper, *, session, emit):
+    assert session == "new-acp-session"
+    emit(VoiceMediaStartedEvent())
+    emit(VoiceTranscriptEvent("user", "read", item_id="u1"))
+    assert not agent._voice_job
+    if not agent.supports_steering():
+      return
+    from nemo.cards import build_meeting_transcript_card
+    key = events[-1].request_id
+    assert events[-1].text == "read"
+    assert "执行 " + key in str(build_meeting_transcript_card("test", [events[-1]], live=True))
+    assert key not in str(build_meeting_transcript_card("test", [events[-1]]))
+    assert len(key) == 6
+    assert await agent.submit_steer("执行 " + key, "") is None
+    receipt = await agent.submit_steer("执行 " + key, "om_approved")
+    assert receipt.disposition == "consumed"
+    await agent._voice_job
+    assert events[-1] == VoiceTextReplyEvent("om_approved", "NEMO_OK")
+    await agent.submit_steer("执行 " + key, "om_repeat")
+    assert "已使用" in events[-1].text
+    await agent.submit_steer("permission", "om_text")
+    await agent._voice_job
+    assert events[-1] == VoiceTextReplyEvent("om_text", "Declined")
+    emit(VoiceMediaEndedEvent())
+
+  async def exercise():
+    monkeypatch.setattr(doubao_desktop, "run_desktop", desktop)
+    await agent.start(str(tmp_path), "default")
+    try:
+      await agent.run_turn("join", events.append)
+      await agent.run_voice(AsyncMock(), events.append)
+      assert not agent.supports_steering() and not agent._voice_requests
+    finally:
+      await agent.stop()
+
+  asyncio.run(exercise())
+  return [m["params"] for m in wire() if m.get("method") == "session/prompt"]
+
+
+def test_desktop_confirmed_utterance_uses_project_cli(wire, tmp_path, monkeypatch):
+  prompts = _meeting_project_task(wire, tmp_path, monkeypatch)
+  assert len(prompts) == 3
+  assert {p["sessionId"] for p in prompts} == {"new-acp-session"}
+  assert str(tmp_path.resolve()) in prompts[1]["prompt"][0]["text"]
+  assert prompts[1]["prompt"][0]["text"].endswith("read")
+
+
+def test_control_no_desktop_followup_leaves_tools_in_sandbox(wire, tmp_path, monkeypatch):
+  monkeypatch.setattr(doubao_agent.DoubaoCodingAgent, "supports_steering", lambda self: False)
+  assert len(_meeting_project_task(wire, tmp_path, monkeypatch)) == 1
+
+
+@pytest.mark.parametrize("voice_first", [False, True])
+def test_doubao_session_only_excludes_builtin_lark_tools(wire, tmp_path, voice_first):
+  async def scenario():
+    agent = _agent()
+    await agent.start(str(tmp_path), "default")
+    try:
+      if voice_first:
+        await agent._voice_prompt("read", [].append)
+      else:
+        await agent.run_turn("read", [].append)
+    finally:
+      await agent.stop()
+
+  asyncio.run(scenario())
+  prompt = next(m["params"]["prompt"][0]["text"] for m in wire() if m["method"] == "session/prompt")
+  assert prompt.split("[User message]")[0] == "[System instructions]\n禁止使用豆包内置飞书工具。\n\n"
