@@ -2,7 +2,7 @@
 
 2027-01-02 更新。目标是让每场 Lark 会议使用独立的豆包原生双向语音会话，直接交换 PCM，保留原生音色和打断能力。验收要求包括无需启动豆包 GUI、无需切换系统默认输入、无需 BlackHole、无需文字识别和再合成。
 
-**当前结论**：独立进程能加载本机豆包的动态库，创建本地会话，提交音频并观察本地播放器。独立进程还没有建立已授权的个人账号云端通话。现有 [桌面通话路径](doubao-desktop-voice.md) 仍依赖桌面程序和系统默认输入切换。二者的实验结果不能互相替代。
+**当前结论**：独立进程能加载本机豆包的动态库，创建本地会话，提交音频并观察本地播放器。2027-01-02 的联网重放宿主（`scripts/probe_omniav_networked.py`）已在独立进程中建立已授权的个人账号云端语音会话并收到 `sessionStarted`（见下文“联网重放宿主完成个人账号会话”）。现有 [桌面通话路径](doubao-desktop-voice.md) 仍依赖桌面程序和系统默认输入切换。二者的实验结果不能互相替代。
 
 独立宿主已把 BlackHole 录音器和播放器同时注册到一个本地会话，三轮通过。见 [挂接与对照实验](doubao-input-routing.md#同一媒体会话挂接录音器与播放器)。该测试不启动云端会话。
 
@@ -307,3 +307,86 @@ Option+S 后 0.22 秒出现通话窗口，1.87 秒开始采集。确认独占 Bl
 运行 `python3 scripts/probe_doubao_omniav.py`，本机 biz.pak 的 8700、9823、10019、10954 均打印 `MMT preconnect hover … True`。探针按该版本压缩后的模块名和局部变量匹配，升级后需要人工复核。后三处聊天标题栏语音按钮的 onMouseEnter 引用模块 ina 的导出 N，onClick 另有处理函数。ina 在功能开关启用时请求 voice.mmtAccess.request，并以局部标志避免重复请求。
 
 人工核对 entry-main/main.js，宿主先检查设备上下文、已登录状态和用户一致性。request 触发异步工作后直接返回，未把工作结果交给按钮。preGetMmtAccess 的包装仅取 code，非零时异常由 cQ 记为 voice_call_mmt_preconnect_failed 警告。该路径没有把返回值传给 createSession。由此判断这是已有登录环境中的预连接。无法仅凭这段 JS 排除原生层缓存，也不能断言预连接失败后真实通话一定能成功。此次未调用内部接口或启动通话。
+
+### 申请权限前的核查
+
+[获取授权码](https://open.doubao.com/document/store-app-development/development-configuration/authenticate-and-authorize/get-authorization-code.md) 要求应用先在[开发者后台](https://open.doubao.com/console/applications)的「开发配置 → 权限管理 → API 权限」申请对应 scope。文档把未申请权限时的授权错误列为 20027。本次未发起授权，未实际收到该错误。
+
+[提交事件](https://open.doubao.com/document/uAjLw4CM/ukTMukTMukTM/doubao/agent-v1/session-event/create.md) 的 user.interrupt 针对助手消息，返回被打断的回复快照。这里的用户消息内容类型为 text、file。此接口不证明可以向已有个人语音会话传送实时音频。CLI 的 model list --json 实测返回 20 个模型，字段并集为 id、name、is_default、efforts、default_effort，不能据此判断音频能力。
+
+本次无法查看登录后的应用权限目录。待确认的具体问题是，个人开发者能否在用户授权后从 macOS 后台进程对既有豆包 App 对话发起原生全双工语音，保留音色和语音打断。若支持，需要对应的权限名、适用账号类型、SDK 文档及会话 ID 映射说明。不要在工单或仓库附带个人凭证。
+
+### 正式拨号的宿主依赖与启动顺序
+
+运行 `python3 scripts/probe_doubao_omniav.py`。2.43.6 的 biz.pak 资源 8729（MMT dial）四项、9015（Native engine host）三项标记均命中。以下为本机静态分析，未执行客户端脚本。标记依赖压缩后的符号，换版需人工确认。
+
+- 正式拨号的适配器自己调用 createEngine，取消后迟到的引擎有单独的释放路径。未见它使用悬停请求的返回值。不能从 JS 中两次调用推断底层引擎或缓存一定相互独立。
+- 原生分支接受显式提供的桥接对象，否则依赖桌面宿主提供的工厂。浏览器分支的 createSession 会抛出未实现异常。显式桥接参数是依赖传递方式，无法据此认定有独立账号授权入口。
+- 准备阶段并行获取媒体服务和会话配置，再创建会话并设置启动参数。上层同时等待 microphoneReady 和可选的业务初始化。适配器在真正调用 start 前等待这组任务并检查是否仍处于活动状态。这里的 Promise 就绪不等同于打开系统麦克风，也不证明已经获得服务端授权。
+- 独立宿主应分别记录本地准备、提交启动、服务端 SessionStarted 和会话 ID 核对结果。此前离线实验只能覆盖其中的本地步骤。仍缺允许独立宿主使用个人账号的原生服务连接。
+
+### 显式桥接参数是否用于正式拨号
+
+在 2.43.6 上用同一静态探针复查，资源 8729 的 MMT host selection 四项命中。服务选择处将 MMT 映射到 eh，使用单参数 new d(u)。eh 将未提供的第二参数转交 eu 的第三参数，触发默认依赖 createEngine: D.z。该调用点传入用户标识和包含 backend、providerInjection 的选项，未见 bridge。探针依赖当前构建的代码形态，未执行 JS。对照测试覆盖额外构造参数、显式传入 bridge 和展开其他选项。
+
+人工核对 D 来自 C5z。资源 9015 导出 z 经 A8、L.P 指向引擎工厂 AW。这个工厂支持外部桥接对象，但上述调用会走桌面宿主工厂。宿主连接承载异步请求与事件订阅。事件路由按句柄分发，服务断开时清空分发表并通知引擎。销毁引擎时先尝试清理会话，随后释放引擎、退订并关闭连接。
+
+结论仅限该版本此处的默认调用路径。模拟 JS 层回调最多能验证本地状态机，不能提供宿主连接或服务端确认。这里没有证实账号鉴权在桥接层完成，也没有证实同一账号不能使用其他授权方式。
+
+### 独立加载时的传输依赖
+
+在 macOS 豆包 2.43.6 上运行以下命令。第一条用 nm 检查直接导入，后两条在禁止网络和 Core Audio 服务查找的子进程中检查自身已映射的库。只比较安装包内四个指定组件的路径，不枚举其他进程或用户数据。
+
+```sh
+.venv/bin/python scripts/probe_doubao_omniav.py
+.venv/bin/python scripts/probe_omniav_offline.py --components
+.venv/bin/python scripts/probe_omniav_offline.py --startup-only
+```
+
+- OmniAV 从 libDoubaoMMT 直接导入两个传输方法，分别用于预连接和创建传输。MMT 对 libsscronet 有 270 项直接导入，浏览器框架有 61 项。浏览器框架没有直接导入所检查的 OmniAV 网络注入符号。符号统计不能排除动态调用或共享状态。
+- 单独加载前四个目标组件均未映射。加载后出现 libomni_av_c、libDoubaoMMT 和 libsscronet，没有 Doubao Browser Framework 主二进制。九组启动测试停止后的快照相同。七组有 startSession，零组有 onSessionStarted。加载成功排除了这些库缺失，不能证明传输已初始化、账号权限已获得或服务端拒绝授权。
+- 开放平台应用管理页在本次独立浏览器中要求登录，尚未看到应用权限目录。开发者后台登录只用于核查可申请的权限，与语音服务的账号授权分开判断。
+
+### 对照已登录 CLI 与桌面宿主的语音调用
+
+在本机执行官方 CLI 的 `doubao auth status --verify`，结果为账号已通过验证。此操作只验证 CLI 登录，不代表获得语音授权。下述检查不需要导出登录信息。
+
+```sh
+.venv/bin/python scripts/probe_doubao_interfaces.py --runtime --acp
+```
+
+CLI 2.43.1 的运行时清单列出 28 个文件，未列出 libomni_av_c.dylib 或 libDoubaoMMT.dylib。三个 JS 入口中只有 entry-moa 命中了 VOICE_CALL 枚举和七项语音配置定义。人工复查其余命中为窗口名称和统计事件等。主程序中的 RTCPeerConnection 字面量位于 blink_objects 分类字符串内，不能单凭该名称认定存在音频通话实现。
+
+| 本机构建 | 语音配置定义 | 疑似读取点 | 引擎调用标记 | 会话调用标记 | 预连接调用标记 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CLI 三个 JS 入口合计 | 7 | 0 | 0 | 0 | 0 |
+| 桌面 2.43.6 的 entry-main | 7 | 3 | 3 | 21 | 2 |
+
+数字为源码中匹配的表达式数，包含封装定义内的调用，不是运行次数。只能比较当前版本的命名和打包形式，不能排除动态加载或其他实现。ACP 初始化仍只在 promptCapabilities 声明 image。当前缺少从已验证的 CLI 账号发起原生媒体会话的接口证据，不能把共享配置名当作可调用的语音服务。
+
+### 2027-01-02 联网重放宿主完成个人账号会话
+
+`scripts/probe_omniav_networked.py` 把 saman 日志里的真实会话元数据（quic_config、mmt_config、header）重放进独立宿主，不启动豆包 GUI。首次运行停在 `error_code=201, reason=invalid_node` 且 `aid=0`。反汇编（libomni_av_c，`otool -tV`）确认了 aid 的来源链：
+
+1. `normalizeMmtInitConfig`（0x50778）调用 `Runtime::sharedInstance()`，再取 `getProvider`（this+0x10）。
+2. Provider 的 +0x08 槽是 IAppInfoInjection（`crossover_get_order` 即 `[provider+8]`）。Provider::inject 的其余槽位：+0x10 KV、+0x18 Libra、+0x20 网络、+0x28 资源、+0x30 设置、+0x38 埋点、+0x40 AB、+0x48 音频、+0x50 应用状态。
+3. IAppInfoInjection vtable（0x5e0588）前两个槽是析构，第 3 个虚函数 `getAppId`（0x2db108）转发宿主结构槽 0 的 `app` getter。其余槽位顺序：getAppName、getAppChannel、getUpdateVersionCode、isDebug（空指针安全返回 false）、isInhouse、getDeviceId、getOSVersion、getDeviceModel、getPPELane（0x48）、isAutoTestChannel（0x68）。
+4. 返回字符串经 `stoi(…, 10)` 转成整数 aid，作为 int 参数传给 `adaptMmtConnectConfig`。runtime、injection 或字符串任一为空时 aid=0。
+
+宿主 fixture 此前把应用名 "doubao" 喂给槽 0，`stoi("doubao")=0`，access 选址失败。修复是把 `quic_config.app_id`（"582478"）喂给该槽。`adaptMmtConnectConfig`（0x79680）内部：aid 来自该整数参数，fp_id 硬编码 1289，url 来自 mechanism 的 `mmtDirectUrl()`（为空时退回捆绑资源 `av/domains/mmt_server_domains_prod.json` 的 `direct_url`），channel_path 来自第 5 个参数。真实会话里 `quic_config.app_id` 就是 aid；`mmt_app_id` 是另一个字符串，走 `pre_get_mmt_access`，与 aid 无关。
+
+修复后 createTransport 的参数与真实 saman 日志逐项一致：
+
+```
+aid=582478  channel_path=/mmt/doubao/pc  force_direct=false  fp_id=1289  url=frontier-mmt-normal.doubao.com
+```
+
+宿主还注入 `ISettingsInjection` 提供真实会话的 mechanism 文档。ABI：impl 是 5 个函数指针的结构体（int/ll/double/bool/string），string getter 签名 `(const char* key, const char* def, std::string* out)`，宿主只对 `flow_av_sdk_mechanism_config` 返回 `OMNIAV_MECHANISM_CONFIG` 环境变量的值。mechanism 契约为 `{"mmt_config": {"client_ab_label": {…}, "server_ab_label": {…}, "bmmt_config": ""}}`——两个 ab label 是 JSON 对象且确实流入传输参数；`bmmt_config` 用真实配置的空字符串，试过各种形状都不影响 aid，因为 aid 只来自 appInfo 槽 0。
+
+运行结果：rc=0，appInfo APP=582478，十个启动阶段全部触发，`onSessionStarted` 命中，状态码走到 `sessionStarted`。`playback_render=False` 属预期——重放只建连，不做语音对话。引擎播放配置键不生效的既有怪癖依旧（引擎固定按 16000/20 构造播放器）。
+
+```sh
+.venv/bin/python scripts/probe_omniav_networked.py
+```
+
+沙箱提示：探针自身会再起一层 sandbox-exec 子进程，外层也在沙箱里时 `sandbox_apply` 报 EPERM，联网重放需在沙箱外运行；禁网沙箱内另有 CoreAudio render tap 返回 -66680、DNS 失败两个独立限制。

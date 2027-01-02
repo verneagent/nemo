@@ -495,3 +495,83 @@ def _run_native_routes(tmp_path, *args):
   subprocess.run(["clang", "-Wall", "-Werror", "-framework", "Foundation",
                   str(Path(__file__).with_name("doubao_routes.m")), "-o", str(binary)], check=True)
   subprocess.run([binary, *args], check=True)
+
+
+def _native_reply_samples(monkeypatch=None):
+  pytest.importorskip("aiortc")
+  np = pytest.importorskip("numpy")
+  from nemo.doubao_desktop import _NativePlayback
+
+  async def run():
+    track = _NativePlayback()
+    if monkeypatch is not None:
+      monkeypatch.setattr(track, "_accept_turn", lambda turn: True)
+    pipe = asyncio.StreamReader()
+    task = asyncio.create_task(track.drain(pipe))
+    try:
+      # Buffered old reply, orphan half, new reply split by a late callback.
+      for turn in (1, 1, 1, 2, 1, 2):
+        pipe.feed_data(turn.to_bytes(4, "little") + np.full(240, turn / 4, dtype="<f4").tobytes())
+      await asyncio.sleep(0)
+      frame = await asyncio.wait_for(track.recv(), 1)
+      return set(frame.to_ndarray().ravel().tolist()), track.frames.qsize(), track.discarded
+    finally:
+      pipe.feed_eof()
+      with pytest.raises(RuntimeError, match="helper exited"):
+        await task
+
+  return asyncio.run(run())
+
+
+def test_native_reply_change_drops_buffered_partial_and_late_audio():
+  assert _native_reply_samples() == ({16383}, 0, 1)
+
+
+def test_control_without_reply_guard_plays_buffered_audio(monkeypatch):
+  assert _native_reply_samples(monkeypatch) == ({8191}, 2, 0)
+
+
+def _cut_before_next_reply(monkeypatch=None):
+  pytest.importorskip("aiortc")
+  np = pytest.importorskip("numpy")
+  from nemo.doubao_desktop import _NativePlayback
+
+  async def run():
+    track = _NativePlayback()
+    if monkeypatch is not None:
+      monkeypatch.setattr(track, "_cut", lambda turn: None)
+    pipe = asyncio.StreamReader()
+    task = asyncio.create_task(track.drain(pipe))
+
+    def send(turn):
+      header = turn.to_bytes(4, "little")
+      sample = 0 if turn & track.CUT else turn / 4
+      pipe.feed_data(header + np.full(240, sample, dtype="<f4").tobytes())
+
+    try:
+      for turn in (1, 1, 1, track.CUT | 1, 1, 1, 1):
+        send(turn)
+      await asyncio.sleep(0)
+      before = track.frames.qsize(), track.discarded
+      if monkeypatch is not None:
+        return before
+      # A delayed duplicate cut must not discard either half of the new reply.
+      for turn in (2, track.CUT | 1, 2, track.CUT | 1):
+        send(turn)
+      frame = await asyncio.wait_for(track.recv(), 1)
+      assert set(frame.to_ndarray().ravel().tolist()) == {16383}
+      return before
+    finally:
+      pipe.feed_eof()
+      with pytest.raises(RuntimeError, match="helper exited"):
+        await task
+
+  return asyncio.run(run())
+
+
+def test_cut_silences_buffer_before_next_reply():
+  assert _cut_before_next_reply() == (0, 3)
+
+
+def test_control_without_cut_keeps_old_reply_until_next_turn(monkeypatch):
+  assert _cut_before_next_reply(monkeypatch) == (3, 0)

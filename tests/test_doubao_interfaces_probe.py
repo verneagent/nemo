@@ -29,3 +29,16 @@ def test_scopes_markdown_upload_is_not_skipped():
 """
   assert api_summary(page) == ("/open-apis/files", {"doubao:file:write"}, {"user_access_token"}, {"音频"})
   assert api_summary("# Guide") is None
+
+
+def test_voice_declarations_do_not_count_as_calls():
+  from scripts.probe_doubao_interfaces import voice_entry_markers
+
+  flags = b'n[n.VOICE_CALL=1001]="VOICE_CALL",voice_chat_enable_mmt:{parmas:[]}'
+  assert voice_entry_markers(flags) == {
+    "enum_declarations": 1, "voice_flag_definitions": 1, "voice_flag_reads": 0,
+    "engine_invocations": 0, "session_invocations": 0, "preconnect_calls": 0,
+  }
+  calls = (b'get("voice_chat_enable_mmt");x.invoke("OmniAVEngine","create");'
+           b'x.invoke("OmniAVSession","start");media.preGetMmtAccess()')
+  assert all(value == 1 for value in voice_entry_markers(flags + calls).values())

@@ -42,10 +42,39 @@ def check(condition, label):
     raise RuntimeError(label)
 
 
+def loaded_components(library: Path) -> set[str]:
+  """Return only selected bundle components mapped in this test process."""
+  dyld = c.CDLL(None)
+  dyld._dyld_image_count.restype = c.c_uint32
+  dyld._dyld_get_image_name.argtypes = [c.c_uint32]
+  dyld._dyld_get_image_name.restype = c.c_char_p
+  directory = library.resolve().parent
+  paths = {directory / name for name in (library.name, "libDoubaoMMT.dylib", "libsscronet.dylib")}
+  paths.add(directory.parent / "Doubao Browser Framework")
+  names = {path.name for path in paths}
+  loaded = set()
+  for index in range(dyld._dyld_image_count()):
+    raw = dyld._dyld_get_image_name(index)
+    if raw:
+      path = Path(raw.decode(errors="replace"))
+      if path.name in names and path.resolve() in paths:
+        loaded.add(path.name)
+  return loaded
+
+
 def probe(library: Path, case: str, logger: str):
   bind_engine = case in ("bound", "play-only", "send-only", "no-coreaudio")
   check(hashlib.sha256(library.read_bytes()).hexdigest() == BUILD, "Unsupported OmniAV build")
+  if case == "components":
+    before = loaded_components(library)
+    check(not before, "Unexpected preloaded components")
   lib = c.CDLL(str(library))
+  if case == "components":
+    after = loaded_components(library)
+    print("Added during library load:", sorted(after - before))
+    check(after == {library.name, "libDoubaoMMT.dylib", "libsscronet.dylib"},
+          "Unexpected transport dependencies for this build")
+    return
 
   def fn(name, result, *types):
     native = getattr(lib, name)
@@ -114,6 +143,7 @@ def probe(library: Path, case: str, logger: str):
     check(state(session) == 0, "Unexpected initial state")
     if case in STARTUP:
       observe_startup(fn, session, state, TEST_MMT if case == "startup-late" else {})
+      print("Components after offline stop:", sorted(loaded_components(library)))
       diagnostics.session_stages.restype = c.c_uint
       stages = diagnostics.session_stages()
       print("startSession marker=", bool(stages & 1), "onSessionStarted marker=", bool(stages & 2),
@@ -202,6 +232,8 @@ def observe_startup(fn, session, state, metadata):
     cleanup.callback(fn("omni_media_session_observer_destroy", None, P), observer)
     check(fn("omni_media_session_add_observer", I, P, P)(session, observer) == 0, "Observer failed")
     cleanup.callback(fn("omni_media_session_remove_observer", I, P, P), session, observer)
+    # (Symbol is omni_media_session_remove_observer; the _observer_ infix does
+    # not exist in this build and dlsym fails at call time.)
     args = P()
     fn("CharList_from_c", None, c.POINTER(P), c.c_char_p)(c.byref(args), b"{}")
     cleanup.callback(fn("CharList_free", None, P, I), args, 1)
@@ -223,14 +255,26 @@ def observe_startup(fn, session, state, metadata):
       time.sleep(.3)
 
 
-def run_cases(logger: Path, cases):
+def ensure_nested_sandbox() -> None:
+  # Each case runs under its own sandbox-exec. Inside an outer sandbox the
+  # nested apply fails with EPERM before the case starts, which otherwise
+  # surfaces as an opaque CalledProcessError from /usr/bin/true.
+  probe = subprocess.run(["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)",
+                          "/usr/bin/true"], capture_output=True, text=True)
+  if probe.returncode != 0:
+    raise SystemExit(f"sandbox-exec cannot nest here: {probe.stderr.strip() or probe.returncode}. "
+                     "Rerun outside the outer sandbox (no nested sandbox policy).")
+
+
+def run_cases(logger: Path | None, cases):
+  ensure_nested_sandbox()
   root = Path("/Applications/Doubao.app/Contents/Helpers/Doubao Browser.app/Contents/Frameworks")
   library = root / "Doubao Browser Framework.framework/Versions/Current/Libraries/libomni_av_c.dylib"
   child = ("import runpy, sys; from pathlib import Path; "
            "runpy.run_path(sys.argv[1])['probe'](Path(sys.argv[2]), sys.argv[3], sys.argv[4])")
   for case in cases:
     policy = "(version 1)(allow default)(deny network*)"
-    if case == "no-coreaudio" or case in STARTUP:
+    if case in ("no-coreaudio", "components") or case in STARTUP:
       policy += '(deny mach-lookup (global-name-regex #"^com[.]apple[.]audio.*"))'
     print(f"Running {case}", flush=True)
     subprocess.run(["/usr/bin/sandbox-exec", "-p", policy, sys.executable, "-I", "-u",
@@ -240,10 +284,13 @@ def run_cases(logger: Path, cases):
 
 def main():
   cases = ("control", "no-coreaudio", "bound", "play-only", "send-only", *STARTUP)
+  if sys.argv[1:] == ["--components"]:
+    run_cases(None, ("components",))
+    return
   if sys.argv[1:] == ["--startup-only"]:
     cases = STARTUP
   elif sys.argv[1:]:
-    raise SystemExit("Usage: probe_omniav_offline.py [--startup-only]")
+    raise SystemExit("Usage: probe_omniav_offline.py [--startup-only | --components]")
   with tempfile.TemporaryDirectory() as directory:
     logger = Path(directory) / "logger.dylib"
     subprocess.run(["clang++", "-std=c++17", "-dynamiclib", "-Wall", "-Werror",

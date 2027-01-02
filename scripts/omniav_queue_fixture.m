@@ -3,7 +3,7 @@
 #include <stdatomic.h>
 
 NSString *targetUID;
-atomic_uint bound;
+atomic_uint bound, queueRequests;
 BOOL control, measureTone, denyStarts;
 atomic_uint toneBuffers, totalBuffers, returnBuffers;
 // One input queue at a time in this fixture. Forward each buffer unchanged.
@@ -43,6 +43,7 @@ static BOOL matches(AudioQueueRef queue) {
 static OSStatus newInput(const AudioStreamBasicDescription *fmt, AudioQueueInputCallback cb,
                          void *ctx, CFRunLoopRef loop, CFStringRef mode, UInt32 flags,
                          AudioQueueRef *out) {
+  atomic_fetch_add(&queueRequests, 1);
   if (!targetUID) return paramErr;
   if (measureTone) {
     if (!cb || fmt->mFormatID != kAudioFormatLinearPCM || fmt->mSampleRate != 16000 ||
@@ -90,3 +91,16 @@ static OSStatus startVerified(AudioQueueRef queue, const AudioTimeStamp *time) {
 __attribute__((used, section("__DATA,__interpose")))
 static const struct { __typeof__(&AudioQueueStart) adapter, original; } startAdapter =
   {startVerified, AudioQueueStart};
+
+// The pipe-only host never assigns a device UID. Reject even queue creation.
+static OSStatus newOutput(const AudioStreamBasicDescription *fmt, AudioQueueOutputCallback cb,
+                          void *ctx, CFRunLoopRef loop, CFStringRef mode, UInt32 flags,
+                          AudioQueueRef *out) {
+  atomic_fetch_add(&queueRequests, 1);
+  if (!targetUID) return paramErr;
+  return AudioQueueNewOutput(fmt, cb, ctx, loop, mode, flags, out);
+}
+
+__attribute__((used, section("__DATA,__interpose")))
+static const struct { __typeof__(&AudioQueueNewOutput) adapter, original; } outputAdapter =
+  {newOutput, AudioQueueNewOutput};

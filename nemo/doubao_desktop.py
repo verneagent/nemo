@@ -215,6 +215,64 @@ class _Playback(MediaStreamTrack):
     return frame
 
 
+class _NativePlayback(_Playback):
+  """Local pipe. High bit marks a cut through the given reply, otherwise 10 ms PCM."""
+
+  CUT = 1 << 31
+
+  def __init__(self):
+    super().__init__(24000)
+    self.turn = -1
+    self.discarded = 0
+    self.cut_through = -1
+
+  def _cut(self, turn: int) -> None:
+    if turn < self.turn or turn <= self.cut_through:
+      return
+    self.cut_through = turn
+    while not self.frames.empty():
+      self.frames.get_nowait()
+
+  def _accept_turn(self, turn: int) -> bool:
+    if turn <= self.cut_through or turn < self.turn:
+      self.discarded += 1
+      return False
+    if turn > self.turn:
+      while not self.frames.empty():
+        self.frames.get_nowait()
+      self.turn = turn
+    return True
+
+  async def drain(self, pipe: asyncio.StreamReader) -> None:
+    pts = 0
+    pending = b""
+    try:
+      while True:
+        async with asyncio.timeout(3):
+          packet = await pipe.readexactly(4 + self.samples * 2)
+        turn = int.from_bytes(packet[:4], "little")
+        if turn & self.CUT:
+          self._cut(turn & ~self.CUT)
+          if self.turn <= self.cut_through:
+            pending = b""
+          continue
+        previous = self.turn
+        if not self._accept_turn(turn):
+          continue
+        if previous != self.turn or not pending:
+          pending = packet[4:]
+          continue
+        if self.frames.full():
+          self.frames.get_nowait()
+        self.frames.put_nowait((pts, pending + packet[4:]))
+        pending = b""
+        pts += self.samples
+    except asyncio.IncompleteReadError as exc:
+      raise RuntimeError("Native audio helper exited") from exc
+    finally:
+      self.stop()
+
+
 async def run_desktop(guest: VoiceBridge, helper: str, *, session: str | None = None,
                       emit: _Emit | None = None) -> None:
   """A session starts a managed call. Only the offline probe uses an existing call."""

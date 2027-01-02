@@ -4,7 +4,7 @@
 #include <dlfcn.h>
 
 extern NSString *targetUID;
-extern atomic_uint bound, started;
+extern atomic_uint bound, started, queueRequests;
 extern BOOL control, denyStarts;
 #include "omniav_test_tone.h"
 #include "omniav_test_pipe.h"
@@ -124,6 +124,9 @@ static BOOL testSession(void *lib, void *engine, void *external, AudioDeviceID t
     if (recorder) release(recorder);
     if (current) releasePlayer(current);
     if (session) removeSession(service, session);
+    // Allow asynchronous removal to settle before releasing the SDK.
+    // This is a test grace period, not an acknowledgement from the library.
+    if (session && testPipe >= 0) usleep(250000);
     if (player) releasePlayer(player);
     if (config) freeString(config, 1);
     destroySDK(sdk);
@@ -135,7 +138,8 @@ int main(int argc, char **argv) {
   control = argc == 2 && !strcmp(argv[1], "--control");
   duplex = argc == 2 && !strcmp(argv[1], "--duplex");
   measureTone = duplex || (argc == 2 && !strcmp(argv[1], "--tone"));
-  if (argc == 2 && !strcmp(argv[1], "--webrtc")) {
+  expectSilence = argc == 2 && !strcmp(argv[1], "--webrtc-control");
+  if (expectSilence || (argc == 2 && !strcmp(argv[1], "--webrtc"))) {
     testPipe = dup(STDOUT_FILENO);
     if (testPipe < 0 || dup2(STDERR_FILENO, STDOUT_FILENO) < 0) return 64;
   }
@@ -155,13 +159,17 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Unsupported OmniAV build\n");
     return 1;
   }
-  AudioDeviceID original = defaultInput(), target = blackhole();
-  if (!original || !target || target == original) return 2;
-  UInt32 busy = 1;
-  if ((denyStarts || measureTone) && (!readProperty(target, kAudioDevicePropertyDeviceIsRunningSomewhere,
-                                    &busy, sizeof(busy)) || busy || !checkInputRoutes(target, 0))) return 2;
-  targetUID = deviceString(target, kAudioDevicePropertyDeviceUID);
-  if (!targetUID.length) return 2;
+  AudioDeviceID original = defaultInput(), target = 0;
+  if (!original) return 2;
+  if (testPipe < 0) {
+    target = blackhole();
+    if (!target || target == original) return 2;
+    UInt32 busy = 1;
+    if ((denyStarts || measureTone) && (!readProperty(target, kAudioDevicePropertyDeviceIsRunningSomewhere,
+                                      &busy, sizeof(busy)) || busy || !checkInputRoutes(target, 0))) return 2;
+    targetUID = deviceString(target, kAudioDevicePropertyDeviceUID);
+    if (!targetUID.length) return 2;
+  }
   void *lib = dlopen(path.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
   if (!lib) { fprintf(stderr, "%s\n", dlerror()); return 3; }
   void *(*create)(const char *) = dlsym(lib, "omni_av_pc_audio_engine_create_from_json");
@@ -181,8 +189,9 @@ int main(int argc, char **argv) {
     BOOL ok = NO;
     void *recorder = NULL;
     @try {
-      if (initialize(engine)) return 4;
-      if (atomic_load(&bound) <= before || defaultInput() != original) {
+      // Pipe mode uses the engine objects without opening device queues.
+      if (testPipe < 0 && initialize(engine)) return 4;
+      if ((testPipe < 0 && atomic_load(&bound) <= before) || defaultInput() != original) {
         fprintf(stderr, "No verified input after initialization\n");
         return 5;
       }
@@ -202,6 +211,10 @@ int main(int argc, char **argv) {
     } @finally {
       if (recorder) release(recorder);
       destroy(engine);
+    }
+    if (testPipe >= 0) {
+      printf("queue_requests=%u rejected_starts=%u\n", atomic_load(&queueRequests), atomic_load(&rejectedStarts));
+      ok = ok && !atomic_load(&queueRequests) && !atomic_load(&rejectedStarts);
     }
     printf("round=%d bound=%u started=%u verified=%d default_unchanged=%d\n",
            i, atomic_load(&bound), atomic_load(&started), ok, defaultInput() == original);

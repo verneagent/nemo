@@ -3,6 +3,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+from pathlib import Path
 import re
 import select
 import signal
@@ -116,6 +117,37 @@ def check_scopes():
         f"{len(scopes)} distinct required scopes excluding offline tags, {hits} media candidates")
 
 
+def voice_entry_markers(bundle: bytes) -> dict[str, int]:
+  """Separate shared enum and flag declarations from possible client call sites."""
+  return {
+    "enum_declarations": len(re.findall(rb'\.VOICE_CALL=1001\]="VOICE_CALL"', bundle)),
+    "voice_flag_definitions": len(re.findall(rb'voice_chat_\w+:\{parmas:', bundle)),
+    "voice_flag_reads": len(re.findall(rb'\(["\']voice_chat_\w+["\']', bundle)),
+    "engine_invocations": bundle.count(b'.invoke("OmniAVEngine",'),
+    "session_invocations": bundle.count(b'.invoke("OmniAVSession",'),
+    "preconnect_calls": bundle.count(b'.preGetMmtAccess('),
+  }
+
+
+def check_runtime():
+  """Compare installed macOS code only. Do not access CLI login or session files."""
+  root = Path.home() / "Library/Application Support/doubao_cli/app/current"
+  manifest = json.loads((root / "manifest.json").read_bytes())
+  files = {item["path"] for item in manifest["files"]}
+  print("CLI version", manifest["version"], "packaged files", len(files))
+  for lib in ("libDoubaoMMT.dylib", "libomni_av_c.dylib"):
+    print(lib, "listed:", any(Path(f).name == lib for f in files))
+  entries = sorted((root / "resources/js_app").glob("entry-*/main.js"))
+  if not entries:
+    raise ValueError("No CLI JavaScript entries")
+  for entry in entries:
+    print(entry.parent.name, voice_entry_markers(entry.read_bytes()))
+  desktop = Path("/Applications/Doubao.app/Contents/Helpers/Doubao Browser.app/Contents/Frameworks")
+  main = desktop / "Doubao Browser Framework.framework/Versions/Current/Resources/local_webcontents/apps/entry-main/main.js"
+  if main.is_file():
+    print("Desktop reference", voice_entry_markers(main.read_bytes()))
+
+
 def check_acp():
   request = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
     "protocolVersion": 1, "clientInfo": {"name": "nemo", "version": "1.0.0"},
@@ -152,11 +184,14 @@ if __name__ == "__main__":
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("--docs", action="store_true", help="fetch the public OpenAPI documentation")
   parser.add_argument("--all-docs", action="store_true", help="include plugin, app and release documentation")
+  parser.add_argument("--runtime", action="store_true", help="compare installed macOS CLI and desktop bundles")
   parser.add_argument("--acp", action="store_true", help="start local CLI for ACP initialize only")
   parser.add_argument("--scopes", action="store_true", help="audit permissions and media markers in OpenAPI schemas")
   args = parser.parse_args()
-  if not (args.docs or args.all_docs or args.scopes or args.acp):
-    parser.error("choose --docs, --all-docs, --scopes or --acp")
+  if not (args.docs or args.all_docs or args.scopes or args.runtime or args.acp):
+    parser.error("choose --docs, --all-docs, --scopes, --runtime or --acp")
+  if args.runtime:
+    check_runtime()
   if args.scopes:
     check_scopes()
   if args.acp:
