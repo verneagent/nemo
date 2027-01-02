@@ -128,6 +128,7 @@ Send these in the Lark group:
 | `/clear` | Reset conversation |
 | `/cd <dir>` | Change working directory |
 | `/esc` | Cancel current operation |
+| `/diff` | Show staged and unstaged tracked changes against HEAD in the current directory as Lark posts |
 | `/ping` | Status check |
 | `/cost` | Session API cost |
 | `/norm add/remove/list` | Manage group norms |

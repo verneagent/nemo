@@ -24,7 +24,7 @@ import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Awaitable, Callable
 
-from . import cards, commands, messages, monitor, shell_command, turn_cards
+from . import cards, commands, git_diff, messages, monitor, shell_command, turn_cards
 from .agent_factory import (
   AGENT_KINDS, AgentKind, ModelCatalog, build_coding_agent, is_model_compatible,
   model_catalog_for_agent,
@@ -400,6 +400,31 @@ def _recorded_parent_text(row: JsonObject | None) -> str | None:
     return None
   text = str(text)
   return None if is_truncated_text(text) else text
+
+
+async def _send_diff(
+  channel: LarkChannel, chat_id: str, directory: str, source: str, anchor: str = "",
+) -> None:
+  try:
+    patch, status = await git_diff.read_diff(directory)
+    await channel.send_diff(chat_id, patch, status, source_message_id=source,
+                            thread_anchor=anchor)
+  except Exception:
+    log.exception("Diff delivery failed for %s", chat_id)
+
+
+async def _dispatch_diff(
+  channel: LarkChannel, chat_id: str, directory: str, source: str,
+  *, background: set[asyncio.Task[None]] | None = None,
+) -> None:
+  delivery = _send_diff(channel, chat_id, directory, source)
+  if background is None:
+    await delivery
+    return
+  # The signal watcher is cancelled at turn end. Keep delivery independent.
+  task = asyncio.create_task(delivery)
+  background.add(task)
+  task.add_done_callback(background.discard)
 
 
 async def _send_response(
@@ -2950,6 +2975,7 @@ async def main_loop(
   # daemon-scoped (not turn-scoped) so an answer started in turn N can
   # still arrive after turn N ends without its task being GC'd.
   _btw_tasks: set[asyncio.Task[None]] = set()
+  _diff_tasks: set[asyncio.Task[None]] = set()
   # In-flight `/fork` open/close tasks — spawned fire-and-forget so opening a
   # fork (which starts a separate SDK subprocess) never blocks the main loop
   # or the in-turn signal watcher. Daemon-scoped so they survive turn ends.
@@ -3046,6 +3072,13 @@ async def main_loop(
                                expect_seq=fork_mgr.active_turn(msg.thread_id)))
           if arg:
             fork_mgr.route(msg.thread_id, arg, message_id=msg.message_id, steer=False)
+        elif action == "diff":
+          if arg:
+            _spawn_fork(fork_mgr.notice(msg.thread_id, "Usage: `/diff`"))
+          else:
+            directory = sess.workspace.path if sess.workspace else sess.project_dir
+            _spawn_fork(_send_diff(
+              channel, chat_id, directory, msg.message_id, sess.root_msg_id))
         elif action == "help":
           _spawn_fork(
             fork_mgr.notice(msg.thread_id, commands.FORK_THREAD_HELP))
@@ -4234,6 +4267,8 @@ async def main_loop(
           await _send_response(
             channel, chat_id,
             commands.close_outside_branch_text(reply.thread_id), db)
+        elif response == "__diff__":
+          await _dispatch_diff(channel, chat_id, project_dir, reply.message_id)
         elif response == "__forks__":
           await _send_forks_listing(channel, chat_id, fork_mgr, db)
         elif response == "__session_list__":
@@ -5436,6 +5471,9 @@ async def main_loop(
               channel, chat_id,
               commands.close_outside_branch_text(msg.thread_id),
               db)
+          elif response == "__diff__":
+            await _dispatch_diff(
+              channel, chat_id, project_dir, msg.message_id, background=_diff_tasks)
           elif response == "__forks__":
             await _send_forks_listing(channel, chat_id, fork_mgr, db)
           elif response and response.startswith("__effort_picker__:"):
@@ -6023,10 +6061,10 @@ async def main_loop(
       await asyncio.sleep(5)
 
   codex_upgrade_task.cancel()
-  for task in diagnostic_tasks:
+  for task in diagnostic_tasks | _diff_tasks:
     task.cancel()
   await asyncio.gather(
-    codex_upgrade_task, *diagnostic_tasks, return_exceptions=True,
+    codex_upgrade_task, *diagnostic_tasks, *_diff_tasks, return_exceptions=True,
   )
   if _meeting_transcript_tasks:
     _, pending_transcripts = await asyncio.wait(_meeting_transcript_tasks, timeout=5)

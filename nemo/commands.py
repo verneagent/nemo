@@ -446,6 +446,9 @@ def try_dispatch(
       return True, f"Directory not found: `{new_dir}`"
     return True, None
 
+  if command == "/diff":
+    return True, "__diff__" if t == "/diff" else "Usage: `/diff`"
+
   # /ping
   if t == "/ping":
     uptime = int(time.time() - ctx.start_time)
@@ -559,6 +562,7 @@ def try_dispatch(
        "but cannot modify project files. `/consult --fresh <prompt>` starts "
        "it with a clean context. Multi-turn; `/consult close` to end "
        "(Claude/Codex)"),
+      ("/diff", "Show staged and unstaged changes to tracked files"),
       ("/ping", "Status check"),
       ("/cost", "Session API cost"),
       ("/usage", "Plan usage limits"),
@@ -869,7 +873,7 @@ _MAIN_ONLY_COMMANDS = frozenset({
 # Commands a branch thread accepts (everything else in _MAIN_ONLY_COMMANDS is
 # refused there; see fork_thread_command). /clear is not main-only: the branch
 # handles it as "forget THIS branch's conversation", never the main session.
-_BRANCH_ALLOWED = frozenset({"esc", "help", "clear"})
+_BRANCH_ALLOWED = frozenset({"esc", "help", "clear", "diff"})
 
 
 def branch_usage(cmd: str) -> str:
@@ -900,6 +904,7 @@ FORK_THREAD_HELP = (
   "| `/fork close` | Close the fork after checking for unpublished work |\n"
   "| `/consult close` | End the consultation |\n"
   "| `/clear` | Forget THIS branch's conversation (same workspace, same branch; the main chat is untouched) |\n"
+  "| `/diff` | Show staged and unstaged changes to tracked files |\n"
   "| `/esc` | Stop the running turn |\n"
   "| `/help` | This help |\n\n"
   "Anything else is a normal prompt to this branch — except main-chat "
@@ -912,7 +917,7 @@ def fork_thread_command(text: str) -> tuple[str, str] | None:
   """Classify a slash command typed inside a branch thread.
 
   Returns ``("close", "")``, ``("merge", "")``, ``("esc", follow_up_text)``, ``("help", "")``,
-  ``("clear", "")``, ``("refuse", command_name)``, or None when this is not
+  ``("diff", args)``, ``("clear", "")``, ``("refuse", command_name)``, or None when this is not
   a recognised command (unknown slash text goes to the model as a prompt,
   as before).
   """
@@ -938,6 +943,8 @@ def fork_thread_command(text: str) -> tuple[str, str] | None:
       return ("merge", "")
   if name == "esc":
     return ("esc", rest)
+  if name == "diff":
+    return ("diff", rest)
   if name == "help":
     return ("help", "")
   if name == "clear":
