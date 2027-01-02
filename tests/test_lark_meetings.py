@@ -1529,13 +1529,13 @@ def test_control_chromium_eyes_sleep_during_a_reply_without_its_playback_lifetim
   assert _exercise_chromium_wake(tmp_path, control="forget-playing-response")["sleepingEyes"][2] is True
 
 
-def _exercise_status_camera(*, use_canvas, detail="验证挂断后还能收到答复", activity="testing", require_wake=False):
+def _exercise_status_camera(*, use_canvas, detail="验证挂断后还能收到答复", activity="testing", require_wake=False, doubao=False):
   node = shutil.which("node")
   if node is None:
     pytest.skip("Node.js is required to exercise the meeting media bridge")
   script = r"""
     import { pathToFileURL } from 'node:url';
-    const [path, canvasEnabled, detail, activity, requireWake] = process.argv.slice(2);
+    const [path, canvasEnabled, detail, activity, requireWake, provider] = process.argv.slice(2);
     const { installMeetingMedia } = await import(pathToFileURL(path));
     const fakeTrack = {label:'fake camera', stop() {}};
     const canvasTrack = {label:'status camera', clone() { return {...this}; }};
@@ -1551,14 +1551,30 @@ def _exercise_status_camera(*, use_canvas, detail="验证挂断后还能收到�
     const pupilHeights = [];
     let framesPerSecond;
     let rectangles = 0;
-    globalThis.window = {RTCPeerConnection: class {}};
+    let received, paint, painted = 0;
+    globalThis.window = {RTCPeerConnection: class {
+      iceGatheringState = 'complete';
+      addEventListener(name, fn) { if (name === 'datachannel') received = fn; }
+      addTrack() {}
+      createDataChannel() { return {}; }
+      async createOffer() { return {sdp:'mock'}; }
+      async setLocalDescription(value) { this.localDescription = value; }
+    }};
+    globalThis.AudioContext = class {
+      resume() { return Promise.resolve(); }
+      createMediaStreamDestination() { return {stream:{getAudioTracks:()=>[{}]}}; }
+      createGain() { return {connect() {}}; }
+    };
     Object.defineProperty(globalThis, 'navigator', {value: {mediaDevices: {
       async getUserMedia() { return captured; },
     }}});
-    globalThis.setInterval = () => {};
+    globalThis.setInterval = (fn, ms) => { if (ms < 50) paint = fn; };
     globalThis.document = {createElement: () => ({
       getContext: () => ({
-        fillRect() {},
+        save() {}, restore() {}, clip() {}, drawImage(image, x, y, width, height) {
+          painted++;
+          globalThis.avatarBottom = y + height;
+        }, fillRect() {},
         fillText(label, x, y) {
           captions.push(label);
           captionLayout.push({x, y, align:this.textAlign, font:this.font.split(' ').slice(0, 2)});
@@ -1575,19 +1591,52 @@ def _exercise_status_camera(*, use_canvas, detail="验证挂断后还能收到�
         return {getVideoTracks: () => [canvasTrack]};
       },
     })};
-    installMeetingMedia({requireWake: requireWake === 'true'});
+    installMeetingMedia({requireWake: requireWake === 'true', doubao: provider === 'true'});
     const stream = await navigator.mediaDevices.getUserMedia({video:true});
     window.nemoMeetingAudio.setActivity(activity, detail);
-    console.log(JSON.stringify({track:stream.getVideoTracks()[0].label, captions, captionLayout,
+    if (provider === 'true') {
+      await window.nemoMeetingAudio.offer();
+      const channel = {label:'doubao-avatar', readyState:'open'};
+      received({channel});
+      globalThis.createImageBitmap = async () => ({width:360,height:360,close() {}});
+      await channel.onmessage({data:new ArrayBuffer(20)});
+      paint();
+      channel.onclose();
+      paint();
+    }
+    console.log(JSON.stringify({painted,avatarBottom:globalThis.avatarBottom,track:stream.getVideoTracks()[0].label, captions, captionLayout,
       framesPerSecond, rectangles, pupilHeights}));
   """
   result = subprocess.run(
     [node, "--input-type=module", "-e", script, "camera-test",
      str(Path(meeting_voice.__file__).with_suffix(".mjs")), "yes" if use_canvas else "no", detail, activity,
-     str(require_wake).lower()],
+     str(require_wake).lower(), str(doubao).lower()],
     text=True, capture_output=True, timeout=10, check=True,
   )
   return json.loads(result.stdout)
+
+
+def test_doubao_avatar_replaces_eyes_until_channel_closes():
+  result = _exercise_status_camera(use_canvas=True, doubao=True, detail="")
+  assert result["painted"] == 1 and result["rectangles"] == 0
+  assert result["captions"].count("豆包") == 3
+
+
+def test_doubao_avatar_leaves_room_for_both_progress_lines():
+  detail = "验证挂断后还能收到答复" * 4
+  result = _exercise_status_camera(use_canvas=True, doubao=True, detail=detail)
+  assert result["captions"][-9:-5] == ["Nemo", "正在跑测试", detail[:20], detail[20:39] + "…"]
+  assert result["avatarBottom"] <= result["captionLayout"][-7]["y"] - 25
+
+
+def test_control_doubao_avatar_without_wrapping_uses_full_size():
+  result = _exercise_status_camera(use_canvas=True, doubao=True, detail="短进度")
+  assert result["avatarBottom"] == 287
+
+
+def test_control_without_doubao_camera_keeps_eyes():
+  result = _exercise_status_camera(use_canvas=True)
+  assert result["rectangles"] > 0 and result["painted"] == 0
 
 
 def test_meeting_camera_stream_shows_status_even_when_requested_without_audio():
@@ -1638,7 +1687,7 @@ def test_meeting_camera_keeps_progress_within_two_lines():
 def test_control_camera_without_canvas_capture_keeps_the_placeholder():
   result = _exercise_status_camera(use_canvas=False)
   assert result == {
-    "track": "fake camera", "captions": [], "captionLayout": [], "rectangles": 0, "pupilHeights": [],
+    "painted": 0, "track": "fake camera", "captions": [], "captionLayout": [], "rectangles": 0, "pupilHeights": [],
   }
 
 
@@ -1773,8 +1822,8 @@ def test_voice_tool_joins_only_on_model_call_and_returns_lark_failure(monkeypatc
   calls = []
 
   class Bridge:
-    def __init__(self, url, *, require_wake):
-      assert not require_wake
+    def __init__(self, url, *, require_wake, doubao):
+      assert not require_wake and not doubao
       calls.append(url)
 
     async def offer(self):
@@ -1874,8 +1923,8 @@ def test_voice_tool_cancels_pending_browser_join_when_turn_ends(monkeypatch):
     closed = asyncio.Event()
 
     class Bridge:
-      def __init__(self, url, *, require_wake):
-        assert require_wake
+      def __init__(self, url, *, require_wake, doubao):
+        assert require_wake and doubao
         assert url == LINK
 
       async def offer(self):
@@ -1887,7 +1936,7 @@ def test_voice_tool_cancels_pending_browser_join_when_turn_ends(monkeypatch):
 
     monkeypatch.setattr(meeting_voice, "LarkVoiceBridge", Bridge)
     async with asyncio.timeout(3):
-      async with meeting_voice.open_turn_join_tool(LINK, require_wake=True) as tool:
+      async with meeting_voice.open_turn_join_tool(LINK, require_wake=True, doubao=True) as tool:
         path = shlex.split(tool.instruction.split("```sh\n", 1)[1].split("\n```", 1)[0])[-1]
         pending = asyncio.create_task(meeting_voice._request_join(path))
         await started.wait()
@@ -2028,3 +2077,11 @@ def test_forwarded_internal_and_ambiguous_messages_cannot_join():
     action = router.request(_text(f"om_invalid_{index}"), text, addressed=True)
     assert "Ask for one" in _prepare(action)
   load.assert_not_called()
+
+
+def test_doubao_and_codex_share_join_instructions(tmp_path):
+  path = tmp_path / "join.sock"
+  doubao = meeting_voice._TurnJoinTool(LINK, path, doubao=True)
+  codex = meeting_voice._TurnJoinTool(LINK, path)
+  assert doubao.instruction == codex.instruction
+  assert "内置飞书工具" not in doubao.instruction

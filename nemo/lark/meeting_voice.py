@@ -29,9 +29,10 @@ _RECORDING_ACK_TIMEOUT = 3
 
 
 class LarkVoiceBridge:
-  def __init__(self, url: str, *, require_wake: bool = False):
+  def __init__(self, url: str, *, require_wake: bool = False, doubao: bool = False):
     self.snapshot_command = ""
     self._url = url
+    self._doubao = doubao
     self._require_wake = require_wake
     self._wake_detector: MeetingWakeDetector | None = None
     self._spoken_generation: int | None = None
@@ -78,6 +79,8 @@ class LarkVoiceBridge:
     args = [node, str(Path(__file__).with_name("meeting_voice.mjs")), self._url]
     if self._require_wake:
       args.append("--wake-word")
+    if self._doubao:
+      args.append("--doubao-camera")
     self._process = await asyncio.create_subprocess_exec(
       *args,
       env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
@@ -372,8 +375,9 @@ class LarkVoiceBridge:
 
 
 class _TurnJoinTool:
-  def __init__(self, url: str, path: Path, *, require_wake: bool = False):
+  def __init__(self, url: str, path: Path, *, require_wake: bool = False, doubao: bool = False):
     self._url = url
+    self._doubao = doubao
     self._snapshot_dir = path.parent
     self._require_wake = require_wake
     self._task: asyncio.Task[None] | None = None
@@ -384,8 +388,8 @@ class _TurnJoinTool:
     self.instruction = (
       "The voice-join tool below is bound to this Lark meeting. If the current "
       "user clearly asks you to join, or posts the verified native invitation "
-      "for you to join, use this tool for a conversation so the meeting uses the "
-      "current Codex thread and its permissions. Merely sharing a link or "
+      "for you to join, use this tool to connect the meeting to the "
+      "configured voice service. Merely sharing a link or "
       "asking about a meeting does not authorize a join. Honor requests to wait "
       "or skip. If the user asks for another method, explain that Nemo joins "
       "through this browser tool. When joining, run the command yourself and read "
@@ -403,7 +407,7 @@ class _TurnJoinTool:
     self._task = asyncio.create_task(self._serve(reader, writer))
 
   async def _open_bridge(self) -> None:
-    bridge = LarkVoiceBridge(self._url, require_wake=self._require_wake)
+    bridge = LarkVoiceBridge(self._url, require_wake=self._require_wake, doubao=self._doubao)
     try:
       await bridge.offer()
       bridge.snapshot_command = self._snapshot_command
@@ -449,8 +453,8 @@ class _TurnJoinTool:
             if self.bridge is None:
               await self._open_bridge()
           message = (
-            "Lark meeting audio is ready. Nemo will connect it to this Codex "
-            "conversation when the text turn ends."
+            "Lark meeting audio is ready. Nemo will connect it to the voice "
+            "service when the text turn ends."
           )
           if self._require_wake:
             message += ' Say "Hi Nemo", "Hey Nemo", "你好 Nemo", or "Nemo Nemo" before each voice request.'
@@ -475,11 +479,11 @@ class _TurnJoinTool:
 
 
 @asynccontextmanager
-async def open_turn_join_tool(url: str, *, require_wake: bool = False) -> AsyncIterator[_TurnJoinTool]:
+async def open_turn_join_tool(url: str, *, require_wake: bool = False, doubao: bool = False) -> AsyncIterator[_TurnJoinTool]:
   # Keep the private socket path below the platform's Unix-domain limit.
   with tempfile.TemporaryDirectory(prefix="nemo-meeting-", dir="/tmp") as directory:
     path = Path(directory) / "join.sock"
-    tool = _TurnJoinTool(url, path, require_wake=require_wake)
+    tool = _TurnJoinTool(url, path, require_wake=require_wake, doubao=doubao)
     server = await asyncio.start_unix_server(tool.accept, path)
     try:
       yield tool

@@ -30,6 +30,8 @@ Repository = "https://github.com/verneagent/nemo"
 
 [project.optional-dependencies]
 voice-wake = ["pocketsphinx>=5.1.1,<6"]
+doubao-desktop = ["aiortc>=1.18,<2", "numpy>=1.26", "sounddevice>=0.5"]
+doubao-voice = ["aiortc>=1.18,<2"]
 
 [project.scripts]
 nemo = "nemo.__main__:main"

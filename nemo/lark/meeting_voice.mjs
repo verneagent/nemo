@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url';
 const send = value => console.log(JSON.stringify(value));
 const larkMeeting = /^https:\/\/vc(?:-[a-z0-9]+)?\.(?:larksuite\.com|feishu\.cn)\//i;
 
-export function installMeetingMedia({ wakeModule = '', requireWake = false } = {}) {
+export function installMeetingMedia({ wakeModule = '', requireWake = false, doubao = false } = {}) {
   if (!navigator.mediaDevices?.getUserMedia || !window.RTCPeerConnection) return;
   const Peer = window.RTCPeerConnection;
   const hardwareMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
@@ -19,6 +19,32 @@ export function installMeetingMedia({ wakeModule = '', requireWake = false } = {
   let microphone;
   let microphoneGain;
   let camera;
+  let avatar;
+  let avatarAt = 0;
+  function attachAvatar({ channel }) {
+    if (channel.label !== 'doubao-avatar') return;
+    channel.binaryType = 'arraybuffer';
+    let decoding = false;
+    channel.onmessage = async ({ data }) => {
+      if (decoding || !(data instanceof ArrayBuffer) || data.byteLength > 49152) return;
+      decoding = true;
+      try {
+        const frame = await createImageBitmap(new Blob([data], { type: 'image/jpeg' }));
+        if (frame.width !== 360 || frame.height !== 360 || channel.readyState !== 'open') {
+          frame.close();
+          return;
+        }
+        avatar?.close();
+        avatar = frame;
+        avatarAt = performance.now();
+      } catch (error) {
+        console.warn('Invalid Doubao avatar frame:', error.message);
+      } finally {
+        decoding = false;
+      }
+    };
+    channel.onclose = () => { avatar?.close(); avatar = undefined; };
+  }
   let activity = 'connecting';
   let detail = '';
   let resumeListening;
@@ -164,7 +190,30 @@ export function installMeetingMedia({ wakeModule = '', requireWake = false } = {
       const pose = now < speakingUntil ? 'speaking' : waitingForWake ? 'sleeping' : activity;
       context.fillStyle = '#101a2b';
       context.fillRect(0, 0, canvas.width, canvas.height);
-      drawEyes(context, now, blink, accent, pose, voiceLevel);
+      const showDetail = detail && activity !== 'listening';
+      if (showDetail && detail !== lastDetail) {
+        lastDetail = detail;
+        context.font = `500 ${progressFont}`;
+        lines = progressLines(context, detail, captionWidth);
+      }
+      if (!doubao) {
+        drawEyes(context, now, blink, accent, pose, voiceLevel);
+      } else if (avatar && now - avatarAt < 1200) {
+        context.save();
+        context.beginPath();
+        // Leave room above the first baseline when progress wraps.
+        const radius = showDetail && lines.length > 1 ? 88 : 106;
+        const centerY = 75 + radius;
+        context.arc(captionCenter, centerY, radius, 0, 2 * Math.PI);
+        context.clip();
+        context.drawImage(avatar, captionCenter - radius, 75, radius * 2, radius * 2);
+        context.restore();
+      } else {
+        context.fillStyle = '#f8fafc';
+        context.textAlign = 'center';
+        context.font = '600 52px system-ui, sans-serif';
+        context.fillText('豆包', 320, 197);
+      }
       context.fillStyle = accent;
       context.font = '600 24px system-ui, sans-serif';
       context.textAlign = 'start';
@@ -179,13 +228,9 @@ export function installMeetingMedia({ wakeModule = '', requireWake = false } = {
         context.font = `700 ${progressFont}`;
         context.fillText(caption, captionCenter, 56, captionWidth);
       }
-      if (detail && activity !== 'listening') {
+      if (showDetail) {
         context.fillStyle = '#c6d2e1';
         context.font = `500 ${progressFont}`;
-        if (detail !== lastDetail) {
-          lastDetail = detail;
-          lines = progressLines(context, detail, captionWidth);
-        }
         const lineHeight = 33;
         const lastBaseline = canvas.height - 45;
         const firstBaseline = lastBaseline - (lines.length - 1) * lineHeight;
@@ -544,6 +589,7 @@ export function installMeetingMedia({ wakeModule = '', requireWake = false } = {
       attachTracks();
       const refresh = setInterval(attachTracks, 400);
       realtime = new Peer();
+      if (doubao) realtime.addEventListener('datachannel', attachAvatar);
       realtime.addEventListener('connectionstatechange', () => {
         if (realtime.connectionState === 'closed') clearInterval(refresh);
       });
@@ -699,7 +745,8 @@ async function leaveGuestPage(page) {
 async function run(input) {
   const url = process.argv[2];
   if (!larkMeeting.test(url ?? '')) throw new Error('Invalid Lark meeting URL.');
-  const requireWake = process.argv[3] === '--wake-word';
+  const requireWake = process.argv.includes('--wake-word');
+  const doubao = process.argv.includes('--doubao-camera');
   let chromium;
   try {
     ({ chromium } = createRequire(import.meta.url)('playwright'));
@@ -817,7 +864,7 @@ async function run(input) {
     await context.exposeBinding('nemoRecordingFrame', ({frame}, recordingAudio, captureId, final) => {
       if (!frame.parentFrame() && larkMeeting.test(frame.url())) send({ recordingAudio, captureId, final });
     });
-    await context.addInitScript(installMeetingMedia, { wakeModule: worklet, requireWake });
+    await context.addInitScript(installMeetingMedia, { wakeModule: worklet, requireWake, doubao });
     page = await context.newPage();
     await joinGuestPage(page, url);
     joined = true;

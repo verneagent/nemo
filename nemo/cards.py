@@ -3377,6 +3377,8 @@ def build_meeting_transcript_card(
     name, color = ("Nemo", "blue") if segment.role == "assistant" else ("会议方", "grey")
     if not segment.final:
       name += " · 转写中"
+    elif live and segment.role == "user" and re.fullmatch(r"[a-f0-9]{6}", segment.request_id):
+      name += f" · 交给项目 CLI 时发送「执行 {segment.request_id}」"
     elements.append({"tag": "markdown", "text_size": "notation",
                      "content": f"<font color='{color}'>**{name}**</font>"})
     elements.append({"tag": "div", "text": {

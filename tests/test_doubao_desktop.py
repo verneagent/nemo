@@ -1,11 +1,11 @@
 """Local WebRTC peers, no real meeting, microphone or account."""
 import asyncio
-from unittest.mock import AsyncMock
+from unittest.mock import ANY, AsyncMock
 
 import pytest
 
 
-def test_guest_and_desktop_stream_simultaneously():
+def test_guest_and_desktop_stream_simultaneously(tmp_path):
   rtc = pytest.importorskip("aiortc")
   np = pytest.importorskip("numpy")
   from nemo.doubao_desktop import exchange
@@ -28,6 +28,12 @@ def test_guest_and_desktop_stream_simultaneously():
     client = rtc.RTCPeerConnection(rtc.RTCConfiguration(iceServers=[]))
     client.addTrack(Tone(500))
     client.createDataChannel("oai-events")
+    frames = asyncio.Queue()
+
+    @client.on("datachannel")
+    def accept(channel):
+      assert channel.label == "doubao-avatar"
+      channel.on("message", frames.put_nowait)
     await client.setLocalDescription(await client.createOffer())
     guest = AsyncMock()
     guest.offer.return_value = client.localDescription.sdp
@@ -40,7 +46,12 @@ def test_guest_and_desktop_stream_simultaneously():
     guest.answer.side_effect = answer
     playback = Tone(1000)
     chunks = []
-    call = asyncio.create_task(exchange(guest, playback, chunks.append))
+    from nemo.turn import VoiceMediaStartedEvent, VoiceMediaEndedEvent
+    events = []
+    helper = tmp_path / "avatar"
+    helper.write_text("#!/bin/sh\nprintf '\\000\\000\\000\\003jpg'\n")
+    helper.chmod(0o700)
+    call = asyncio.create_task(exchange(guest, playback, chunks.append, events.append, (str(helper), "123")))
     try:
       while len(chunks) < 10:
         if call.done():
@@ -54,8 +65,10 @@ def test_guest_and_desktop_stream_simultaneously():
         frame = await remote.recv()
       channel = frame.to_ndarray().reshape(-1, 2)[:, 0]
       assert peak(channel, frame.sample_rate) == 1000
+      assert await asyncio.wait_for(frames.get(), 2) == b"jpg"
       leave.set()
       await call
+      assert events == [VoiceMediaStartedEvent(), VoiceMediaEndedEvent()]
       assert playback.readyState == "ended"
     finally:
       call.cancel()
@@ -121,3 +134,254 @@ def test_missing_process_cannot_start_guest():
   with pytest.raises(RuntimeError, match="No supported"):
     asyncio.run(run_desktop(guest, "/usr/bin/false"))
   guest.offer.assert_not_called()
+
+
+@pytest.fixture
+def desktop_agent(monkeypatch, tmp_path):
+  pytest.importorskip("aiortc")
+  pytest.importorskip("numpy")
+  pytest.importorskip("sounddevice")
+  from nemo.doubao_agent import DoubaoCodingAgent
+
+  monkeypatch.setattr("nemo.doubao_transcript.export_history", lambda cid: [])
+  agent = DoubaoCodingAgent()
+  helper = tmp_path / "capture"
+  helper.touch(mode=0o700)
+  monkeypatch.setattr(agent, "_desktop_helper", lambda: helper)
+  monkeypatch.setenv("NEMO_DOUBAO_VOICE", "desktop")
+  monkeypatch.delenv("NEMO_SEEDUPLEX_API_KEY", raising=False)
+  agent._session_id = "12345"
+  return agent
+
+
+def test_personal_desktop_routes_to_active_session(desktop_agent, monkeypatch):
+  from nemo import doubao_desktop
+  capture = AsyncMock()
+  monkeypatch.setattr(doubao_desktop, "run_desktop", capture)
+  guest, emit = AsyncMock(), [].append
+  assert desktop_agent.supports_voice()
+  asyncio.run(desktop_agent.run_voice(guest, emit))
+  capture.assert_awaited_once_with(guest, str(desktop_agent._desktop_helper()), session="12345", emit=ANY)
+  assert not desktop_agent._voice_active and desktop_agent._turn is None
+
+
+def test_control_paid_only_gate_rejects_personal_desktop(desktop_agent, monkeypatch):
+  import os
+  monkeypatch.setattr(desktop_agent, "supports_voice", lambda: (
+    os.getenv("NEMO_DOUBAO_VOICE") == "seeduplex" and bool(os.getenv("NEMO_SEEDUPLEX_API_KEY"))))
+  assert not desktop_agent.supports_voice()
+  with pytest.raises(RuntimeError, match="语音模式"):
+    asyncio.run(desktop_agent.run_voice(AsyncMock(), [].append))
+
+
+@pytest.mark.parametrize("header", [b"48000\n", b"cid=123456 48000\n", b""])
+def test_unverified_call_cannot_receive_meeting_audio(desktop_agent, monkeypatch, header):
+  from unittest.mock import Mock
+  process = Mock(returncode=None, communicate=AsyncMock())
+  process.stdout.readline = AsyncMock(return_value=header)
+  spawn = AsyncMock(return_value=process)
+  monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+  guest = AsyncMock()
+  with pytest.raises(RuntimeError, match="未确认"):
+    asyncio.run(desktop_agent.run_voice(guest, [].append))
+  assert spawn.await_args.args[-1] == "12345"
+  process.terminate.assert_called_once()
+  process.communicate.assert_awaited_once()
+  guest.offer.assert_not_called()
+  assert not desktop_agent._voice_active and desktop_agent._turn is None
+
+
+def test_acp_session_requires_reverse_mapping(tmp_path, monkeypatch):
+  pytest.importorskip("aiortc")
+  import json
+  from nemo.doubao_desktop import conversation_id
+  monkeypatch.setenv("HOME", str(tmp_path))
+  path = tmp_path / "Library/Application Support/doubao_cli/doubao-cli-pc-login/account/db_storage.json"
+  path.parent.mkdir(parents=True)
+  index = {"acp:session:abc": json.dumps(json.dumps({"id": "abc", "conversationId": "456"})),
+           "acp:conversation:456": json.dumps("abc")}
+  path.write_text(json.dumps({"values": index}))
+  assert conversation_id("abc") == "456"
+  index["acp:conversation:456"] = json.dumps("another")
+  path.write_text(json.dumps({"values": index}))
+  with pytest.raises(RuntimeError, match="唯一"):
+    conversation_id("abc")
+
+
+def test_installed_helper_enables_after_plain_restart(desktop_agent, monkeypatch):
+  monkeypatch.delenv("NEMO_DOUBAO_VOICE")
+  assert desktop_agent.supports_voice()
+  desktop_agent._desktop_helper().unlink()
+  assert not desktop_agent.supports_voice()
+
+
+def test_control_explicit_mode_only_loses_voice_after_restart(desktop_agent, monkeypatch):
+  import os
+  monkeypatch.delenv("NEMO_DOUBAO_VOICE")
+  installed = desktop_agent.supports_voice
+  monkeypatch.setattr(desktop_agent, "supports_voice",
+                      lambda: os.getenv("NEMO_DOUBAO_VOICE") == "desktop" and installed())
+  assert not desktop_agent.supports_voice()
+
+
+def test_dial_failure_reports_permission_and_reaps_helper(desktop_agent, monkeypatch):
+  from unittest.mock import Mock
+  process = Mock(returncode=None, communicate=AsyncMock())
+  process.stdout.readline = AsyncMock(return_value=b"error=accessibility\n")
+  monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+  guest = AsyncMock()
+  with pytest.raises(RuntimeError, match="辅助功能"):
+    asyncio.run(desktop_agent.run_voice(guest, [].append))
+  guest.answer.assert_not_called()
+  process.terminate.assert_called_once()
+  process.communicate.assert_awaited_once()
+
+
+@pytest.fixture
+def native_call_helper(tmp_path):
+  import subprocess
+  import sys
+  from pathlib import Path
+  if sys.platform != "darwin":
+    pytest.skip("macOS call helper")
+  binary = tmp_path / "test-call"
+  subprocess.run(["clang", "-fobjc-arc", "-Wall", "-Werror", "-framework", "Foundation",
+                  str(Path(__file__).with_name("doubao_call.m")), "-o", str(binary)], check=True)
+  return binary
+
+
+def test_native_call_cleanup(native_call_helper):
+  import subprocess
+  subprocess.run([native_call_helper], check=True)
+
+
+def test_control_acknowledged_press_without_audio_times_out(native_call_helper):
+  import subprocess
+  subprocess.run([native_call_helper, "--press-only"], check=True)
+
+
+@pytest.fixture(scope="module")
+def desktop_controls(tmp_path_factory):
+  import subprocess
+  import sys
+  from pathlib import Path
+  if sys.platform != "darwin":
+    pytest.skip("macOS accessibility controls")
+  binary = tmp_path_factory.mktemp("controls") / "controls"
+  subprocess.run(["clang", "-fobjc-arc", "-Wall", "-Werror", "-framework", "Foundation",
+                  "-framework", "ApplicationServices", str(Path(__file__).with_name("doubao_controls.m")),
+                  "-o", str(binary)], check=True)
+  return binary
+
+
+def test_sidebar_retry_switches_after_ignored_press(desktop_controls):
+  import subprocess
+  subprocess.run([desktop_controls, "--retry"], check=True)
+
+
+def test_control_sidebar_repeated_press_stays_on_old_conversation(desktop_controls):
+  import subprocess
+  assert subprocess.run([desktop_controls, "--press-only"]).returncode == 3
+
+
+def test_sidebar_value_selects_only_exact_conversation(desktop_controls):
+  import subprocess
+  subprocess.run([desktop_controls], check=True)
+
+
+def test_control_url_only_misses_sidebar_value(desktop_controls):
+  import subprocess
+  subprocess.run([desktop_controls, "--hide-ax-value"], check=True)
+
+
+def test_control_unresponsive_close_cannot_report_verified(native_call_helper):
+  import subprocess
+  result = subprocess.run([native_call_helper, "--stuck"], capture_output=True, check=True)
+  assert b"verified" not in result.stdout
+
+
+def test_desktop_live_and_final_transcript(monkeypatch):
+  pytest.importorskip("aiortc")
+  from nemo import doubao_desktop, doubao_transcript
+  from nemo.turn import VoiceMediaStartedEvent, VoiceMediaEndedEvent, VoiceTranscriptEvent
+  old = [("old", "private")]
+  live = old + [("hello", "hi")]
+  final = old + [("hello", "hi there"), ("again", "ok")]
+  snapshots = iter([old.copy(), live, final])
+  monkeypatch.setattr(doubao_transcript, "export_history", lambda cid: next(snapshots))
+  events = []
+
+  async def audio(guest, helper, cid, emit):
+    emit(VoiceMediaStartedEvent())
+    async with asyncio.timeout(5):
+      while len(events) < 3:
+        await asyncio.sleep(.02)
+    emit(VoiceMediaEndedEvent())
+
+  monkeypatch.setattr(doubao_desktop, "_run_audio", audio)
+  asyncio.run(doubao_desktop.run_desktop(AsyncMock(), "helper", session="123", emit=events.append))
+  assert events == [
+    VoiceMediaStartedEvent(),
+    VoiceTranscriptEvent("user", "hello", False, "doubao-1"),
+    VoiceTranscriptEvent("assistant", "hi", False, "doubao-1"),
+    VoiceTranscriptEvent("user", "hello", True, "doubao-1"),
+    VoiceTranscriptEvent("assistant", "hi there", True, "doubao-1"),
+    VoiceTranscriptEvent("user", "again", True, "doubao-2"),
+    VoiceTranscriptEvent("assistant", "ok", True, "doubao-2"),
+    VoiceMediaEndedEvent(),
+  ]
+
+
+def test_control_audio_only_without_desktop_sync(monkeypatch):
+  pytest.importorskip("aiortc")
+  from nemo import doubao_desktop, doubao_transcript
+  from nemo.turn import VoiceMediaStartedEvent, VoiceMediaEndedEvent
+  snapshots = iter([[], [("hello", "hi")]])
+  monkeypatch.setattr(doubao_transcript, "export_history", lambda cid: next(snapshots))
+  monkeypatch.setattr(doubao_transcript.DesktopTranscript, "update", lambda *a, **kw: None)
+  events = []
+
+  async def audio(guest, helper, cid, emit):
+    emit(VoiceMediaStartedEvent())
+    emit(VoiceMediaEndedEvent())
+
+  monkeypatch.setattr(doubao_desktop, "_run_audio", audio)
+  asyncio.run(doubao_desktop.run_desktop(AsyncMock(), "helper", session="123", emit=events.append))
+  assert events == [VoiceMediaStartedEvent(), VoiceMediaEndedEvent()]
+
+
+def test_no_replay_on_missing_or_changed_history():
+  from nemo.doubao_transcript import DesktopTranscript
+  events = []
+  sync = DesktopTranscript("123", events.append)
+  sync.update([("private", "history")], final=False)
+  sync.history = [("old", "history")]
+  sync.update([("private", "history")], final=True)
+  assert not events and sync.history is None
+
+
+def _replay_doubao_corrections():
+  from nemo.doubao_transcript import DesktopTranscript
+  events = []
+  sync = DesktopTranscript("123", events.append)
+  old = [("private", "before call")]
+  sync.history = old.copy()
+  sync.update(old + [("你好呀。", "")], final=False)
+  sync.update([("different", "private")], final=False)
+  sync.update(old + [("你好呀！", "你好"), ("帮我看看", "")], final=False)
+  sync.update(old + [("你好呀！", "你好"), ("帮我看看文档", "可以")], final=True)
+  return [(e.role, e.text) for e in events if e.final]
+
+
+def test_doubao_corrected_query_keeps_following_turns():
+  assert _replay_doubao_corrections() == [
+    ("user", "你好呀！"), ("assistant", "你好"), ("user", "帮我看看文档"), ("assistant", "可以"),
+  ]
+
+
+def test_control_doubao_strict_query_match_loses_following_turns(monkeypatch):
+  from nemo.doubao_transcript import DesktopTranscript
+  matches = DesktopTranscript._matches_history
+  monkeypatch.setattr(DesktopTranscript, "_matches_history", lambda self, rows:
+                      matches(self, rows) and (not self.query or rows[len(self.history)][0] == self.query))
+  assert not _replay_doubao_corrections()

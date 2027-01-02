@@ -111,6 +111,7 @@ class VoiceTranscriptEvent:
   text: str
   final: bool = True
   item_id: str = ""
+  request_id: str = ""
 
 
 @dataclass(frozen=True)
