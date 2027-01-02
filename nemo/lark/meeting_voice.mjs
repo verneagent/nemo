@@ -9,7 +9,29 @@ import { pathToFileURL } from 'node:url';
 const send = value => console.log(JSON.stringify(value));
 const larkMeeting = /^https:\/\/vc(?:-[a-z0-9]+)?\.(?:larksuite\.com|feishu\.cn)\//i;
 
-export function installMeetingMedia({ wakeModule = '', requireWake = false, doubao = false } = {}) {
+// The guest camera starts before the desktop call has a verified window.
+export async function doubaoPortrait() {
+  const path = '/Applications/Doubao.app/Contents/Resources/app.icns';
+  if (!existsSync(path)) return '';
+  try {
+    const icon = await readFile(path);
+    // ic08 is the 256px PNG representation in the installed macOS app.
+    for (let offset = 8; offset + 8 <= icon.length;) {
+      const size = icon.readUInt32BE(offset + 4);
+      if (size < 8 || offset + size > icon.length) break;
+      if (icon.toString('ascii', offset, offset + 4) === 'ic08' &&
+          size >= 16 && icon.readUInt32BE(offset + 8) === 0x89504e47) {
+        return 'data:image/png;base64,' + icon.toString('base64', offset + 8, offset + size);
+      }
+      offset += size;
+    }
+  } catch (error) {
+    console.warn('Could not load Doubao portrait:', error.message);
+  }
+  return '';
+}
+
+export function installMeetingMedia({ wakeModule = '', requireWake = false, doubao = false, portrait = '' } = {}) {
   if (!navigator.mediaDevices?.getUserMedia || !window.RTCPeerConnection) return;
   const Peer = window.RTCPeerConnection;
   const hardwareMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
@@ -19,6 +41,12 @@ export function installMeetingMedia({ wakeModule = '', requireWake = false, doub
   let microphone;
   let microphoneGain;
   let camera;
+  let placeholder;
+  if (doubao && portrait) {
+    const image = new Image();
+    image.onload = () => { placeholder = image; camera?.draw(); };
+    image.src = portrait;
+  }
   let avatar;
   let avatarAt = 0;
   function attachAvatar({ channel }) {
@@ -196,9 +224,10 @@ export function installMeetingMedia({ wakeModule = '', requireWake = false, doub
         context.font = `500 ${progressFont}`;
         lines = progressLines(context, detail, captionWidth);
       }
+      const picture = avatar && now - avatarAt < 1200 ? avatar : placeholder ?? avatar;
       if (!doubao) {
         drawEyes(context, now, blink, accent, pose, voiceLevel);
-      } else if (avatar && now - avatarAt < 1200) {
+      } else if (picture) {
         context.save();
         context.beginPath();
         // Leave room above the first baseline when progress wraps.
@@ -206,7 +235,12 @@ export function installMeetingMedia({ wakeModule = '', requireWake = false, doub
         const centerY = 75 + radius;
         context.arc(captionCenter, centerY, radius, 0, 2 * Math.PI);
         context.clip();
-        context.drawImage(avatar, captionCenter - radius, 75, radius * 2, radius * 2);
+        if (picture === placeholder) {
+          // Crop the transparent border and rounded white app tile.
+          context.drawImage(picture, 44, 44, 168, 168, captionCenter - radius, 75, radius * 2, radius * 2);
+        } else {
+          context.drawImage(picture, captionCenter - radius, 75, radius * 2, radius * 2);
+        }
         context.restore();
       } else {
         context.fillStyle = '#f8fafc';
@@ -221,7 +255,8 @@ export function installMeetingMedia({ wakeModule = '', requireWake = false, doub
       context.textAlign = 'center';
       let caption = pose === 'speaking' && activity === 'reasoning' ? '' : captions[activity];
       if (activity === 'listening' && wakeRequired && pose !== 'speaking') {
-        caption = wakeGeneration === undefined ? '等待唤醒' : '正在听';
+        const waiting = doubao ? '说“豆包 豆包”或“你好 豆包”' : '等待唤醒';
+        caption = wakeGeneration === undefined ? waiting : '正在听';
       }
       if (caption) {
         context.fillStyle = '#f8fafc';
@@ -864,7 +899,8 @@ async function run(input) {
     await context.exposeBinding('nemoRecordingFrame', ({frame}, recordingAudio, captureId, final) => {
       if (!frame.parentFrame() && larkMeeting.test(frame.url())) send({ recordingAudio, captureId, final });
     });
-    await context.addInitScript(installMeetingMedia, { wakeModule: worklet, requireWake, doubao });
+    const portrait = doubao ? await doubaoPortrait() : '';
+    await context.addInitScript(installMeetingMedia, { wakeModule: worklet, requireWake, doubao, portrait });
     page = await context.newPage();
     await joinGuestPage(page, url);
     joined = true;

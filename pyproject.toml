@@ -49,6 +49,7 @@ nemo = [
   "assets/*.png",
   "lark/meeting_voice.mjs",
   "lark/meeting_wake.kws",
+  "lark/doubao_wake.kws",
   "lark/meeting_wake.mjs",
   "opencode_sidecar/package.json",
   "opencode_sidecar/events.mjs",

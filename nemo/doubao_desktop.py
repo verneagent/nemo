@@ -54,34 +54,41 @@ async def _pump(remote: MediaStreamTrack, write: Callable[[bytes], None]) -> Non
 
 async def _avatar_stream(channel: RTCDataChannel, helper: str, cid: str) -> None:
   """Keep video optional. A stalled or unavailable window cannot stop audio."""
-  process = None
-  try:
-    while channel.readyState == "connecting":
-      await asyncio.sleep(0.05)
+  while channel.readyState == "connecting":
+    await asyncio.sleep(0.05)
+  delay = 0.5
+  while channel.readyState == "open":
+    process = None
+    try:
+      process = await asyncio.create_subprocess_exec(
+        helper, "--avatar", cid, stdout=asyncio.subprocess.PIPE,
+      )
+      pipe = process.stdout
+      assert pipe is not None
+      while channel.readyState == "open":
+        async with asyncio.timeout(5):
+          length = int.from_bytes(await pipe.readexactly(4), "big")
+          if not 0 < length <= 49152:
+            raise ValueError("invalid avatar frame size")
+          frame = await pipe.readexactly(length)
+        if channel.bufferedAmount == 0 and channel.readyState == "open":
+          channel.send(frame)
+          delay = 0.5
+    except (OSError, EOFError, ValueError) as exc:
+      logging.getLogger(__name__).warning(
+        "Doubao avatar interrupted (%s), retrying in %.1fs", type(exc).__name__, delay)
+    finally:
+      if process is not None and process.returncode is None:
+        try:
+          process.kill()
+        except ProcessLookupError:
+          logging.getLogger(__name__).debug("Avatar helper already stopped")
+        await process.communicate()
     if channel.readyState != "open":
       return
-    process = await asyncio.create_subprocess_exec(
-      helper, "--avatar", cid, stdout=asyncio.subprocess.PIPE,
-    )
-    pipe = process.stdout
-    assert pipe is not None
-    while channel.readyState == "open":
-      async with asyncio.timeout(5):
-        length = int.from_bytes(await pipe.readexactly(4), "big")
-        if not 0 < length <= 49152:
-          raise ValueError("invalid avatar frame size")
-        frame = await pipe.readexactly(length)
-      if channel.bufferedAmount == 0 and channel.readyState == "open":
-        channel.send(frame)
-  except Exception as exc:
-    logging.getLogger(__name__).warning("Doubao avatar unavailable (%s), keeping audio", type(exc).__name__)
-  finally:
-    if process is not None and process.returncode is None:
-      try:
-        process.kill()
-      except ProcessLookupError:
-        logging.getLogger(__name__).debug("Avatar helper already stopped")
-      await process.communicate()
+    # Relaunch only the window reader. Each launch verifies the call ID again.
+    await asyncio.sleep(delay)
+    delay = min(delay * 2, 8.0)
 
 
 async def exchange(guest: VoiceBridge, playback: MediaStreamTrack, write: Callable[[bytes], None],

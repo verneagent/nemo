@@ -505,7 +505,7 @@ def test_local_wake_detector_loads_full_phrases():
 
 
 @pytest.fixture(scope="module")
-def meeting_wake_audio(tmp_path_factory):
+def wake_audio_renderer(tmp_path_factory):
   pytest.importorskip("pocketsphinx")
   say, ffmpeg = shutil.which("say"), shutil.which("ffmpeg")
   if not say or not ffmpeg:
@@ -523,13 +523,19 @@ def meeting_wake_audio(tmp_path_factory):
       input=opus, timeout=10,
     )
 
-  def render(text):
+  def render(text, voice="Daniel"):
     source = path / f"{text}.aiff"
-    result = subprocess.run([say, "-v", "Daniel", "-o", str(source), text], capture_output=True, timeout=10)
+    result = subprocess.run([say, "-v", voice, "-o", str(source), text], capture_output=True, timeout=10)
     if result.returncode != 0:
-      pytest.skip("The Daniel speech synthesis voice is unavailable")
+      pytest.skip(f"The {voice} speech synthesis voice is unavailable")
     return encode(source)
 
+  return render, encode, path, ffmpeg
+
+
+@pytest.fixture(scope="module")
+def meeting_wake_audio(wake_audio_renderer):
+  render, encode, path, ffmpeg = wake_audio_renderer
   samples = {phrase: render(phrase) for phrase in ("Nemo, Nemo", "Nemo", "We need more, need more time")}
   samples["Quiet Nemo, Nemo"] = encode(path / "Nemo, Nemo.aiff", gain=0.08)
   samples["Amplified Nemo, Nemo"] = subprocess.check_output(
@@ -545,6 +551,26 @@ def _matches_wake_audio(detector, pcm, generation=0):
   size = detector.packet_bytes
   return any(detector.process(pcm[i:i + size], awake=False, generation=generation) == "wake"
              for i in range(0, len(pcm) - size + 1, size))
+
+
+def test_doubao_bridge_wakes_only_on_full_doubao_phrases(wake_audio_renderer, meeting_wake_audio):
+  render, *_ = wake_audio_renderer
+  bridge = meeting_voice.LarkVoiceBridge(LINK, doubao=True)
+  asyncio.run(bridge._load_detector())
+  detector = bridge._wake_detector
+  assert detector is not None
+  for phrase in ("豆包豆包", "豆包，豆包", "你好豆包", "你好，豆包"):
+    assert _matches_wake_audio(detector, render(phrase, "Tingting")), phrase
+  for phrase in ("你好", "豆包", "我想吃豆包"):
+    assert not _matches_wake_audio(detector, render(phrase, "Tingting")), phrase
+  assert not _matches_wake_audio(detector, meeting_wake_audio["Nemo, Nemo"])
+
+
+def test_control_without_doubao_selection_bridge_uses_nemo(monkeypatch, meeting_wake_audio):
+  bridge = meeting_voice.LarkVoiceBridge(LINK, doubao=True)
+  monkeypatch.setattr(bridge, "_doubao", False)
+  asyncio.run(bridge._load_detector())
+  assert _matches_wake_audio(bridge._wake_detector, meeting_wake_audio["Nemo, Nemo"])
 
 
 def test_wake_detector_accepts_a_pause_between_names(meeting_wake_audio):
@@ -1529,13 +1555,17 @@ def test_control_chromium_eyes_sleep_during_a_reply_without_its_playback_lifetim
   assert _exercise_chromium_wake(tmp_path, control="forget-playing-response")["sleepingEyes"][2] is True
 
 
-def _exercise_status_camera(*, use_canvas, detail="验证挂断后还能收到答复", activity="testing", require_wake=False, doubao=False):
+def _exercise_status_camera(*, use_canvas, detail="验证挂断后还能收到答复", activity="testing", require_wake=False, doubao=False, portrait=""):
   node = shutil.which("node")
   if node is None:
     pytest.skip("Node.js is required to exercise the meeting media bridge")
   script = r"""
     import { pathToFileURL } from 'node:url';
-    const [path, canvasEnabled, detail, activity, requireWake, provider] = process.argv.slice(2);
+    const [path, canvasEnabled, detail, activity, requireWake, provider, portrait] = process.argv.slice(2);
+    const pictures = [];
+    globalThis.Image = class { set src(value) { this.onload(); } };
+    let now = 0;
+    globalThis.performance = { now: () => now };
     const { installMeetingMedia } = await import(pathToFileURL(path));
     const fakeTrack = {label:'fake camera', stop() {}};
     const canvasTrack = {label:'status camera', clone() { return {...this}; }};
@@ -1571,7 +1601,9 @@ def _exercise_status_camera(*, use_canvas, detail="验证挂断后还能收到�
     globalThis.setInterval = (fn, ms) => { if (ms < 50) paint = fn; };
     globalThis.document = {createElement: () => ({
       getContext: () => ({
-        save() {}, restore() {}, clip() {}, drawImage(image, x, y, width, height) {
+        save() {}, restore() {}, clip() {}, drawImage(image, ...args) {
+          const [x, y, width, height] = args.slice(-4);
+          pictures.push(image instanceof Image ? 'icon' : 'live');
           painted++;
           globalThis.avatarBottom = y + height;
         }, fillRect() {},
@@ -1591,7 +1623,7 @@ def _exercise_status_camera(*, use_canvas, detail="验证挂断后还能收到�
         return {getVideoTracks: () => [canvasTrack]};
       },
     })};
-    installMeetingMedia({requireWake: requireWake === 'true', doubao: provider === 'true'});
+    installMeetingMedia({requireWake: requireWake === 'true', doubao: provider === 'true', portrait});
     const stream = await navigator.mediaDevices.getUserMedia({video:true});
     window.nemoMeetingAudio.setActivity(activity, detail);
     if (provider === 'true') {
@@ -1601,22 +1633,35 @@ def _exercise_status_camera(*, use_canvas, detail="验证挂断后还能收到�
       globalThis.createImageBitmap = async () => ({width:360,height:360,close() {}});
       await channel.onmessage({data:new ArrayBuffer(20)});
       paint();
+      if (portrait) {
+        now += 300000;
+        paint();
+        await channel.onmessage({data:new ArrayBuffer(20)});
+        paint();
+      }
       channel.onclose();
       paint();
     }
-    console.log(JSON.stringify({painted,avatarBottom:globalThis.avatarBottom,track:stream.getVideoTracks()[0].label, captions, captionLayout,
+    console.log(JSON.stringify({painted,pictures,avatarBottom:globalThis.avatarBottom,track:stream.getVideoTracks()[0].label, captions, captionLayout,
       framesPerSecond, rectangles, pupilHeights}));
   """
   result = subprocess.run(
     [node, "--input-type=module", "-e", script, "camera-test",
      str(Path(meeting_voice.__file__).with_suffix(".mjs")), "yes" if use_canvas else "no", detail, activity,
-     str(require_wake).lower(), str(doubao).lower()],
+     str(require_wake).lower(), str(doubao).lower(), portrait],
     text=True, capture_output=True, timeout=10, check=True,
   )
   return json.loads(result.stdout)
 
 
-def test_doubao_avatar_replaces_eyes_until_channel_closes():
+def test_doubao_portrait_during_connection_gap_and_recovery():
+  result = _exercise_status_camera(use_canvas=True, doubao=True, portrait="app-icon")
+  assert result["pictures"][0] == "icon"
+  assert result["pictures"][-4:] == ["live", "icon", "live", "icon"]
+  assert "豆包" not in result["captions"]
+
+
+def test_control_doubao_without_portrait_shows_text_until_live_frame():
   result = _exercise_status_camera(use_canvas=True, doubao=True, detail="")
   assert result["painted"] == 1 and result["rectangles"] == 0
   assert result["captions"].count("豆包") == 3
@@ -1666,6 +1711,11 @@ def test_meeting_camera_shows_only_concrete_progress_while_listening_or_thinking
   assert result["captions"] == ["Nemo", "正在连接", "Nemo", *labels]
 
 
+def test_doubao_camera_displays_both_wake_phrases():
+  result = _exercise_status_camera(use_canvas=True, activity="listening", require_wake=True, doubao=True)
+  assert '说“豆包 豆包”或“你好 豆包”' in result["captions"]
+
+
 def test_meeting_camera_indicates_when_wake_mode_is_waiting():
   result = _exercise_status_camera(use_canvas=True, activity="listening", require_wake=True)
   assert result["captions"] == ["Nemo", "正在连接", "Nemo", "等待唤醒"]
@@ -1687,7 +1737,8 @@ def test_meeting_camera_keeps_progress_within_two_lines():
 def test_control_camera_without_canvas_capture_keeps_the_placeholder():
   result = _exercise_status_camera(use_canvas=False)
   assert result == {
-    "painted": 0, "track": "fake camera", "captions": [], "captionLayout": [], "rectangles": 0, "pupilHeights": [],
+    "painted": 0, "pictures": [], "track": "fake camera", "captions": [],
+    "captionLayout": [], "rectangles": 0, "pupilHeights": [],
   }
 
 
