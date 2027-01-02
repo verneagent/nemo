@@ -975,7 +975,7 @@ class _ForkRenderer:
         # UX) rather than a "done" card for a turn the user cut short.
         card = self.stopped_card()
       else:
-        segments = turn_cards.done_body_segments(self.steer_answers, final)
+        segments = turn_cards.done_body_segments(self.steer_answers, final, prior_answers=ev.prior_answers)
         parts = segments or [final]
         workspace = self._sess.workspace
         ref = self._card_ref

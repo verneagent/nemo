@@ -4866,7 +4866,7 @@ async def main_loop(
           # A steer made this turn answer two questions. Keep the interrupted
           # answer in the body instead of letting the Done card show only the
           # last one (the other would be buried in the Thinking panel).
-          body_segments = _done_body_segments(_steer_answers, final_text)
+          body_segments = _done_body_segments(_steer_answers, final_text, prior_answers=event.prior_answers)
           original_parts = body_segments or [final_text]
           delivery = _await_channel(channel.deliver_reply_artifacts(
             chat_id, original_parts,

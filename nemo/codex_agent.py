@@ -25,7 +25,7 @@ from .coding_agent import (
 )
 from .codex_app_server import (
   AppServer, AppServerDisconnected, AppServerError, MIN_CODEX_VERSION,
-  MIN_CODEX_VERSION_TEXT, codex_version, json_object,
+  MIN_CODEX_VERSION_TEXT, codex_cli_executable, codex_version, json_object,
 )
 from .db import Database
 from .turn import (
@@ -36,6 +36,7 @@ from .types import JsonObject, JsonValue
 
 log = logging.getLogger(__name__)
 
+_CODEX_IDLE_SECONDS = 600
 _CODEX_EFFORT_LEVELS = frozenset({
   "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent",
 })
@@ -440,6 +441,15 @@ class _VoiceSession:
             self.bind_text_turn(turn_id, client_id)
 
 
+def _cli_identity() -> tuple[int, int, int, int] | None:
+  try:
+    info = os.stat(codex_cli_executable())
+  except OSError as exc:
+    log.debug("Cannot identify Codex executable: %s", exc)
+    return None
+  return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
 @dataclass
 class _AppTurn:
   connection: AppServer | None = None
@@ -449,6 +459,10 @@ class _AppTurn:
   starting: bool = False
   ready: asyncio.Event = field(default_factory=asyncio.Event)
   terminal: asyncio.Event = field(default_factory=asyncio.Event)
+  # The reader may see a continuation before the card renders its predecessor.
+  live_turn_id: str = ""
+  goal_active: bool | None = None
+  prior_answers: list[str] = field(default_factory=list)
   interrupted: asyncio.Event = field(default_factory=asyncio.Event)
   receipts: dict[str, SteerReceipt] = field(default_factory=dict)
 
@@ -460,16 +474,21 @@ class _AppTurn:
       return
     if not self.starting:
       return
-    if method == "turn/started" and not self.turn_id:
+    if method == "turn/started":
       turn_id = json_object(params.get("turn")).get("id")
       if isinstance(turn_id, str) and turn_id:
-        self.turn_id = turn_id
-        self.ready.set()
-    if not self.turn_id:
+        if not self.turn_id:
+          self.turn_id = turn_id
+          self.ready.set()
+        if not self.live_turn_id or self.terminal.is_set():
+          self.live_turn_id = turn_id
+          self.terminal.clear()
+    if not self.live_turn_id:
       return
-    if method == "turn/completed" and json_object(params.get("turn")).get("id") == self.turn_id:
+    if method == "turn/completed" and json_object(params.get("turn")).get("id") == self.live_turn_id:
       self.terminal.set()
-    elif method == "item/completed" and params.get("turnId") == self.turn_id:
+      self.settle_receipts()
+    elif method == "item/completed" and params.get("turnId") == self.live_turn_id:
       item = json_object(params.get("item"))
       client_id = item.get("clientId")
       if item.get("type") == "userMessage" and isinstance(client_id, str):
@@ -509,6 +528,11 @@ class CodexCodingAgent(CodingAgent):
     self._instructions_thread_id = ""
     self._effort = ""
     self._active: _AppTurn | None = None
+    self._idle: AppServer | None = None
+    self._idle_task: asyncio.Task[None] | None = None
+    self._idle_env: dict[str, str] = {}
+    self._idle_cli: tuple[int, int, int, int] | None = None
+    self._retiring: asyncio.Task[None] | None = None
     # Codex reports usage as a SESSION-CUMULATIVE total each turn, so we keep
     # the previous cumulative here and emit the per-turn delta (seeded from the
     # rollout on resume — see _read_codex_cumulative).
@@ -582,6 +606,7 @@ class CodexCodingAgent(CodingAgent):
 
   async def start(self, project_dir: str, model: str, resume: str = "") -> None:
     self._ensure_runtime()
+    await self._close_idle()
     self._project_dir = project_dir
     self._model = model
     self._session_id = resume
@@ -623,10 +648,58 @@ class CodexCodingAgent(CodingAgent):
             continue
           usage = {}
           break
-      await self._emit_event(on_event, DoneEvent(cost=0.0, usage=usage, session_id=self._session_id))
+      await self._emit_event(on_event, DoneEvent(
+        cost=0.0, usage=usage, session_id=self._session_id, prior_answers=tuple(active.prior_answers),
+      ))
       return 0.0, usage
     finally:
       self._active = None
+
+  def _take_idle(self) -> AppServer | None:
+    # Transfer ownership synchronously before either reader can consume a frame.
+    connection, self._idle = self._idle, None
+    self._idle_env = {}
+    if self._idle_task is not None:
+      self._idle_task.cancel()
+      self._idle_task = None
+    return connection
+
+  async def _retire(self, connection: AppServer) -> None:
+    self._retiring = asyncio.create_task(connection.close())
+    await self._wait_retired()
+
+  async def _wait_retired(self) -> None:
+    task = self._retiring
+    if task is not None:
+      await asyncio.shield(task)
+      if self._retiring is task:
+        self._retiring = None
+
+  async def _close_idle(self) -> None:
+    await self._wait_retired()
+    connection = self._take_idle()
+    if connection is not None:
+      await self._retire(connection)
+
+  async def _expire_idle(self, connection: AppServer) -> None:
+    try:
+      async with asyncio.timeout(_CODEX_IDLE_SECONDS):
+        # Unsolicited frames must never become input to the next request.
+        await connection.notification()
+    except (TimeoutError, AppServerDisconnected) as exc:
+      log.debug("Releasing idle Codex server: %s", exc)
+    finally:
+      if self._idle is connection and self._idle_task is asyncio.current_task():
+        self._idle = None
+        self._idle_task = None
+        self._idle_env = {}
+        await self._retire(connection)
+
+  def _park_server(self, connection: AppServer, env: dict[str, str]) -> None:
+    connection.set_observer(None)
+    self._idle = connection
+    self._idle_env = env
+    self._idle_task = asyncio.create_task(self._expire_idle(connection))
 
   async def _run_app_server(
     self, active: _AppTurn, prompt: str, on_event: Callable[[TurnEvent], None],
@@ -636,13 +709,31 @@ class CodexCodingAgent(CodingAgent):
     try:
       if active.interrupted.is_set():
         return {}
-      connection = await self._connect_app_server(active)
-      if active.interrupted.is_set():
-        return {}
-      await self._open_thread(connection)
+      env = self._build_env()
+      cli = _cli_identity()
+      previous_session = self._session_id
+      await self._wait_retired()
+      if self._idle_env != env or cli is None or cli != self._idle_cli:
+        await self._close_idle()
+      connection = self._take_idle()
+      if connection is not None and (not connection.connected or connection.has_notifications):
+        await self._retire(connection)
+        connection = None
+      if connection is None:
+        connection = await self._connect_app_server(active)
+        if active.interrupted.is_set():
+          return {}
+        await self._open_thread(connection)
+      else:
+        active.connection = connection
+        connection.set_observer(active.observe)
       active.thread_id = self._session_id
       if active.interrupted.is_set():
         return {}
+      if previous_session and previous_session == active.thread_id:
+        active.goal_active = await self._read_goal(connection, previous_session)
+        if active.interrupted.is_set():
+          return {}
       params = self._turn_params(prompt)
       active.starting = True
       try:
@@ -659,8 +750,15 @@ class CodexCodingAgent(CodingAgent):
         )
         raise
       active.turn_id = turn_id
+      active.live_turn_id = active.live_turn_id or turn_id
       active.ready.set()
-      return await self._turn_events(active, connection, on_event)
+      usage = await self._turn_events(active, connection, on_event)
+      if (connection.connected and not active.interrupted.is_set()
+          and not connection.has_notifications and active.terminal.is_set()):
+        self._idle_cli = cli
+        self._park_server(connection, env)
+        active.connection = None
+      return usage
     except (OSError, RuntimeError) as exc:
       from .codex_upgrade import failure_hint
 
@@ -715,6 +813,7 @@ class CodexCodingAgent(CodingAgent):
     active = _AppTurn(voice=voice)
     self._active = active
     try:
+      await self._close_idle()
       connection = await self._connect_app_server(active)
       await self._open_thread(connection, replace_missing=False)
       active.thread_id = self._session_id
@@ -1074,11 +1173,58 @@ class CodexCodingAgent(CodingAgent):
     self._session_id = thread_id
     self._instructions_thread_id = thread_id
 
+  async def _read_goal(self, connection: AppServer, thread_id: str) -> bool | None:
+    try:
+      result = await connection.request("thread/goal/get", {"threadId": thread_id}, timeout=2)
+    except (AppServerError, TimeoutError) as exc:
+      log.debug("Goal lookup unavailable: %s", exc)
+      return None
+    return True if json_object(result.get("goal")).get("status") == "active" else None
+
+  async def _follow_goal(
+    self, active: _AppTurn, connection: AppServer, goal_active: bool | None,
+  ) -> bool:
+    """Only follow a server-initiated turn. Never replay the user's prompt."""
+    if active.interrupted.is_set() or goal_active is False:
+      return False
+    # Resumed threads can announce the goal after turn/completed. Give those
+    # frames a short grace period, extending it only for confirmed goals.
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 3
+    try:
+      async with asyncio.timeout(3 if goal_active else 0.15) as window:
+        while not active.interrupted.is_set():
+          method, params = await connection.notification()
+          if params.get("threadId") != active.thread_id:
+            continue
+          if method == "thread/goal/cleared":
+            return False
+          if method == "thread/goal/updated":
+            if json_object(params.get("goal")).get("status") != "active":
+              return False
+            goal_active = True
+            window.reschedule(deadline)
+          if method != "turn/started" or active.interrupted.is_set():
+            continue
+          next_id = json_object(params.get("turn")).get("id")
+          if not isinstance(next_id, str) or not next_id or next_id == active.turn_id:
+            continue
+          active.turn_id = next_id
+          return True
+    except TimeoutError:
+      if goal_active:
+        log.warning("No Codex continuation for active goal on %s", active.thread_id)
+    except AppServerDisconnected as exc:
+      log.debug("Codex closed after turn completion: %s", exc)
+    return False
+
   async def _turn_events(
     self, active: _AppTurn, connection: AppServer, on_event: Callable[[TurnEvent], None],
   ) -> JsonObject:
     baseline = self._cum_usage
     usage: JsonObject = {}
+    goal_active = active.goal_active
+    last_answer = ""
     progress_started = False
     tools: set[str] = set()
     streamed_item: JsonValue = None
@@ -1086,11 +1232,24 @@ class CodexCodingAgent(CodingAgent):
       method, params = await connection.notification()
       if params.get("threadId") != active.thread_id:
         continue
+      if method in ("thread/goal/updated", "thread/goal/cleared"):
+        goal_active = method == "thread/goal/updated" and json_object(params.get("goal")).get("status") == "active"
+        continue
       if method == "turn/completed":
         turn = json_object(params.get("turn"))
         if turn.get("id") != active.turn_id:
           continue
         status = turn.get("status")
+        if status == "completed" and await self._follow_goal(active, connection, goal_active):
+          goal_active = True
+          if last_answer:
+            active.prior_answers.append(last_answer)
+            last_answer = ""
+          tools.clear()
+          streamed_item = None
+          await self._emit_event(on_event, ProgressEvent("reasoning", "Codex 正在继续执行目标", first=not progress_started))
+          progress_started = True
+          continue
         if status in ("completed", "interrupted"):
           return usage
         raise RuntimeError(str(json_object(turn.get("error")).get("message")
@@ -1120,6 +1279,7 @@ class CodexCodingAgent(CodingAgent):
       if item_type == "agentMessage":
         text = item.get("text")
         if method == "item/completed" and isinstance(text, str) and text:
+          last_answer = text
           await self._emit_event(on_event, AnswerEvent(text=text))
         continue
       if item_type == "reasoning" and method != "item/completed":
@@ -1165,9 +1325,9 @@ class CodexCodingAgent(CodingAgent):
         if receipt is None and voice.ready and not voice.active_turn_id:
           return await self._start_voice_text_turn(active, voice, connection, text, client_id)
       return receipt
-    if not active.turn_id or active.terminal.is_set():
+    if not active.live_turn_id or active.terminal.is_set():
       return None
-    return await self._submit_turn_steer(active, connection, active.turn_id, text, client_id)
+    return await self._submit_turn_steer(active, connection, active.live_turn_id, text, client_id)
 
   async def _start_voice_text_turn(
     self, active: _AppTurn, voice: _VoiceSession, connection: AppServer, text: str, client_id: str,
@@ -1267,17 +1427,20 @@ class CodexCodingAgent(CodingAgent):
       await voice.bridge.close()
       # The voice runner closes the App Server after draining its transcript.
       return
-    if connection is None or active.terminal.is_set():
+    if connection is None:
       return
-    if not active.starting:
+    # At a turn boundary close stdin immediately to wake the notification
+    # waiter. If the reader already saw the successor it cleared terminal,
+    # so the normal interrupt below targets that live turn instead.
+    if active.terminal.is_set() or not active.starting:
       await connection.close()
       return
     try:
       async with asyncio.timeout(5):
         await active.ready.wait()
-        if active.turn_id and not active.terminal.is_set():
+        if active.live_turn_id and not active.terminal.is_set():
           await connection.request("turn/interrupt", {
-            "threadId": active.thread_id, "turnId": active.turn_id,
+            "threadId": active.thread_id, "turnId": active.live_turn_id,
           })
           await active.terminal.wait()
     except (AppServerError, AppServerDisconnected, TimeoutError) as exc:
@@ -1286,6 +1449,7 @@ class CodexCodingAgent(CodingAgent):
 
   async def reset(self, project_dir: str, model: str, resume: str = "") -> None:
     await self.interrupt()
+    await self._close_idle()
     self._project_dir = project_dir
     self._model = model
     self._session_id = resume
@@ -1334,6 +1498,7 @@ class CodexCodingAgent(CodingAgent):
 
   async def stop(self) -> None:
     await self.interrupt()
+    await self._close_idle()
     if self._fork_rollout_path:
       try:
         os.remove(self._fork_rollout_path)
