@@ -1385,9 +1385,24 @@ def test_control_without_the_forks_row_the_help_omits_the_command():
   assert "`/forks`" in real_text
 
 
-def test_diff_command_is_local_and_inline_safe():
-  assert try_dispatch("/DIFF", _ctx()) == (True, "__diff__")
+def test_change_command_is_local_and_inline_safe():
+  assert try_dispatch("/CHANGE", _ctx()) == (True, "__diff__")
   assert commands.is_inline_safe("__diff__")
-  assert commands.fork_thread_command("/diff") == ("diff", "")
-  assert try_dispatch("/diff --output=file", _ctx()) == (True, "Usage: `/diff`")
-  assert not try_dispatch("/different", _ctx())[0]
+  assert commands.fork_thread_command("/change") == ("diff", "")
+  assert try_dispatch("/change --output=file", _ctx()) == (True, "Usage: `/change`")
+  assert not try_dispatch("/changes", _ctx())[0]
+  for help_text in (try_dispatch("/help", _ctx())[1], commands.FORK_THREAD_HELP):
+    assert "/change" in help_text
+    assert "/diff" not in help_text
+
+
+def test_diff_is_available_to_agents_in_main_and_fork():
+  for text in ("/diff", "/DIFF", "/diff --stat"):
+    assert try_dispatch(text, _ctx()) == (False, None)
+    assert fork_thread_command(text) is None
+
+
+def test_control_old_change_command_name_intercepts_agent_diff():
+  with patch.object(commands, "_CHANGE_COMMAND", "/diff"):
+    assert try_dispatch("/diff", _ctx()) == (True, "__diff__")
+    assert fork_thread_command("/diff") == ("diff", "")

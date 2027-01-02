@@ -2393,6 +2393,8 @@ def build_entity_working_card(
     "element_id": COMPACT_ELEMENT_ID,
     "content": entity_compact_content(compact_notice),
   })
+  if meeting is not None:
+    elements.append({"tag": "markdown", "content": "静音期间，如已登录 Codex，会议音频将发送至 ChatGPT 转写。"})
   elements.append(_stop_button(chat_id, stop_action, meeting=meeting))
   config = _card_config(elements)
   config["summary"] = {"content": summary or "Working…"}

@@ -2466,6 +2466,26 @@ class _MeetingRecording:
   complete: bool = False
 
 
+@dataclasses.dataclass
+class _DictationNotice:
+  channel: LarkChannel
+  chat_id: str
+  db: Database
+  task: asyncio.Task[str | None] | None = None
+
+  async def send(self) -> str | None:
+    return await _send_response(
+      self.channel, self.chat_id, "部分会议音频未能转写，请检查听写服务的登录状态、权限和额度。", self.db)
+
+  def notify(self) -> None:
+    if self.task is None:
+      self.task = asyncio.create_task(self.send())
+
+  async def finish(self) -> None:
+    if self.task is None or not await self.task:
+      await self.send()
+
+
 type _MeetingTranscriptHistory = list[VoiceTranscriptEvent | _MeetingRecording]
 
 
@@ -3074,7 +3094,7 @@ async def main_loop(
             fork_mgr.route(msg.thread_id, arg, message_id=msg.message_id, steer=False)
         elif action == "diff":
           if arg:
-            _spawn_fork(fork_mgr.notice(msg.thread_id, "Usage: `/diff`"))
+            _spawn_fork(fork_mgr.notice(msg.thread_id, "Usage: `/change`"))
           else:
             directory = sess.workspace.path if sess.workspace else sess.project_dir
             _spawn_fork(_send_diff(
@@ -5033,8 +5053,9 @@ async def main_loop(
       if voice_url:
         camera_options = {"doubao": True} if agent == "doubao" else {}
         meeting_tool = channel.meeting_voice(voice_url, require_wake=prepared_require_wake, **camera_options)
-      # Each muted interval reserves a slot before Whisper returns any text.
+      # Each muted interval reserves a slot before dictation returns any text.
       voice_transcript: _MeetingTranscriptHistory = []
+      dictation_notice = _DictationNotice(channel, chat_id, db)
       voice_started_at = 0.0
       voice_connected = False
       voice_failed = False
@@ -5170,7 +5191,7 @@ async def main_loop(
           voice_card_ready = asyncio.create_task(_finish_live_voice_card())
           voice_publish = asyncio.create_task(_deliver_voice_transcript(
             reply, voice_url, voice_started_at, voice_transcript, list(voice_drafts.values()),
-            voice_delivery, voice_card_ready, recording_tool, incomplete,
+            voice_delivery, voice_card_ready, recording_tool, incomplete, dictation_notice,
           ))
           _meeting_transcript_tasks.add(voice_publish)
           voice_publish.add_done_callback(_meeting_transcript_tasks.discard)
@@ -5194,7 +5215,7 @@ async def main_loop(
         source: IncomingMessage, url: str, started_at: float,
         history: _MeetingTranscriptHistory, drafts: list[VoiceTranscriptEvent],
         delivery: MeetingTranscriptDelivery, ready: asyncio.Task[None],
-        recorder: MeetingVoiceTool | None, incomplete: bool,
+        recorder: MeetingVoiceTool | None, incomplete: bool, notice: _DictationNotice,
       ) -> None:
         await ready
         recording_incomplete = False
@@ -5206,14 +5227,11 @@ async def main_loop(
             # it has completed before the channel is closed.
             recording_incomplete = True
           except (OSError, RuntimeError, ValueError) as exc:
-            log.warning("Could not finish local Lark meeting transcription: %s", exc)
+            log.warning("Could not finish Lark meeting transcription: %s", exc)
             recording_incomplete = True
         segments = _meeting_transcript_segments(history)
         if recording_incomplete:
-          try:
-            await _send_response(channel, chat_id, "部分会议音频未能完成本地转写。", db)
-          except Exception as exc:
-            log.warning("Could not send the incomplete meeting transcription notice: %s", exc)
+          await notice.finish()
         if delivery.active_card is None and not segments:
           return
         try:
@@ -5685,7 +5703,8 @@ async def main_loop(
                 mute = command == "mute"
                 if mute:
                   on_text, on_complete = _reserve_recording()
-                  notice = await tool.set_recording_only(True, on_text, on_complete=on_complete)
+                  notice = await tool.set_recording_only(
+                    True, on_text, on_complete=on_complete, on_failure=dictation_notice.notify)
                 else:
                   notice = await tool.set_recording_only(False)
               except (OSError, RuntimeError, TimeoutError, ValueError) as exc:

@@ -863,7 +863,7 @@ def test_control_without_the_media_started_event_reports_a_connection_setup_fail
   assert notices == ["已加入飞书会议，Codex 语音接通失败。\n\nmedia disconnected"]
 
 
-def _exercise_meeting_controls_and_publication(tmp_path, *, immediate=None):
+def _exercise_meeting_controls_and_publication(tmp_path, *, immediate=None, failures=None):
   stop = asyncio.Event()
   finish_started = asyncio.Event()
   release_recording = asyncio.Event()
@@ -893,19 +893,22 @@ def _exercise_meeting_controls_and_publication(tmp_path, *, immediate=None):
 
       complete_recording = None
 
-      async def set_recording(enabled, on_text=None, *, on_complete=None):
+      async def set_recording(enabled, on_text=None, *, on_complete=None, on_failure=None):
         nonlocal record_text, complete_recording
         model_actions.append(enabled)
         if enabled:
           record_text = on_text
           complete_recording = on_complete
+          if failures is not None:
+            on_failure()
+            on_failure()
 
       async def finish_recording():
         finish_started.set()
         await release_recording.wait()
         record_text("静音期间只转写")
         complete_recording()
-        return False
+        return failures is not None
 
       yield mock.Mock(instruction="Join", bridge=mock.Mock(),
                       set_recording_only=set_recording, finish_recording=finish_recording)
@@ -981,6 +984,8 @@ def _exercise_meeting_controls_and_publication(tmp_path, *, immediate=None):
       click(buttons["Mute"])  # duplicate click from the old render
       buttons = await next_buttons("Unmute")
       assert model_actions == [True]
+      if failures is not None:
+        failures.append("still muted")
       emit(VoiceTranscriptEvent("assistant", "旧回复的尾音"))
       click(buttons["Unmute"])
       buttons = await next_buttons("Mute")
@@ -1029,6 +1034,28 @@ def _exercise_meeting_controls_and_publication(tmp_path, *, immediate=None):
   return accepted_old_leave, started_before_transcription, transcribed, resumed_snapshots
 
 
+def _dictation_notice_timeline(tmp_path, monkeypatch):
+  events = []
+
+  async def send(channel, chat_id, text, db):
+    if "未能转写" in text:
+      events.append("notice")
+    return "om_notice"
+
+  monkeypatch.setattr(nemo.agent, "_send_response", send)
+  _exercise_meeting_controls_and_publication(tmp_path, failures=events)
+  return events
+
+
+def test_dictation_failure_notifies_once_while_muted(tmp_path, monkeypatch):
+  assert _dictation_notice_timeline(tmp_path, monkeypatch) == ["notice", "still muted"]
+
+
+def test_control_without_live_dictation_notice_only_warns_at_leave(tmp_path, monkeypatch):
+  monkeypatch.setattr(nemo.agent._DictationNotice, "notify", lambda self: None)
+  assert _dictation_notice_timeline(tmp_path, monkeypatch) == ["still muted", "notice"]
+
+
 def test_media_start_switches_stop_to_leave_and_mute_without_progress(tmp_path):
   immediate = []
   _exercise_meeting_controls_and_publication(tmp_path, immediate=immediate)
@@ -1062,17 +1089,17 @@ def test_control_rotating_the_session_token_invalidates_the_original_leave_butto
   assert old_leave == [False]
 
 
-def test_control_awaiting_whisper_holds_the_next_chat_turn(tmp_path, monkeypatch):
-  async def wait_for_whisper(ready, publication, *, recording):
+def test_control_awaiting_dictation_holds_the_next_chat_turn(tmp_path, monkeypatch):
+  async def wait_for_dictation(ready, publication, *, recording):
     await ready
     await publication
 
-  monkeypatch.setattr(nemo.agent, "_settle_meeting_publication", wait_for_whisper)
+  monkeypatch.setattr(nemo.agent, "_settle_meeting_publication", wait_for_dictation)
   _, started_before_transcription, _, _ = _exercise_meeting_controls_and_publication(tmp_path)
   assert not started_before_transcription
 
 
-def test_control_appending_whisper_results_on_completion_reorders_the_transcript(tmp_path, monkeypatch):
+def test_control_appending_dictation_results_on_completion_reorders_the_transcript(tmp_path, monkeypatch):
   original = nemo.agent._meeting_transcript_segments
   monkeypatch.setattr(nemo.agent, "_meeting_transcript_segments",
                       lambda history: original(sorted(history, key=lambda slot: isinstance(slot, nemo.agent._MeetingRecording))))
@@ -9544,8 +9571,8 @@ def test_the_main_loop_wires_branch_watches_to_the_thread_and_manager(
 
 
 @pytest.mark.parametrize("active", [False, True])
-def test_diff_command_uses_current_project_and_source(tmp_path, active):
-  messages = [_command_message("/diff"), _command_message("/exit", "om_end")]
+def test_change_command_uses_current_project_and_source(tmp_path, active):
+  messages = [_command_message("/change"), _command_message("/exit", "om_end")]
   if active:
     messages.insert(0, _command_message("work", "om_work"))
   channel = _SignallingChannel(messages)
@@ -9560,9 +9587,9 @@ def test_diff_command_uses_current_project_and_source(tmp_path, active):
     "oc_test", "+added\n", "", source_message_id="om_cmd", thread_anchor="")
 
 
-def test_diff_command_in_fork_reads_the_fork_and_replies_there(tmp_path):
+def test_change_command_in_fork_reads_the_fork_and_replies_there(tmp_path):
   channel = _SignallingChannel([
-    replace(_command_message("/diff"), thread_id="omt_branch"),
+    replace(_command_message("/change"), thread_id="omt_branch"),
     _command_message("/exit", "om_end")])
   session = mock.Mock(root_msg_id="om_root", project_dir="/main")
   session.workspace.path = "/fork"
@@ -9592,7 +9619,7 @@ def _diff_across_turn_end(tmp_path):
         resumed.set()
         await asyncio.wait_for(finished.wait(), 2)
       msg = await super().receive(timeout)
-      if msg and msg.text == "/diff":
+      if msg and msg.text == "/change":
         self.watcher = asyncio.current_task()
       return msg
 
@@ -9604,7 +9631,7 @@ def _diff_across_turn_end(tmp_path):
     finally:
       finished.set()
 
-  channel = Channel([_command_message("work", "om_work"), _command_message("/diff"),
+  channel = Channel([_command_message("work", "om_work"), _command_message("/change"),
                      _command_message("/exit", "om_end")])
   channel.send_diff = mock.AsyncMock()
   with mock.patch("nemo.agent.git_diff.read_diff", read):
@@ -9628,7 +9655,7 @@ def test_control_inline_diff_is_lost_at_turn_end(tmp_path):
 def test_slow_diff_does_not_block_esc(tmp_path):
   agent = _CancelOnInterruptAgent()
   channel = _SignallingChannel([
-    _command_message("work", "om_work"), _command_message("/diff"),
+    _command_message("work", "om_work"), _command_message("/change"),
     _command_message("/esc", "om_stop"), _command_message("/exit", "om_exit")])
   channel.send_diff = mock.AsyncMock()
 

@@ -39,7 +39,8 @@ def test_avatar_stream_reopens_after_window_disappears(tmp_path):
   assert frames == [b"old", b"new"]
 
 
-def test_guest_and_desktop_stream_simultaneously(tmp_path):
+@pytest.mark.parametrize("native_pcm", [False, True])
+def test_guest_and_desktop_stream_simultaneously(tmp_path, native_pcm):
   rtc = pytest.importorskip("aiortc")
   np = pytest.importorskip("numpy")
   from nemo.doubao_desktop import exchange
@@ -85,15 +86,20 @@ def test_guest_and_desktop_stream_simultaneously(tmp_path):
     helper = tmp_path / "avatar"
     helper.write_text("#!/bin/sh\nprintf '\\000\\000\\000\\003jpg'\n")
     helper.chmod(0o700)
-    call = asyncio.create_task(exchange(guest, playback, chunks.append, events.append, (str(helper), "123")))
+    call = asyncio.create_task(exchange(guest, playback, chunks.append, events.append, (str(helper), "123"),
+                                        native_pcm=native_pcm))
     try:
       while len(chunks) < 10:
         if call.done():
           await call
         await asyncio.sleep(.02)
-      stereo = np.frombuffer(chunks[-1], dtype="<i2").reshape(960, 2)
-      assert np.array_equal(stereo[:, 0], -stereo[:, 1])
-      assert peak(stereo[:, 0], 48000) == 500
+      if native_pcm:
+        assert all(len(chunk) == 640 for chunk in chunks)
+        assert peak(np.frombuffer(chunks[-1], dtype="<i2"), 16000) == 500
+      else:
+        stereo = np.frombuffer(chunks[-1], dtype="<i2").reshape(960, 2)
+        assert np.array_equal(stereo[:, 0], -stereo[:, 1])
+        assert peak(stereo[:, 0], 48000) == 500
       remote = client.getReceivers()[0].track
       for _ in range(8):
         frame = await remote.recv()

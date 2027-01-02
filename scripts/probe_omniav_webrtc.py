@@ -36,10 +36,13 @@ async def main(helper):
     "/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network*)", helper, "--webrtc",
     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
   playback = _Playback(24000)
-  tasks = [asyncio.create_task(playback.drain(child.stdout)),
-           asyncio.create_task(exchange(guest, playback, child.stdin.write, native_pcm=True))]
+  tasks = []
   try:
     async with asyncio.timeout(8):
+      if await child.stdout.readline() != b"ready\n":
+        raise RuntimeError("Native media fixture not ready")
+      tasks.append(asyncio.create_task(playback.drain(child.stdout)))
+      tasks.append(asyncio.create_task(exchange(guest, playback, child.stdin.write, native_pcm=True)))
       while not peer.remoteDescription:
         await asyncio.sleep(.01)
       track = peer.getReceivers()[0].track
@@ -49,8 +52,8 @@ async def main(helper):
         pcm = frame.to_ndarray().reshape(-1, 2)[:, 0]
         observed.append(round(np.argmax(abs(np.fft.rfft(pcm))) * frame.sample_rate / len(pcm))
                         if np.std(pcm) > 500 else 0)
-      print("Return frames at 2 kHz:", observed.count(2000), observed)
-      if False and any(observed[:12] + observed[-12:]) or False:
+      print("Return frames at 2 kHz:", observed.count(2000))
+      if any(observed[:12] + observed[-12:]) or observed.count(2000) < 35:
         raise RuntimeError("Return tone or silence control failed")
       leave.set()
       await tasks[1]

@@ -84,15 +84,15 @@ Install the optional detector in the same environment as Nemo with
 `pip install 'captain-nemo[voice-wake]'` (or `pipx inject captain-nemo 'pocketsphinx>=5.1.1,<6'`).
 If the detector is missing, a protected meeting reports the dependency and keeps its audio private.
 
-Once Codex meeting audio connects, the Working card shows **Leave** and **Mute**.
-**Mute** keeps Nemo in the meeting, silences its microphone and cues, and keeps
-meeting audio out of Codex. For local transcription, install `whisper-cli` on
-the Nemo daemon's `PATH` and put the multilingual `ggml-small.bin` model at
-`~/.nemo/models/whisper/ggml-small.bin`. All Nemo chats running under that host
-account share the model. Set `NEMO_MEETING_WHISPER_MODEL` in a daemon's
-environment to use a different local multilingual whisper.cpp model.
-Transcribed text goes to the meeting transcript card. Without the local
-dependencies, Nemo discards the muted audio and tells the chat. **Unmute**
+Once meeting audio connects, the Working card shows **Leave** and **Mute**.
+**Mute** silences Nemo and disconnects both realtime audio paths. Muted speech
+is sent to a cloud dictation service for the meeting transcript card. Nemo
+prefers the current agent's standalone dictation service, then tries other
+available services. Currently only Codex supports this, so **Doubao meetings
+also send muted audio to ChatGPT** when a Codex login is available.
+Use `codex login` with ChatGPT on the daemon host. No extra API key is needed.
+The internal endpoint may retain uploaded audio (observed asset TTL of 30 days).
+Without a usable login Nemo mutes and discards audio. **Unmute**
 restores the chat's wake-phrase policy.
 
 ### Coding agents
@@ -128,7 +128,7 @@ Send these in the Lark group:
 | `/clear` | Reset conversation |
 | `/cd <dir>` | Change working directory |
 | `/esc` | Cancel current operation |
-| `/diff` | Show staged and unstaged tracked changes against HEAD in the current directory as Lark posts |
+| `/change` | Show staged and unstaged tracked changes against HEAD in the current directory as Lark posts |
 | `/ping` | Status check |
 | `/cost` | Session API cost |
 | `/norm add/remove/list` | Manage group norms |

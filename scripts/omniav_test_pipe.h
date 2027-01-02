@@ -32,6 +32,7 @@ static BOOL testPipeExchange(void *lib, void *session, void *player) {
   if (add(player, observer)) { destroy(observer); return NO; }
   unsigned count = 0, hits = 0;
   @try {
+    if (write(testPipe, "ready\n", 6) != 6) return NO;
     while (count < MaxPackets) {
       size_t bytes = fread(upstream[count], 1, 640, stdin);
       if (!bytes && feof(stdin)) break;
