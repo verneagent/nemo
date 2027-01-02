@@ -42,6 +42,7 @@ class MeetingVoiceTool(Protocol):
   async def set_recording_only(
     self, enabled: bool, on_text: Callable[[str], None] | None = None, *,
     on_complete: Callable[[], None] | None = None,
+    on_failure: Callable[[], None] | None = None,
   ) -> str | None:
     """Switch meeting mute and return any user-facing notice about transcription."""
     ...
