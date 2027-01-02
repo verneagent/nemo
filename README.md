@@ -71,6 +71,7 @@ the Lark app needs `im:message.group_msg`. [Lark message permissions](https://op
 ### Lark meeting wake phrases
 
 Meetings in chats with `/mention` off pass audio through as usual. With `/mention` on,
+Doubao meetings use **豆包 豆包** or **你好 豆包**. For Codex meetings,
 Nemo waits for **Hi Nemo**, **Hey Nemo**, **你好 Nemo**, or **Nemo Nemo** using a local detector before
 sending meeting audio to Codex. The status video closes its eyes while waiting for a wake phrase
 and opens them when the input window starts. Start your request when Nemo opens its eyes or shows

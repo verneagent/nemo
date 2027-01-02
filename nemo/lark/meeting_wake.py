@@ -11,7 +11,9 @@ from typing import Literal
 PCM_BYTES = 3840  # 120 ms of 16 kHz, mono, signed 16-bit PCM.
 MIN_GREETING_WAKE_FRAMES = 45  # PocketSphinx uses 10 ms frames by default.
 WAKE_PCM_PEAK = 5120
-_REPEATED_NEMO = {"nemo(2) nemo(2)", "nemo(2) <sil> nemo(3)"}
+_REPEATED_NAMES = {
+  "nemo(2) nemo(2)", "nemo(2) <sil> nemo(3)", "doubao doubao", "doubao <sil> doubao",
+}
 
 WakeCommand = Literal["wake", "extend"]
 
@@ -19,7 +21,7 @@ WakeCommand = Literal["wake", "extend"]
 class MeetingWakeDetector:
   packet_bytes = PCM_BYTES
 
-  def __init__(self) -> None:
+  def __init__(self, *, doubao: bool = False) -> None:
     try:
       from pocketsphinx import Decoder, Vad
     except ImportError as exc:
@@ -31,10 +33,15 @@ class MeetingWakeDetector:
     def wake_decoder() -> Decoder:
       decoder = Decoder(lm=None, loglevel="ERROR")
       # Supplement the English dictionary for the mixed Mandarin wake phrase.
-      decoder.add_word("nemo(2)", "N IY M OW", False)
-      decoder.add_word("nemo(3)", "N IY M AO", False)
       decoder.add_word("nihao", "N IY K AA", False)
-      decoder.add_kws("wake", str(Path(__file__).with_suffix(".kws")))
+      if doubao:
+        decoder.add_word("doubao", "D OW B AA L", False)
+        decoder.add_word("nihao(2)", "N IY HH AO", False)
+      else:
+        decoder.add_word("nemo(2)", "N IY M OW", False)
+        decoder.add_word("nemo(3)", "N IY M AO", False)
+      keywords = "doubao_wake.kws" if doubao else "meeting_wake.kws"
+      decoder.add_kws("wake", str(Path(__file__).with_name(keywords)))
       decoder.activate_search("wake")
       return decoder
 
@@ -68,10 +75,10 @@ class MeetingWakeDetector:
       or segment.end_frame - segment.start_frame + 1 >= MIN_GREETING_WAKE_FRAMES
       for segment in self._decoder.seg()
     )
-    repeated_nemo = self._repeat_decoder.hyp() is not None and any(
-      segment.word.strip() in _REPEATED_NEMO for segment in self._repeat_decoder.seg()
+    repeated_name = self._repeat_decoder.hyp() is not None and any(
+      segment.word.strip() in _REPEATED_NAMES for segment in self._repeat_decoder.seg()
     )
-    if wake or repeated_nemo:
+    if wake or repeated_name:
       self._reset_decoder()
       return "wake"
 

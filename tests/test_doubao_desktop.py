@@ -5,6 +5,40 @@ from unittest.mock import ANY, AsyncMock
 import pytest
 
 
+def test_avatar_stream_reopens_after_window_disappears(tmp_path):
+  pytest.importorskip("aiortc")
+  from nemo.doubao_desktop import _avatar_stream
+
+  helper = tmp_path / "reader"
+  helper.write_text("""#!/bin/sh
+    test "$1" = "--avatar" && test "$2" = "123" || exit 2
+    if test -f "$0.started"; then
+      printf '\\000\\000\\000\\003new'
+    else
+      touch "$0.started"
+      printf '\\000\\000\\000\\003old'
+      exit 5
+    fi
+  """)
+  helper.chmod(0o700)
+  frames = []
+
+  class Channel:
+    readyState = "open"
+    bufferedAmount = 0
+
+    def send(self, data):
+      frames.append(data)
+      if data == b"new":
+        self.readyState = "closed"
+
+  async def run():
+    await asyncio.wait_for(_avatar_stream(Channel(), str(helper), "123"), 4)
+
+  asyncio.run(run())
+  assert frames == [b"old", b"new"]
+
+
 def test_guest_and_desktop_stream_simultaneously(tmp_path):
   rtc = pytest.importorskip("aiortc")
   np = pytest.importorskip("numpy")
@@ -235,6 +269,46 @@ def test_dial_failure_reports_permission_and_reaps_helper(desktop_agent, monkeyp
   guest.answer.assert_not_called()
   process.terminate.assert_called_once()
   process.communicate.assert_awaited_once()
+
+
+@pytest.fixture(scope="module")
+def playback_policy(tmp_path_factory):
+  import subprocess
+  import sys
+  from pathlib import Path
+  if sys.platform != "darwin":
+    pytest.skip("macOS Core Audio")
+  binary = tmp_path_factory.mktemp("doubao-playback") / "policy"
+  scripts = Path(__file__).resolve().parents[1] / "scripts"
+  subprocess.run([
+    "clang", "-fobjc-arc", "-Wall", "-Werror", "-mmacosx-version-min=14.2",
+    "-framework", "Foundation", "-framework", "AppKit", "-framework", "ApplicationServices",
+    "-framework", "CoreAudio", "-framework", "ScreenCaptureKit",
+    "-I", str(scripts), "-x", "objective-c", "-", "-o", str(binary),
+  ], input="""
+    #define main captureMain
+    #include "doubao_capture.m"
+    #undef main
+    int main(int argc, char **argv) {
+      @autoreleasepool {
+        expectedCID = argc == 2 ? [NSString stringWithUTF8String:argv[1]] : nil;
+        CATapDescription *tap = playbackTap(42);
+        assert(tap.privateTap && [tap.processes isEqual:@[@42]]);
+        puts(tap.muteBehavior == CATapMuted ? "capture-only" : "local-playback");
+      }
+    }
+  """, text=True, check=True)
+  return binary
+
+
+def test_meeting_tap_suppresses_local_doubao_output(playback_policy):
+  import subprocess
+  assert subprocess.check_output([playback_policy, "12345"]).strip() == b"capture-only"
+
+
+def test_control_without_managed_session_tap_keeps_local_playback(playback_policy):
+  import subprocess
+  assert subprocess.check_output([playback_policy]).strip() == b"local-playback"
 
 
 @pytest.fixture

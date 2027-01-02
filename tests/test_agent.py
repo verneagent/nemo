@@ -9247,8 +9247,8 @@ def test_control_with_the_old_preview_notice_the_turn_delivers_two_cards(tmp_pat
   prepare = livecodes.prepare_answer
   notice = "_Interactive preview sent as a separate card._"
 
-  def retain_notice(text, working_dir):
-    return [*prepare(text, working_dir), notice]
+  def retain_notice(text, working_dir, links):
+    return [*prepare(text, working_dir, links), notice]
 
   monkeypatch.setattr(livecodes, "prepare_answer", retain_notice)
   (tmp_path / "demo.html").write_text("<button>Start</button>")

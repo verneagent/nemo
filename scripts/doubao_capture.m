@@ -125,6 +125,15 @@ static OSStatus capture(AudioObjectID dev, const AudioTimeStamp *now,
   return noErr;
 }
 
+static CATapDescription *playbackTap(AudioObjectID process) {
+  CATapDescription *desc = [[CATapDescription alloc] initMonoMixdownOfProcesses:@[@(process)]];
+  desc.privateTap = YES;
+  desc.name = @"Nemo Doubao playback";
+  // Managed calls send PCM to Nemo. Keep local monitoring for standalone probes.
+  if (expectedCID) desc.muteBehavior = CATapMuted;
+  return desc;
+}
+
 static int runTap(AudioObjectID (*selectSource)(void)) {
   @autoreleasepool {
     AudioObjectID process = selectSource(), tap = 0, device = 0;
@@ -135,9 +144,7 @@ static int runTap(AudioObjectID (*selectSource)(void)) {
     signal(SIGTERM, finish);
     signal(SIGINT, finish);
     signal(SIGPIPE, SIG_IGN);
-    CATapDescription *desc = [[CATapDescription alloc] initMonoMixdownOfProcesses:@[@(process)]];
-    desc.privateTap = YES;
-    desc.name = @"Nemo Doubao playback";
+    CATapDescription *desc = playbackTap(process);
     NSDictionary *config = @{
       @kAudioAggregateDeviceNameKey: desc.name,
       @kAudioAggregateDeviceUIDKey: NSUUID.UUID.UUIDString,
