@@ -3094,7 +3094,7 @@ async def main_loop(
             fork_mgr.route(msg.thread_id, arg, message_id=msg.message_id, steer=False)
         elif action == "diff":
           if arg:
-            _spawn_fork(fork_mgr.notice(msg.thread_id, "Usage: `/diff`"))
+            _spawn_fork(fork_mgr.notice(msg.thread_id, "Usage: `/change`"))
           else:
             directory = sess.workspace.path if sess.workspace else sess.project_dir
             _spawn_fork(_send_diff(

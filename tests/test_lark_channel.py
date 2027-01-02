@@ -3546,6 +3546,7 @@ def test_diff_post_failure_reports_in_same_thread():
        mock.patch.object(ch, "send_text_in_thread") as fallback:
     asyncio.run(ch.send_diff(ch.chat_id, "+ok\n", "", source_message_id="om_src"))
   assert fallback.await_args.args[0] == "om_src"
+  assert "/change" in fallback.await_args.args[1]
 
 
 def test_diff_posts_split_long_lines_and_preserve_markdown_context():
