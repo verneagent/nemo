@@ -14,7 +14,7 @@ from unittest import mock
 import pytest
 from lzstring import LZString
 
-from nemo import cards, codex_agent, codex_app_server
+from nemo import cards, codex_agent, codex_app_server, turn_cards
 from nemo.codex_agent import CodexCodingAgent
 from nemo.coding_agent import VoiceProgress
 from nemo.lark import livecodes
@@ -31,7 +31,6 @@ def _fake_server():
   import sys
   import time
 
-  case = Path("scenario").read_text()
   thread_id = "fixture-thread"
   turn_id = "fixture-turn"
   pending_voice_start = None
@@ -56,6 +55,7 @@ def _fake_server():
     })
 
   for line in sys.stdin:
+    case = Path("scenario").read_text()
     request = json.loads(line)
     with Path("requests").open("a") as trace:
       trace.write(line)
@@ -77,6 +77,8 @@ def _fake_server():
       reply(type="apiKey")
     elif method == "thread/start":
       reply(thread={"id": thread_id})
+    elif method == "thread/goal/get":
+      reply(goal={"status": "active"} if case == "goal-saved" else None)
     elif method == "thread/resume":
       if "path" in params and not Path(params["path"]).exists():
         refuse("failed to resolve rollout path: file does not exist")
@@ -198,6 +200,27 @@ def _fake_server():
       if case in {"steer", "refuse", "unknown", "drop", "unsupported", "interrupt"}:
         send({"id": "server-prompt", "method": "item/fileChange/requestApproval",
               "params": {"threadId": thread_id, "turnId": turn_id}})
+      elif case.startswith("goal"):
+        if case not in {"goal-resume", "goal-saved"}:
+          notify("thread/goal/updated", threadId=thread_id, goal={"status": "active"})
+        first = '```visualize\n{"path":"clock.html"}\n```'
+        item("item/completed", "agentMessage", id="a", text=first if case == "goal-preview" else "first")
+        completed()
+        if case == "goal-gap":
+          # Keep the stream silent so only Stop can wake the pending read.
+          continue
+        notify("turn/started", threadId="foreign", turn={"id": "foreign"})
+        if case == "goal-clear":
+          notify("thread/goal/cleared", threadId=thread_id)
+          continue
+        time.sleep(0.025 if case == "goal-resume" else 0.2)
+        turn_id = "auto-turn"
+        notify("turn/started", threadId=thread_id, turn={"id": turn_id})
+        item("item/started", "commandExecution", id="cmd", command="sleep 4")
+        if case != "goal-stop":
+          item("item/completed", "agentMessage", id="b", text="second")
+          notify("thread/goal/updated", threadId=thread_id, goal={"status": "complete"})
+          completed()
       elif case == "compact":
         completed("failed", {"message": "remote compact task failed during responses/compact"})
       elif case == "failed":
@@ -774,7 +797,7 @@ def test_control_without_visualize_renderer_codex_outputs_raw_reference(
 
 def test_visualize_preview_preserves_code_and_hides_incomplete_reference(tmp_path):
   ref = livecodes.VISUALIZE_OPEN + json.dumps({"path": str(tmp_path / "timer.html")}) + ""
-  fenced = f"~~~~text\n{ref}\n~~~\n~~~~"
+  fenced = f"```~text\n{ref}\n```\n```~"
   assert "".join(livecodes.prepare_answer(fenced, str(tmp_path))) == fenced
   assert cards.entity_answer_content(f"Answer\n{ref[:-1]}").endswith("Preparing interactive preview…")
   assert not str(tmp_path) in cards.turn_summary(f"Answer\n{ref[:-1]}")
@@ -818,6 +841,55 @@ def test_control_codex_user_text_contains_instructions_with_the_old_prefix(
   asyncio.run(run())
 
 
+@pytest.mark.parametrize("reason", ["timeout", "disconnect", "reset", "environment"])
+def test_codex_releases_idle_server_and_recovers(tmp_path, app_server, monkeypatch, reason):
+  async def run():
+    agent = app_server("resume")
+    await agent.start(str(tmp_path), "default")
+    if reason == "timeout":
+      monkeypatch.setattr(codex_agent, "_CODEX_IDLE_SECONDS", 0.05)
+    events = []
+    await agent.run_turn("first", events.append)
+    old = agent._idle
+    assert old and old.connected
+    if reason == "reset":
+      await agent.reset(str(tmp_path), "default")
+    elif reason == "environment":
+      monkeypatch.setenv("OPENAI_BASE_URL", "http://localhost:9876")
+    else:
+      cleanup = agent._idle_task
+      if reason == "disconnect":
+        old._proc.kill()
+      await asyncio.wait_for(asyncio.shield(cleanup), 2)
+    await agent.run_turn("second", events.append)
+    assert not old.connected
+    assert agent._idle and agent._idle is not old
+    current = agent._idle
+    await agent.stop()
+    assert not current.connected and agent._idle is None
+    methods = [r["method"] for r in _requests(tmp_path)]
+    assert methods.count("initialize") == methods.count("turn/start") == 2
+    assert methods.count("thread/resume") == (0 if reason == "reset" else 1)
+    assert [e.text for e in events if isinstance(e, AnswerEvent)] == ["first", "second"]
+
+  asyncio.run(run())
+
+
+def test_control_without_parking_each_request_restarts_codex(tmp_path, app_server, monkeypatch):
+  async def run():
+    agent = app_server("resume")
+    await agent.start(str(tmp_path), "default")
+    monkeypatch.setattr(codex_agent, "_CODEX_IDLE_SECONDS", 0)
+    for prompt in ("first", "second"):
+      await agent.run_turn(prompt, lambda _: None)
+      if agent._idle_task:
+        await agent._idle_task
+    await agent.stop()
+    assert sum(r["method"] == "initialize" for r in _requests(tmp_path)) == 2
+
+  asyncio.run(run())
+
+
 def test_codex_resume_applies_current_developer_instructions_once(tmp_path, app_server):
   from nemo.lark_channel import LarkChannel
 
@@ -832,11 +904,11 @@ def test_codex_resume_applies_current_developer_instructions_once(tmp_path, app_
     resumes = [r for r in requests if r["method"] == "thread/resume"]
     updates = [r["params"] for r in requests if r["method"] == "thread/inject_items"]
     turns = [r["params"] for r in requests if r["method"] == "turn/start"]
-    assert len(resumes) == 2
+    assert len(resumes) == 1
     instructions = resumes[0]["params"]["developerInstructions"]
     assert instructions.startswith(rules)
     assert "```diff post" in instructions and "```chart" in instructions
-    assert resumes[1]["params"]["developerInstructions"] == instructions
+    assert sum(r["method"] == "initialize" for r in requests) == 1
     assert updates == [{
       "threadId": "fixture-thread",
       "items": [{"type": "message", "role": "developer",
@@ -844,7 +916,7 @@ def test_codex_resume_applies_current_developer_instructions_once(tmp_path, app_
     }]
     assert [r["method"] for r in requests if r["method"] != "initialize"
             and r["method"] != "initialized"] == [
-      "thread/resume", "thread/inject_items", "turn/start", "thread/resume", "turn/start",
+      "thread/resume", "thread/inject_items", "thread/goal/get", "turn/start", "thread/goal/get", "turn/start",
     ]
     assert [turn["input"] for turn in turns] == [
       [{"type": "text", "text": "show the diff"}],
@@ -868,7 +940,7 @@ def test_codex_preset_logs_in_ephemerally_without_changing_the_saved_provider(
     agent.set_endpoint(EndpointConfig("http://localhost:1234/v1", preset_key))
     await agent.start(str(tmp_path), "default", resume="fixture-thread")
     await agent.run_turn("resume preset", lambda _: None)
-    _, _, login, resume, _, _ = _requests(tmp_path)
+    _, _, login, resume, _, _, _ = _requests(tmp_path)
     assert login["method"] == "account/login/start"
     assert resume["params"]["config"]["openai_base_url"] == "http://localhost:1234/v1"
     assert "modelProvider" not in resume["params"]
@@ -1020,7 +1092,7 @@ def test_codex_resume_diffs_session_usage_and_reads_its_own_answer(tmp_path, app
     assert usage == {"input_tokens": 40, "cache_read_input_tokens": 20,
                      "cache_creation_input_tokens": 0, "output_tokens": 8, "total_tokens": 68}
     assert events[-2] == AnswerEvent("next answer")
-    _, _, resume, _, start = _requests(tmp_path)
+    _, _, resume, _, _, start = _requests(tmp_path)
     assert resume["method"] == "thread/resume"
     assert resume["params"]["model"] == "gpt-codex"
     assert start["params"]["input"] == [{"type": "text", "text": "next answer"}]
@@ -1125,9 +1197,80 @@ def test_codex_steer_receipts_scope_same_text_and_rpc_loss(tmp_path, app_server,
   asyncio.run(run())
 
 
-def test_codex_interrupt_uses_active_turn_and_preserves_thread(tmp_path, app_server):
+def _controls_before_card_catches_up(app_server):
   async def run():
-    agent = app_server("interrupt")
+    agent = app_server("goal")
+    connection = mock.AsyncMock(connected=True)
+    active = codex_agent._AppTurn(connection=connection, thread_id="t", starting=True)
+    agent._active = active
+
+    def notice(method, turn_id):
+      active.observe(method, {"threadId": "t", "turn": {"id": turn_id}})
+
+    async def request(method, params, **kwargs):
+      if method == "turn/interrupt":
+        notice("turn/completed", params["turnId"])
+      return {"turnId": "next"}
+
+    connection.request.side_effect = request
+    notice("turn/started", "first")
+    notice("turn/completed", "first")
+    notice("turn/started", "next")
+    assert active.turn_id == "first"  # Renderer is still showing the first answer.
+    await agent.submit_steer("continue", "msg")
+    await agent.interrupt()
+    return [(method, params.get("expectedTurnId", params.get("turnId")))
+            for (method, params), _ in connection.request.await_args_list]
+
+  return asyncio.run(run())
+
+
+def test_goal_controls_follow_reader_before_card_catches_up(app_server):
+  assert _controls_before_card_catches_up(app_server) == [("turn/steer", "next"), ("turn/interrupt", "next")]
+
+
+def test_control_tracking_only_the_first_start_loses_goal_controls(app_server, monkeypatch):
+  observe = codex_agent._AppTurn.observe
+
+  def ignore_continuation(self, method, params):
+    if method != "turn/started" or not self.turn_id:
+      observe(self, method, params)
+
+  monkeypatch.setattr(codex_agent._AppTurn, "observe", ignore_continuation)
+  assert _controls_before_card_catches_up(app_server) == []
+
+
+def _goal_events(tmp_path, app_server, case):
+  async def run():
+    agent = app_server(case)
+    await agent.start(str(tmp_path), "default", resume="fixture-thread" if case == "goal-saved" else "")
+    events = []
+    await asyncio.wait_for(agent.run_turn("/goal finish", events.append), 2)
+    assert sum(isinstance(e, DoneEvent) for e in events) == 1
+    assert sum(r.get("method") == "turn/start" for r in _requests(tmp_path)) == 1
+    return [e.text for e in events if isinstance(e, AnswerEvent)]
+
+  return asyncio.run(run())
+
+
+@pytest.mark.parametrize("case", ["goal", "goal-resume", "goal-saved"])
+def test_codex_follows_native_goal_without_replaying_prompt(tmp_path, app_server, case):
+  assert _goal_events(tmp_path, app_server, case) == ["first", "second"]
+
+
+def test_codex_goal_clear_ends_request(tmp_path, app_server):
+  assert _goal_events(tmp_path, app_server, "goal-clear") == ["first"]
+
+
+def test_control_closing_after_first_turn_loses_goal_continuation(tmp_path, app_server, monkeypatch):
+  monkeypatch.setattr(CodexCodingAgent, "_follow_goal", mock.AsyncMock(return_value=False))
+  assert _goal_events(tmp_path, app_server, "goal") == ["first"]
+
+
+@pytest.mark.parametrize(("case", "expected_id"), [("interrupt", "fixture-turn"), ("goal-stop", "auto-turn")])
+def test_codex_interrupt_uses_active_turn_and_preserves_thread(tmp_path, app_server, case, expected_id):
+  async def run():
+    agent = app_server(case)
     await agent.start(str(tmp_path), "default")
     started = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -1144,7 +1287,7 @@ def test_codex_interrupt_uses_active_turn_and_preserves_thread(tmp_path, app_ser
     await asyncio.wait_for(task, 3)
     assert events[-1].session_id == "fixture-thread"
     request, = [r for r in _requests(tmp_path) if r.get("method") == "turn/interrupt"]
-    assert request["params"] == {"threadId": "fixture-thread", "turnId": "fixture-turn"}
+    assert request["params"] == {"threadId": "fixture-thread", "turnId": expected_id}
 
   asyncio.run(run())
 
@@ -1175,3 +1318,136 @@ def test_control_without_matching_client_id_an_accepted_rpc_does_not_prove_deliv
     assert first.disposition == "unconsumed"
 
   asyncio.run(run())
+
+def test_control_missing_saved_goal_drops_delayed_turn(tmp_path, app_server, monkeypatch):
+  monkeypatch.setattr(CodexCodingAgent, "_read_goal", mock.AsyncMock(return_value=None))
+  assert _goal_events(tmp_path, app_server, "goal-saved") == ["first"]
+
+
+def _stop_in_gap(tmp_path, app_server, monkeypatch, *, control=False):
+  async def run():
+    agent = app_server("goal-gap")
+    await agent.start(str(tmp_path), "default")
+    waiting = asyncio.Event()
+    follow = agent._follow_goal
+
+    async def signal(*args):
+      waiting.set()
+      return await follow(*args)
+
+    monkeypatch.setattr(agent, "_follow_goal", signal)
+    task = asyncio.create_task(agent.run_turn("goal", lambda _: None))
+    await asyncio.wait_for(waiting.wait(), 2)
+    if control:
+      monkeypatch.setattr(agent, "interrupt", mock.AsyncMock(side_effect=agent._active.interrupted.set))
+    await agent.interrupt()
+    done, _ = await asyncio.wait([task], timeout=0.3)
+    if not done:
+      await agent._active.connection.close()
+    await task
+    return bool(done)
+
+  return asyncio.run(run())
+
+
+def test_stop_wakes_goal_gap(tmp_path, app_server, monkeypatch):
+  assert _stop_in_gap(tmp_path, app_server, monkeypatch)
+
+
+def test_control_flag_alone_leaves_goal_wait_blocked(tmp_path, app_server, monkeypatch):
+  assert not _stop_in_gap(tmp_path, app_server, monkeypatch, control=True)
+
+
+def _replace_cli(tmp_path, app_server):
+  async def run():
+    agent = app_server("resume")
+    await agent.start(str(tmp_path), "default")
+    await agent.run_turn("first", lambda _: None)
+    binary = tmp_path / "codex"
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(binary.read_bytes())
+    replacement.chmod(0o755)
+    replacement.replace(binary)
+    await agent.run_turn("second", lambda _: None)
+    await agent.stop()
+    return sum(r["method"] == "initialize" for r in _requests(tmp_path))
+
+  return asyncio.run(run())
+
+
+def test_replaced_cli_restarts_idle_session(tmp_path, app_server):
+  assert _replace_cli(tmp_path, app_server) == 2
+
+
+def test_control_same_path_hides_cli_upgrade(tmp_path, app_server, monkeypatch):
+  monkeypatch.setattr(codex_agent, "_cli_identity", lambda: (1, 1, 1, 1))
+  assert _replace_cli(tmp_path, app_server) == 1
+
+
+def _retirement_overlap(tmp_path, app_server, monkeypatch, *, control=False):
+  async def run():
+    agent = app_server("resume")
+    await agent.start(str(tmp_path), "default")
+    await agent.run_turn("first", lambda _: None)
+    old, cleanup = agent._idle, agent._idle_task
+    closing, release = asyncio.Event(), asyncio.Event()
+    close = old.close
+
+    async def slow_close():
+      closing.set()
+      await release.wait()
+      await close()
+
+    monkeypatch.setattr(old, "close", slow_close)
+    old._events.put_nowait(("turn/started", {}))
+    await asyncio.wait_for(closing.wait(), 2)
+    if control:
+      monkeypatch.setattr(agent, "_wait_retired", mock.AsyncMock())
+    connect = mock.AsyncMock(wraps=agent._connect_app_server)
+    monkeypatch.setattr(agent, "_connect_app_server", connect)
+    next_turn = asyncio.create_task(agent.run_turn("second", lambda _: None))
+    await asyncio.sleep(0)
+    overlap = connect.called
+    release.set()
+    await asyncio.gather(cleanup, next_turn)
+    await agent.stop()
+    return overlap
+
+  return asyncio.run(run())
+
+
+def test_resume_waits_for_retiring_process(tmp_path, app_server, monkeypatch):
+  assert not _retirement_overlap(tmp_path, app_server, monkeypatch)
+
+
+def test_control_forgetting_retiring_process_allows_overlap(tmp_path, app_server, monkeypatch):
+  assert _retirement_overlap(tmp_path, app_server, monkeypatch, control=True)
+
+def _goal_preview(tmp_path, app_server, monkeypatch):
+  async def run():
+    (tmp_path / "clock.html").write_text("<p>clock</p>")
+    agent = app_server("goal-preview")
+    await agent.start(str(tmp_path), "default")
+    events = []
+    await agent.run_turn("goal", events.append)
+    await agent.stop()
+    done, = [e for e in events if isinstance(e, DoneEvent)]
+    parts = turn_cards.done_body_segments([], "second", prior_answers=done.prior_answers)
+    channel = LarkChannel("oc_test")
+    send = mock.Mock(return_value="om_preview")
+    monkeypatch.setattr(channel, "_retry_on_auth_error", send)
+    delivery = await channel.deliver_reply_artifacts(
+      channel.chat_id, parts or ["second"], working_dir=str(tmp_path))
+    assert delivery.parts[-1] == "second"
+    return send.call_count
+
+  return asyncio.run(run())
+
+
+def test_goal_preview_survives_final_text(tmp_path, app_server, monkeypatch):
+  assert _goal_preview(tmp_path, app_server, monkeypatch) == 1
+
+
+def test_control_final_text_alone_loses_goal_preview(tmp_path, app_server, monkeypatch):
+  monkeypatch.setattr(turn_cards, "done_body_segments", lambda *args, **kwargs: None)
+  assert _goal_preview(tmp_path, app_server, monkeypatch) == 0

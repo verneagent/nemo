@@ -170,6 +170,7 @@ class DoneEvent:
   cost: float
   usage: JsonObject
   session_id: str = ""  # CLI session UUID — needed for --resume on model switch
+  prior_answers: tuple[str, ...] = ()  # Completed native turns before the final answer
 
 
 @dataclass

@@ -24,6 +24,7 @@ _UPGRADE = "Update the Codex CLI on PATH and run /upgrade check."
 _TURN_NOTIFICATIONS = frozenset({
   "turn/started", "turn/completed", "turn/plan/updated", "item/started", "item/completed",
   "item/agentMessage/delta", "thread/tokenUsage/updated",
+  "thread/goal/updated", "thread/goal/cleared",
   "thread/realtime/started", "thread/realtime/sdp", "thread/realtime/error",
   "thread/realtime/closed", "thread/realtime/transcript/done", "thread/realtime/transcript/delta",
   "thread/realtime/item/started", "thread/realtime/item/transcript/delta", "thread/realtime/item/completed",
@@ -106,6 +107,9 @@ class AppServer:
     }, timeout=timeout)
     self._write({"method": "initialized"})
     return result
+
+  def set_observer(self, observe: Callable[[str, JsonObject], None] | None) -> None:
+    self._observe = observe
 
   @property
   def connected(self) -> bool:
