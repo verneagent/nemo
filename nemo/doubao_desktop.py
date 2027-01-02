@@ -45,11 +45,13 @@ def conversation_id(session: str) -> str:
   return ids[0]
 
 
-async def _pump(remote: MediaStreamTrack, write: Callable[[bytes], None]) -> None:
-  converter = AudioResampler(format="s16", layout="mono", rate=48000, frame_size=960)
+async def _pump(remote: MediaStreamTrack, write: Callable[[bytes], None], *, native_pcm: bool = False) -> None:
+  rate = 16000 if native_pcm else 48000
+  converter = AudioResampler(format="s16", layout="mono", rate=rate, frame_size=rate // 50)
   while True:
     for frame in converter.resample(await remote.recv()):
-      write(stereo_pcm(bytes(frame.planes[0])[:frame.samples * 2]))
+      pcm = bytes(frame.planes[0])[:frame.samples * 2]
+      write(pcm if native_pcm else stereo_pcm(pcm))
 
 
 async def _avatar_stream(channel: RTCDataChannel, helper: str, cid: str) -> None:
@@ -92,7 +94,8 @@ async def _avatar_stream(channel: RTCDataChannel, helper: str, cid: str) -> None
 
 
 async def exchange(guest: VoiceBridge, playback: MediaStreamTrack, write: Callable[[bytes], None],
-                   emit: _Emit | None = None, avatar: tuple[str, str] | None = None) -> None:
+                   emit: _Emit | None = None, avatar: tuple[str, str] | None = None, *,
+                   native_pcm: bool = False) -> None:
   """Forward the Guest mix to a nonblocking sink while sending app audio back."""
   if playback.kind != "audio" or playback.readyState != "live":
     raise ValueError("Expected live Doubao audio")
@@ -126,7 +129,7 @@ async def exchange(guest: VoiceBridge, playback: MediaStreamTrack, write: Callab
         emit(VoiceMediaStartedEvent())
         started = True
     tasks = [asyncio.create_task(coro) for coro in (
-      _pump(remote, write), guest.wait_closed(), ended.wait())]
+      _pump(remote, write, native_pcm=native_pcm), guest.wait_closed(), ended.wait())]
     audio_tasks = tasks.copy()
     if video and avatar:
       tasks.append(asyncio.create_task(_avatar_stream(video, *avatar)))
@@ -242,6 +245,7 @@ async def _run_audio(guest: VoiceBridge, helper: str, session: str | None, emit:
       errors = {
         b"error=accessibility": "请在 macOS 辅助功能中允许 Nemo 采集器控制豆包。",
         b"error=device": "无法切换至 BlackHole 2ch，请检查音频设备。",
+        b"error=route": "无法确认 BlackHole 2ch 输入独占。请检查 Lark 等应用是否选用了实体麦克风。",
         b"error=busy": "已有豆包通话或采集器正在运行。",
         b"error=conversation": "无法定位豆包桌面端对应对话或电话按钮，请检查登录和窗口状态。",
         b"error=dial": "豆包桌面端未响应拨号操作。",
