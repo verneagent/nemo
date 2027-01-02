@@ -24,6 +24,16 @@ python3 scripts/probe_doubao_interfaces.py --docs --acp
 - 官方索引 33 篇文档中，语音、音频、audio、voice、OmniAV、WebRTC 和 PCM 关键词只命中[上传文件](https://open.doubao.com/document/uAjLw4CM/ukTMukTMukTM/doubao/agent-v1/file/create.md)。该接口返回文件资源。[提交事件](https://open.doubao.com/document/uAjLw4CM/ukTMukTMukTM/doubao/agent-v1/session-event/create.md)要求 user.message 包含非空白文本。[单请求回复流](https://open.doubao.com/document/uAjLw4CM/ukTMukTMukTM/doubao/agent-v1/session-event/stream.md)使用 SSE，事件描述文本、推理摘要、产物和消息状态。没有找到面向个人账号的 OmniAV 建连授权。关键词搜索只能反映当时的公开索引。
 - 桌面 2.43.6 的浏览器 scripting.sdef 列出浏览器操作，没有专用通话命令。应用包注册 URL scheme 并不代表存在向第三方交付通话授权的接口。
 
+同日补查了 CLI 的发布版本和当前账号的实际模型目录。以下命令只查询版本和目录，不创建对话。
+
+```sh
+npm view @bytedance/doubao-cli dist-tags --json
+doubao --version
+doubao model list
+```
+
+当时 npm 仅列出 latest 2.43.1，与本机一致。当前账号列出 20 个模型，输出中没有实时语音标识。目录查询成功只说明 CLI 能访问模型列表，不能用模型名称推断媒体能力或授权。桌面 2.43.6 主应用和内嵌浏览器的 Info.plist 都没有声明 NSServices。内嵌浏览器带有 AgentInfraService、RemoteMacService 和 McpService 三个 XPC 服务，服务名称本身不能证明可供外部进程发起通话。此次未调用这些内部服务。
+
 当前未发现能让独立进程通过上述渠道获得个人账号语音会话的方法。复查时重点看是否新增通话授权范围、媒体会话创建和原生双向音频接口。只看到消息权限或文件上传不足以进行云端验收。
 
 ### 扩展核查个人插件与系统授权
