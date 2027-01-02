@@ -3,10 +3,12 @@ static BOOL probeOnly;
 static int runManagedCall(AudioDeviceID target, id button) {
   AudioDeviceID previous = currentInput();
   if (!previous || activeCall()) return failCall("busy");
+  if (!checkInputRoutes(target, 0)) return failCall("route");
   BOOL attempted = NO;
   @try {
     if (previous != target && !setInput(target)) return failCall("device");
     if (stopping || currentInput() != target || activeCall()) return failCall("busy");
+    if (!checkInputRoutes(target, 0)) return failCall("route");
     if (!clickPhone(button)) return failCall("dial");
     attempted = YES;
     for (int i = 0; i < 32 && !stopping; i++) {

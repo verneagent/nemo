@@ -3,6 +3,9 @@
 typedef unsigned AudioDeviceID;
 static unsigned input, active, calls, closes;
 static BOOL stopping, dial, stuck, userChanged;
+static BOOL allowRoute(unsigned target, unsigned process) { return YES; }
+static BOOL larkFollowsDefault(unsigned target, unsigned process) { return input != target; }
+static BOOL (*checkInputRoutes)(unsigned, unsigned) = larkFollowsDefault;
 static unsigned currentInput(void) { return input; }
 static unsigned activeCall(void) { return active; }
 static unsigned selectCall(void) { return active; }
@@ -25,6 +28,17 @@ static int runTap(unsigned (*source)(void)) {
 
 int main(int argc, char **argv) {
   input = 1;
+  if (argc == 2 && !strcmp(argv[1], "--route")) {
+    dial = YES;
+    assert(managedCall(2, nil) == 2 && !calls && !tapped && input == 1);
+    return 0;
+  }
+  checkInputRoutes = allowRoute;
+  if (argc == 2 && !strcmp(argv[1], "--no-guard")) {
+    dial = YES;
+    assert(managedCall(2, nil) == 0 && calls && tapped && input == 1);
+    return 0;
+  }
   if (argc == 2 && !strcmp(argv[1], "--stuck")) {
     probeOnly = dial = stuck = YES;
     assert(managedCall(2, nil) == 2 && active && input == 2 && !tapped);

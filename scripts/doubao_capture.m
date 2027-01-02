@@ -22,6 +22,8 @@ static BOOL readValue(AudioObjectID obj, UInt32 key, void *value, UInt32 bytes) 
   return !AudioObjectGetPropertyData(obj, &addr, 0, NULL, &size, value) && size == bytes;
 }
 
+#include "doubao_input_guard.h"
+
 static NSString *expectedCID;
 
 static id attribute(AXUIElementRef node, CFStringRef key) {
@@ -59,13 +61,7 @@ static BOOL checkTree(AXUIElementRef node, int depth, int *remaining, int *match
 static NSArray *windowsFor(NSString *bundle);
 static int windowState;
 
-static BOOL matchingCall(void) {
-  AudioDeviceID input = 0;
-  CFStringRef name = NULL;
-  if (!readValue(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultInputDevice,
-                 &input, sizeof(input)) ||
-      !readValue(input, kAudioObjectPropertyName, &name, sizeof(name)) ||
-      ![CFBridgingRelease(name) isEqual:@"BlackHole 2ch"]) return NO;
+static BOOL matchingWindow(void) {
   windowState = 0;
   NSArray *windows = windowsFor(@"com.bot.pc.doubao.browser");
   if (windows.count) windowState = 1;
@@ -78,6 +74,17 @@ static BOOL matchingCall(void) {
   }
   if (matches == 1) windowState = 2;
   return matches == 1;
+}
+
+static BOOL matchingCall(void) {
+  if (!matchingWindow()) return NO;
+  AudioDeviceID input = 0;
+  CFStringRef name = NULL;
+  if (!readValue(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultInputDevice,
+                 &input, sizeof(input)) ||
+      !readValue(input, kAudioObjectPropertyName, &name, sizeof(name)) ||
+      ![CFBridgingRelease(name) isEqual:@"BlackHole 2ch"]) return NO;
+  return YES;
 }
 
 static BOOL isCall(AudioObjectID obj) {
@@ -106,9 +113,13 @@ static AudioObjectID activeCall(void) {
   return found;
 }
 
+static AudioDeviceID virtualInput(void);
+
 static AudioObjectID selectCall(void) {
   AudioObjectID found = activeCall();
-  return found && found != UINT32_MAX && (!expectedCID || matchingCall()) ? found : 0;
+  if (!found || found == UINT32_MAX) return 0;
+  if (expectedCID && (!matchingCall() || !checkInputRoutes(virtualInput(), found))) return 0;
+  return found;
 }
 
 static OSStatus capture(AudioObjectID dev, const AudioTimeStamp *now,
@@ -168,6 +179,7 @@ static int runTap(AudioObjectID (*selectSource)(void)) {
     if (err) goto cleanup;
     err = AudioDeviceCreateIOProcID(device, capture, NULL, &io);
     if (err) goto cleanup;
+    if (expectedCID && selectSource() != process) { err = -1; goto cleanup; }
     if (fcntl(STDOUT_FILENO, F_SETFL, O_NONBLOCK) < 0 ||
         (expectedCID && dprintf(STDOUT_FILENO, "cid=%s ", expectedCID.UTF8String) < 0) ||
         dprintf(STDOUT_FILENO, "%.0f\n", fmt.mSampleRate) < 0) {
@@ -175,6 +187,7 @@ static int runTap(AudioObjectID (*selectSource)(void)) {
       goto cleanup;
     }
     err = AudioDeviceStart(device, io);
+    if (!err) atomic_store(&privateTapRunning, true);
     if (err) goto cleanup;
     while (!stopping && !atomic_load(&failed)) {
       usleep(250000);
@@ -182,7 +195,10 @@ static int runTap(AudioObjectID (*selectSource)(void)) {
         if (selectSource() != process) break;
       }
     }
+    atomic_store(&privateTapRunning, false);
     AudioDeviceStop(device, io);
+    // End the parent bridge before the AX hangup/retry loop runs.
+    if (expectedCID) close(STDOUT_FILENO);
     if (!stopping) err = -1;
   cleanup:
     if (io) AudioDeviceDestroyIOProcID(device, io);
@@ -308,7 +324,7 @@ static BOOL clickControl(id button, Action action) {
   if (action == Navigate && (activeCall() || stopping ||
       ![address(button, YES) isEqual:[@"chrome://doubao-chat/chat/" stringByAppendingString:expectedCID]])) return NO;
   if (action == Dial && (currentInput() != virtualInput() || activeCall() || stopping)) return NO;
-  if (ending && !matchingCall()) return NO;
+  if (ending && !matchingWindow()) return NO;
   CGEventRef down = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown, point, kCGMouseButtonLeft);
   CGEventRef up = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseUp, point, kCGMouseButtonLeft);
   BOOL ok = down && up;
@@ -392,6 +408,7 @@ static int automaticCall(BOOL locate) {
 int main(int argc, char **argv) {
   @autoreleasepool {
     if (argc == 2 && !strcmp(argv[1], "--check")) {
+      fprintf(stderr, "BlackHole input available for exclusive capture: %d\n", checkInputRoutes(virtualInput(), 0));
       printf("accessibility=%d blackhole=%d active=%d screen=%d\n", AXIsProcessTrusted(), !!virtualInput(), !!activeCall(), CGPreflightScreenCaptureAccess());
       return 0;
     }
