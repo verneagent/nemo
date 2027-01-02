@@ -2463,6 +2463,14 @@ def _live_meeting_transcript(
   return _meeting_transcript_segments(history), []
 
 
+async def _refresh_meeting_controls(redraw: Callable[[], None]) -> None:
+  # The working-card writer synchronously waits on the channel's own loop.
+  try:
+    await asyncio.to_thread(redraw)
+  except Exception as exc:
+    log.warning("Could not render meeting controls: %s", exc)
+
+
 async def _settle_meeting_publication(
   ready: asyncio.Task[None], publication: asyncio.Task[None], *, recording: bool,
 ) -> None:
@@ -4986,7 +4994,10 @@ async def main_loop(
       signal_detected = None
       voice_url = meeting.voice_url if meeting else ""
       prepared_require_wake = need_mention
-      meeting_tool = channel.meeting_voice(voice_url, require_wake=prepared_require_wake) if voice_url else None
+      meeting_tool = None
+      if voice_url:
+        camera_options = {"doubao": True} if agent == "doubao" else {}
+        meeting_tool = channel.meeting_voice(voice_url, require_wake=prepared_require_wake, **camera_options)
       # Each muted interval reserves a slot before Whisper returns any text.
       voice_transcript: _MeetingTranscriptHistory = []
       voice_started_at = 0.0
@@ -4996,6 +5007,7 @@ async def main_loop(
       active_voice_tool: MeetingVoiceTool | None = None
       recording_tool: MeetingVoiceTool | None = None
       voice_recording = False
+      controls_refresh: asyncio.Task[None] | None = None
       voice_policy_settled: asyncio.Event | None = None
       voice_publish: asyncio.Task[None] | None = None
       voice_card_ready: asyncio.Task[None] | None = None
@@ -5089,9 +5101,13 @@ async def main_loop(
           _capture_done(event)
 
       def _open_voice_controls() -> None:
-        nonlocal _meeting_controls
-        if not signal_detected:
-          _meeting_controls = cards.MeetingControls(uuid.uuid4().hex)
+        nonlocal _meeting_controls, controls_refresh
+        if signal_detected or not voice_running or _meeting_controls is not None or voice_publish is not None:
+          return
+        _meeting_controls = cards.MeetingControls(uuid.uuid4().hex)
+        # Audio-only providers may never send another progress event.
+        controls_refresh = asyncio.create_task(
+          _refresh_meeting_controls(lambda: _update_working(persist=True)))
 
       def _reserve_recording() -> tuple[Callable[[str], None], Callable[[], None]]:
         recording = _MeetingRecording()
@@ -5203,6 +5219,8 @@ async def main_loop(
             finally:
               voice_running = False
               active_voice_tool = None
+              if controls_refresh is not None:
+                await controls_refresh
               if voice_policy_settled is not None:
                 await voice_policy_settled.wait()
           except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
@@ -5210,11 +5228,12 @@ async def main_loop(
               return result
             voice_failed = True
             if voice_connected:
-              log.warning("Codex meeting voice disconnected: %s", exc)
+              log.warning("Meeting voice disconnected: %s", exc)
               notice = "已加入飞书会议，语音连接随后中断。"
             else:
-              log.warning("Could not attach Codex voice after joining the Lark meeting: %s", exc)
-              notice = "已加入飞书会议，Codex 语音接通失败。"
+              log.warning("Could not attach voice after joining the Lark meeting: %s", exc)
+              provider = "豆包" if agent == "doubao" else "Codex"
+              notice = f"已加入飞书会议，{provider} 语音接通失败。"
             detail = str(exc).strip()
             await asyncio.to_thread(_capture_done, AnswerEvent(f"{notice}\n\n{detail}" if detail else notice))
             return result

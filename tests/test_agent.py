@@ -863,7 +863,7 @@ def test_control_without_the_media_started_event_reports_a_connection_setup_fail
   assert notices == ["已加入飞书会议，Codex 语音接通失败。\n\nmedia disconnected"]
 
 
-def _exercise_meeting_controls_and_publication(tmp_path):
+def _exercise_meeting_controls_and_publication(tmp_path, *, immediate=None):
   stop = asyncio.Event()
   finish_started = asyncio.Event()
   release_recording = asyncio.Event()
@@ -963,9 +963,17 @@ def _exercise_meeting_controls_and_publication(tmp_path):
 
     async def run_voice(self, _bridge, emit):
       assert await next_buttons("Stop") == {"Stop": "__stop__"}
-      await asyncio.to_thread(emit, VoiceMediaStartedEvent())
-      await asyncio.to_thread(emit, ProgressEvent("thinking", "audio connected", first=True))
-      buttons = await next_buttons("Mute")
+      emit(VoiceMediaStartedEvent())
+      try:
+        buttons = await asyncio.wait_for(next_buttons("Mute"), timeout=0.5)
+        if immediate is not None:
+          immediate.append(True)
+      except TimeoutError:
+        if immediate is not None:
+          immediate.append(False)
+        await asyncio.to_thread(emit, ProgressEvent("thinking", "audio connected", first=True))
+        buttons = await next_buttons("Mute")
+      assert set(buttons) == {"Leave", "Mute"}
       old_leave = buttons["Leave"]
       click(buttons["Mute"], "ou_stranger")
       click("meeting_voice:expired:leave")
@@ -1019,6 +1027,22 @@ def _exercise_meeting_controls_and_publication(tmp_path):
     started_before_transcription = asyncio.run(run())
   assert model_actions == [True, False, "leave"]
   return accepted_old_leave, started_before_transcription, transcribed, resumed_snapshots
+
+
+def test_media_start_switches_stop_to_leave_and_mute_without_progress(tmp_path):
+  immediate = []
+  _exercise_meeting_controls_and_publication(tmp_path, immediate=immediate)
+  assert immediate == [True]
+
+
+def test_control_without_start_refresh_buttons_wait_for_progress(tmp_path, monkeypatch):
+  async def skip_refresh(redraw):
+    pass
+
+  monkeypatch.setattr(nemo.agent, "_refresh_meeting_controls", skip_refresh)
+  immediate = []
+  _exercise_meeting_controls_and_publication(tmp_path, immediate=immediate)
+  assert immediate == [False]
 
 
 def test_meeting_working_card_leaves_with_the_original_button_and_publishes_in_order(tmp_path):
