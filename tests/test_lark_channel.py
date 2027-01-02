@@ -3513,3 +3513,108 @@ def test_final_transcript_fallback_sends_only_the_unsealed_text_to_the_invitatio
   retire.assert_awaited_once()
   assert retire.await_args.args[0] == ref.message_id
   assert delivery.new_messages == ["om_text"] and delivery.sealed_fragments == 2
+
+
+@pytest.mark.parametrize("mode, anchor, target", [
+  ("group", "", "oc_topic"), ("topic", "", "om_src"), ("group", "om_fork", "om_fork"),
+])
+def test_diff_posts_preserve_patch_and_destination(mode, anchor, target):
+  ch = _build_topic_channel()
+  ch._chat_mode = mode
+  patch = "diff --git a/x b/x\n-old\n" + "+中文\n" * 2400
+  with mock.patch("nemo.lark_channel.lark_auth.get_token", return_value="t"), \
+       mock.patch.object(lark_api, "reply_post") as reply, \
+       mock.patch.object(lark_api, "send_post") as send:
+    asyncio.run(ch.send_diff(ch.chat_id, patch, "", source_message_id="om_src",
+                             thread_anchor=anchor))
+  used, unused = (send, reply) if target == ch.chat_id else (reply, send)
+  unused.assert_not_called()
+  assert used.call_count == 2
+  bodies = []
+  for i, call in enumerate(used.call_args_list, 1):
+    token, destination, post = call.args
+    assert (token, destination) == ("t", target)
+    assert f"{i}/2" in post and post.endswith("```")
+    assert len(lark_api._markdown_post_content(post)) < 28000
+    bodies.append(post.split("```diff\n")[1][:-3])
+  assert "".join(bodies) == patch
+
+
+def test_diff_post_failure_reports_in_same_thread():
+  ch = _build_topic_channel()
+  with mock.patch.object(ch, "_send_markdown_post", side_effect=RuntimeError("failed")), \
+       mock.patch.object(ch, "send_text_in_thread") as fallback:
+    asyncio.run(ch.send_diff(ch.chat_id, "+ok\n", "", source_message_id="om_src"))
+  assert fallback.await_args.args[0] == "om_src"
+
+
+def test_diff_posts_split_long_lines_and_preserve_markdown_context():
+  from nemo.lark_channel import _diff_posts
+
+  posts = _diff_posts("diff --git a/x b/x\n ```\n+text\n" + "+" * 25000 + "\n", "")
+  assert len(posts) == 3
+  assert "\n ```\n+text\n````" in posts[0]
+  assert sum(post.count("+") for post in posts) == 25001
+  assert _diff_posts("", "No changes") == ["No changes"]
+
+
+def test_diff_posts_pack_whole_files_and_isolate_split_files():
+  from nemo.lark_channel import _diff_posts
+
+  def file(name, lines):
+    return f"diff --git a/{name} b/{name}\n--- a/{name}\n+++ b/{name}\n" + "+1234567\n" * lines
+
+  a, b, c = file("a", 1000), file("b", 200), file("c", 1500)
+  huge, last = file("large file", 2500), file("last", 3)
+  posts = _diff_posts(" 5 files changed\n\n" + a + b + c + huge + last, "")
+  assert len(posts) == 5
+  assert "5 files changed" in posts[0]
+  assert f"**a**\n\n```diff\n{a}```\n\n**b**\n\n```diff\n{b}```" in posts[0]
+  assert posts[1].endswith(f"**c**\n\n```diff\n{c}```")
+  assert "**large file · 1/2**" in posts[2]
+  assert "**large file · 2/2**" in posts[3]
+  assert "".join(p.split("```diff\n")[1][:-3] for p in posts[2:4]) == huge
+  assert posts[4].endswith(f"**last**\n\n```diff\n{last}```")
+
+
+@pytest.mark.parametrize("limit, lines", [(50, 1), (8, 1400)])
+def test_diff_over_limit_sends_only_a_notice(limit, lines):
+  from nemo.lark_channel import _diff_posts
+
+  def file(i):
+    return f"diff --git a/{i} b/{i}\n" + "+1234567\n" * lines
+
+  patch = "".join(file(i) for i in range(limit))
+  assert "".join(_diff_posts(patch, "")).count("diff --git ") == limit
+  posts = _diff_posts(patch + file(limit), "")
+  assert len(posts) == 1
+  assert "无法显示 diff" in posts[0] and str(limit) in posts[0]
+  assert "diff --git" not in posts[0]
+
+
+def _five_medium_files():
+  from nemo.lark_channel import _diff_posts
+
+  patch = "".join(f"diff --git a/{i} b/{i}\n" + "+abcdefgh\n" * 1950 for i in range(5))
+  return _diff_posts(patch, "")
+
+
+def test_diff_files_that_fit_one_serialized_post_stay_whole():
+  posts = _five_medium_files()
+  assert len(posts) == 5
+  for i, post in enumerate(posts):
+    assert f"**{i}**" in post and post.count("+abcdefgh\n") == 1950
+    assert len(lark_api._markdown_post_content(post).encode()) <= 24000
+
+
+def test_control_smaller_file_budget_falsely_exceeds_post_limit():
+  from nemo import lark_channel
+
+  fits = lark_channel._diff_fits
+
+  def old_budget(blocks, summary):
+    return fits(blocks, summary) and len(json.dumps(blocks)) <= 21000
+
+  with mock.patch.object(lark_channel, "_diff_fits", old_budget):
+    posts = _five_medium_files()
+  assert len(posts) == 1 and "无法显示 diff" in posts[0]

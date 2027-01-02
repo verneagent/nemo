@@ -9182,6 +9182,7 @@ class _ArtifactTurnChannel(_TransportTurnChannel):
   deliver_reply_artifacts = LarkChannel.deliver_reply_artifacts
   _deliver_visualizations = LarkChannel._deliver_visualizations
   _reply_artifact_anchor = LarkChannel._reply_artifact_anchor
+  _send_markdown_post = LarkChannel._send_markdown_post
 
   def _retry_on_auth_error(self, fn, *args):
     assert self.sent_turn_cards
@@ -9540,3 +9541,102 @@ def test_the_main_loop_wires_branch_watches_to_the_thread_and_manager(
   assert len(channel.pushed) == 1
   assert "watch wm1" in channel.pushed[0].text
   assert fork_stub.woken == [branch_watch]
+
+
+@pytest.mark.parametrize("active", [False, True])
+def test_diff_command_uses_current_project_and_source(tmp_path, active):
+  messages = [_command_message("/diff"), _command_message("/exit", "om_end")]
+  if active:
+    messages.insert(0, _command_message("work", "om_work"))
+  channel = _SignallingChannel(messages)
+  agent = _CancelOnInterruptAgent()
+  channel.send_diff = mock.AsyncMock()
+  with mock.patch("nemo.agent.git_diff.read_diff", return_value=("+added\n", "")) as read:
+    result, _ = _run_loop(channel, agent, tmp_path)
+  assert result == 0
+  assert agent.turns == int(active)
+  read.assert_awaited_once_with(str(tmp_path))
+  channel.send_diff.assert_awaited_once_with(
+    "oc_test", "+added\n", "", source_message_id="om_cmd", thread_anchor="")
+
+
+def test_diff_command_in_fork_reads_the_fork_and_replies_there(tmp_path):
+  channel = _SignallingChannel([
+    replace(_command_message("/diff"), thread_id="omt_branch"),
+    _command_message("/exit", "om_end")])
+  session = mock.Mock(root_msg_id="om_root", project_dir="/main")
+  session.workspace.path = "/fork"
+  with mock.patch.object(_ForkManagerStub, "get", side_effect=lambda tid: session if tid else None), \
+       mock.patch("nemo.agent._send_diff") as send:
+    result, _ = _run_with_forks(channel, [], tmp_path)
+  assert result == 0
+  send.assert_awaited_once_with(channel, "oc_test", "/fork", "om_cmd", "om_root")
+
+
+def _diff_across_turn_end(tmp_path):
+  started = asyncio.Event()
+  resumed = asyncio.Event()
+  finished = asyncio.Event()
+
+  class Agent(_FakeAgent):
+    async def run_turn(self, prompt, on_event):
+      await asyncio.wait_for(started.wait(), 2)
+      return 0.0, {"input_tokens": 1}
+
+  class Channel(_SignallingChannel):
+    async def receive(self, timeout=300):
+      if self._messages and self._messages[0].text == "/exit":
+        if asyncio.current_task() is self.watcher:
+          # Only the main loop should consume /exit, after cancelling the watcher.
+          await asyncio.Event().wait()
+        resumed.set()
+        await asyncio.wait_for(finished.wait(), 2)
+      msg = await super().receive(timeout)
+      if msg and msg.text == "/diff":
+        self.watcher = asyncio.current_task()
+      return msg
+
+  async def read(directory):
+    started.set()
+    try:
+      await asyncio.wait_for(resumed.wait(), 2)
+      return "+ok\n", ""
+    finally:
+      finished.set()
+
+  channel = Channel([_command_message("work", "om_work"), _command_message("/diff"),
+                     _command_message("/exit", "om_end")])
+  channel.send_diff = mock.AsyncMock()
+  with mock.patch("nemo.agent.git_diff.read_diff", read):
+    result, _ = _run_loop(channel, Agent(), tmp_path)
+  assert result == 0 and started.is_set() and resumed.is_set()
+  return channel.send_diff.await_count
+
+
+def test_diff_delivery_survives_signal_watcher_cancellation(tmp_path):
+  assert _diff_across_turn_end(tmp_path) == 1
+
+
+def test_control_inline_diff_is_lost_at_turn_end(tmp_path):
+  async def inline(*args, background):
+    await nemo.agent._send_diff(*args)
+
+  with mock.patch("nemo.agent._dispatch_diff", inline):
+    assert _diff_across_turn_end(tmp_path) == 0
+
+
+def test_slow_diff_does_not_block_esc(tmp_path):
+  agent = _CancelOnInterruptAgent()
+  channel = _SignallingChannel([
+    _command_message("work", "om_work"), _command_message("/diff"),
+    _command_message("/esc", "om_stop"), _command_message("/exit", "om_exit")])
+  channel.send_diff = mock.AsyncMock()
+
+  async def read(directory):
+    await asyncio.wait_for(agent._interrupted.wait(), 2)
+    return "+ok\n", ""
+
+  with mock.patch("nemo.agent.git_diff.read_diff", read):
+    result, _ = _run_loop(channel, agent, tmp_path)
+  assert result == 0 and agent.turns == 1
+  channel.send_diff.assert_awaited_once()

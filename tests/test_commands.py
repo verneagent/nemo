@@ -978,7 +978,7 @@ def test_help_branch_cells_agree_with_the_branch_router():
       assert fork_thread_command(f"/{name}") == ("refuse", name)
       continue
     routed = fork_thread_command(f"/{name}")
-    if routed is None or routed[0] in ("esc", "help", "clear"):
+    if routed is None or routed[0] in ("esc", "help", "clear", "diff"):
       assert cell == "✅", f"{name} is accepted but marked {cell}"
     else:
       assert routed == ("refuse", name), name
@@ -1383,3 +1383,11 @@ def test_control_without_the_forks_row_the_help_omits_the_command():
     assert commands.branch_usage("/forks") == "✅"   # would render as prompt
   _, real_text = try_dispatch("/help", _ctx())
   assert "`/forks`" in real_text
+
+
+def test_diff_command_is_local_and_inline_safe():
+  assert try_dispatch("/DIFF", _ctx()) == (True, "__diff__")
+  assert commands.is_inline_safe("__diff__")
+  assert commands.fork_thread_command("/diff") == ("diff", "")
+  assert try_dispatch("/diff --output=file", _ctx()) == (True, "Usage: `/diff`")
+  assert not try_dispatch("/different", _ctx())[0]

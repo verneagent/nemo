@@ -130,6 +130,107 @@ _CODE_FENCE = re.compile(
 _POST_FENCE_INFO = re.compile(r"(?P<language>[-\w.+#]+)[ \t]+post")
 _CODE_FENCE_CLOSER = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*\r?$", re.MULTILINE)
 
+
+def _code_block(language: str, body: str, fence: str = "```") -> str:
+  # Context lines in Markdown diffs can themselves close a code fence.
+  inner = max((len(run) for run in _CODE_FENCE_CLOSER.findall(body)
+               if run[0] == fence[0]), default=0)
+  fence = fence[0] * max(len(fence), inner + 1)
+  return f"{fence}{language}\n{body}{fence}"
+
+
+def _diff_title(body: str) -> str:
+  header = body.partition("\n")[0]
+  # Prefer Git's path metadata, including renames and paths containing spaces.
+  metadata = body.partition("\n@@")[0]
+  path = re.search(r"^(?:rename to |copy to |\+\+\+ b/)(.+)$", metadata, re.MULTILINE)
+  if not path:
+    path = re.search(r"^--- a/(.+)$", metadata, re.MULTILINE)
+  name = path[1].rstrip("\t") if path else header.partition(" b/")[2]
+  name = name or header.removeprefix("diff --git ") or "Diff"
+  if len(name) > 200:
+    name = "…" + name[-199:]
+  return re.sub(r"([\\`*_\[\]<>~])", r"\\\1", name)
+
+
+_MAX_DIFF_FILES = 50
+_MAX_DIFF_POSTS = 8
+_DIFF_POST_BYTES = 24_000
+
+
+def _diff_block(title: str, body: str, number: str = "") -> str:
+  code = _code_block("diff", body if body.endswith("\n") else body + "\n")
+  return f"**{title}{number}**\n\n{code}"
+
+
+def _diff_page(blocks: str, summary: str, number: str) -> str:
+  stats = f"\n{summary}" if summary else ""
+  return f"**git diff HEAD{number}**{stats}\n\n{blocks}"
+
+
+def _diff_fits(blocks: str, summary: str) -> bool:
+  # Reserve the page number even before we know the total (at most eight).
+  page = _diff_page(blocks, summary, " · 8/8")
+  return len(lark_api._markdown_post_content(page).encode()) <= _DIFF_POST_BYTES
+
+
+def _diff_parts(title: str, body: str, summary: str) -> list[str]:
+  if _diff_fits(_diff_block(title, body), summary):
+    return [body]
+  parts = []
+  while body and len(parts) <= _MAX_DIFF_POSTS:
+    # Find the longest prefix that fits, preferring complete lines.
+    low, high = 0, min(len(body), _DIFF_POST_BYTES)
+    while low < high:
+      mid = (low + high + 1) // 2
+      if _diff_fits(_diff_block(title, body[:mid], " · 8/8"), summary):
+        low = mid
+      else:
+        high = mid - 1
+    if not low:
+      raise ValueError("Diff heading exceeds post limit")
+    end = (body.rfind("\n", 0, low) + 1 or low) if low < len(body) else low
+    parts.append(body[:end])
+    body = body[end:]
+    summary = ""
+  return parts
+
+
+def _diff_posts(patch: str, status: str) -> list[str]:
+  if not patch:
+    return [status] if status else []
+  # --shortstat precedes the first file. Hunk lines always have a prefix.
+  files = re.split(r"(?=^diff --git )", patch, flags=re.MULTILINE)
+  summary = files.pop(0).strip() if len(files) > 1 else ""
+  if len(files) > _MAX_DIFF_FILES:
+    return [f"变更文件过多（{len(files)} 个，上限 {_MAX_DIFF_FILES} 个），无法显示 diff。"]
+  pages: list[str] = []
+  can_append = False
+  for body in files:
+    title = _diff_title(body)
+    parts = _diff_parts(title, body, "" if pages else summary)
+    for index, part in enumerate(parts, 1):
+      number = f" · {index}/{len(parts)}" if len(parts) > 1 else ""
+      block = _diff_block(title, part, number)
+      if can_append and len(parts) == 1:
+        combined = pages[-1] + "\n\n" + block
+        if _diff_fits(combined, summary if len(pages) == 1 else ""):
+          pages[-1] = combined
+          continue
+      pages.append(block)
+      # A split file owns every one of its pages, including the last.
+      can_append = len(parts) == 1
+    if len(pages) > _MAX_DIFF_POSTS:
+      return [f"变更内容超过 {_MAX_DIFF_POSTS} 条消息的上限，无法显示 diff。"]
+  posts = []
+  for i, page in enumerate(pages, 1):
+    number = f" · {i}/{len(pages)}" if len(pages) > 1 else ""
+    posts.append(_diff_page(page, summary if i == 1 else "", number))
+  if status:
+    posts[-1] += "\n\n" + status
+  return posts
+
+
 # Backoff (seconds) for retrying a card PATCH against the SAME message id when
 # an edge/CDN/WAF 403 (no Lark X-Request-Id) blocks it. The observed volc-dcdn
 # blips lasted ~14s; this window rides through them so a transient gateway
@@ -1847,6 +1948,30 @@ class LarkChannel(Channel):
       return source_message_id
     return thread_anchor
 
+  async def _send_markdown_post(self, chat_id: str, anchor: str, markdown: str) -> str:
+    if anchor:
+      return await asyncio.to_thread(
+        self._retry_on_auth_error, lark_api.reply_post, anchor, markdown)
+    return await asyncio.to_thread(
+      self._retry_on_auth_error, lark_api.send_post, chat_id, markdown)
+
+  async def send_diff(
+    self, chat_id: str, patch: str, status: str, *,
+    source_message_id: str, thread_anchor: str = "",
+  ) -> None:
+    anchor = self._reply_artifact_anchor(chat_id, thread_anchor, source_message_id)
+    for post in _diff_posts(patch, status):
+      try:
+        await self._send_markdown_post(chat_id, anchor, post)
+      except Exception as exc:
+        log.warning("Diff post failed: %s", exc)
+        notice = "Could not deliver the complete diff. Please retry /diff."
+        if anchor:
+          await self.send_text_in_thread(anchor, notice)
+        else:
+          await self.send_text(chat_id, notice)
+        break
+
   async def _deliver_visualizations(
     self, chat_id: str, parts: list[str], working_dir: str,
     thread_anchor: str, source_message_id: str, turn_card: CardRef | None,
@@ -1920,14 +2045,7 @@ class LarkChannel(Channel):
       for block in _CODE_FENCE.finditer(text):
         info = _POST_FENCE_INFO.fullmatch(block["info"].strip())
         if info and not block["indent"] and block["body"].strip():
-          fence = block["fence"]
-          body = block["body"]
-          # An unchanged line in a diff starts with a space, so a Markdown
-          # file's fence on that line can close the post's outer fence.
-          inner = max((len(run) for run in _CODE_FENCE_CLOSER.findall(body)
-                       if run[0] == fence[0]), default=0)
-          fence = fence[0] * max(len(fence), inner + 1)
-          code = f"{fence}{info['language']}\n{body}{fence}"
+          code = _code_block(info["language"], block["body"], block["fence"])
           blocks.append((block, code))
       marked.append(blocks)
     markdown = "\n\n".join(code for blocks in marked for _, code in blocks)
@@ -1937,12 +2055,7 @@ class LarkChannel(Channel):
     sent = False
     try:
       thread_anchor = self._reply_artifact_anchor(chat_id, thread_anchor, source_message_id)
-      if thread_anchor:
-        await asyncio.to_thread(
-          self._retry_on_auth_error, lark_api.reply_post, thread_anchor, markdown)
-      else:
-        await asyncio.to_thread(
-          self._retry_on_auth_error, lark_api.send_post, chat_id, markdown)
+      await self._send_markdown_post(chat_id, thread_anchor, markdown)
       sent = True
     except Exception as e:
       log.warning("Markdown post failed, retaining code in the reply (%s)", e)
